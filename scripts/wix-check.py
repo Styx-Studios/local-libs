@@ -3,7 +3,7 @@ Ids, componentes, extensões do WiX) sem o build de release, em segundos.
 
 uso: python -I wix-check.py <repo-do-app> <ref> <wxs-relativo> <package.ps1-relativo>
      WIX_SCOPE=perUser python -I wix-check.py ...   # MSIs com $(var.Scope) (office, sheets, slides)
-ex.: python -I wix-check.py C:/Dev/underworld-apps/local-pdf HEAD packaging/windows/localpdf.wxs packaging/windows/package.ps1
+ex.: python -I wix-check.py C:/Dev/Styx-Studios/local-pdf HEAD packaging/windows/localpdf.wxs packaging/windows/package.ps1
 
 Precisa do WiX v5 do package.ps1 (`dotnet tool install --global wix`, mais as extensões que ele lista).
 Não substitui o teste do MSI real: só pega o que quebraria o `wix build` do release.

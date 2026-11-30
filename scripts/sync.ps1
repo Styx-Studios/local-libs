@@ -32,7 +32,7 @@ if ($Asset) {
   $appRel = "libs\craft-libs\crates\$Crate"
   $manifestName = "HASHES.$Crate"
 }
-$appsRoot = 'C:\Dev\underworld-apps'   # no Arch: ~/Dev/dev-arch/underworld-apps
+$appsRoot = 'C:\Dev\Styx-Studios'   # no Arch: ~/Dev/dev-arch/Styx-Studios
 
 if (-not (Test-Path $src)) { throw "fonte ausente: $src" }
 

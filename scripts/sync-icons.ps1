@@ -2,12 +2,12 @@
 # Uso:
 #   powershell -File scripts/sync-icons.ps1                    # = -Mode check (nao altera nada; exit 1 se divergir)
 #   powershell -File scripts/sync-icons.ps1 -Mode pull         # copia a fonte de cada app para crates/update/assets/icons
-#   powershell -File scripts/sync-icons.ps1 -AppsRoot ~/Dev/dev-arch/underworld-apps
+#   powershell -File scripts/sync-icons.ps1 -AppsRoot ~/Dev/dev-arch/Styx-Studios
 # NAO copia para dentro dos apps: depois do pull, rode `sync.ps1 -Mode push` (replica o crate).
 # Requer: PowerShell 5.1+. Rodar na raiz do repo local-libs.
 param(
   [ValidateSet('check', 'pull')] [string]$Mode = 'check',
-  [string]$AppsRoot = 'C:\Dev\underworld-apps'   # no Arch: ~/Dev/dev-arch/underworld-apps
+  [string]$AppsRoot = 'C:\Dev\Styx-Studios'   # no Arch: ~/Dev/dev-arch/Styx-Studios
 )
 
 $ErrorActionPreference = 'Stop'
