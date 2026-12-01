@@ -16,15 +16,15 @@ $dest = Join-Path $root 'crates\update\assets\icons'
 
 # Tabela unica: PNG no crate -> app -> fonte (128 px) relativa a raiz do app.
 $icons = @(
-  @{ Png = 'localoffice.png';   App = 'local-office';    Src = 'assets\app-icon\hicolor\128x128\apps\com.local.localoffice.png' },
+  @{ Png = 'localwriter.png';   App = 'local-writer';    Src = 'assets\app-icon\hicolor\128x128\apps\com.local.localwriter.png' },
   @{ Png = 'localpdf.png';      App = 'local-pdf';       Src = 'assets\app-icon\hicolor\128x128\apps\com.local.localpdf.png' },
   @{ Png = 'localsheets.png';   App = 'local-sheets';    Src = 'assets\app-icon\hicolor\128x128\apps\com.local.localsheets.png' },
   @{ Png = 'localslides.png';   App = 'local-slides';    Src = 'assets\app-icon\hicolor\128x128\apps\com.local.localslides.png' },
-  @{ Png = 'localpaint.png';    App = 'local-paint';     Src = 'assets\app-icon\hicolor\128x128\apps\com.localpaint.app.png' },
+  @{ Png = 'localraster.png';   App = 'local-raster';     Src = 'assets\app-icon\hicolor\128x128\apps\com.localraster.app.png' },
   @{ Png = 'localvector.png';   App = 'local-vector';    Src = 'assets\app-icon\hicolor\128x128\apps\com.localvector.app.png' },
   @{ Png = 'localphoto.png';    App = 'local-photo';     Src = 'assets\app-icon\hicolor\128x128\apps\com.localphoto.app.png' },
-  @{ Png = 'localobsidian.png'; App = 'local-obsidian';  Src = 'assets\app-icon\hicolor\128x128\apps\com.localobsidian.app.png' },
-  @{ Png = 'localmind.png';     App = 'local-mind';      Src = 'assets\app-icon\hicolor\128x128\apps\com.localmind.app.png' },
+  @{ Png = 'localnotebook.png'; App = 'local-notebook';  Src = 'assets\app-icon\hicolor\128x128\apps\com.localobsidian.app.png' },
+  @{ Png = 'localmindmap.png';  App = 'local-mind';      Src = 'assets\app-icon\hicolor\128x128\apps\com.localmind.app.png' },
   @{ Png = 'local-image.png';   App = 'local-image';     Src = 'assets\app-icon\hicolor\128x128\apps\local-image.png' },
   @{ Png = 'local-keys.png';    App = 'local-keys';      Src = 'assets\app-icon\hicolor\128x128\apps\local-keys.png' },
   @{ Png = 'local-utils.png';   App = 'local-utils';     Src = 'assets\app-icon\hicolor\128x128\apps\local-utils.png' },
