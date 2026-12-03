@@ -36,7 +36,7 @@ mecânica elimina.
 
 | crate | origem | notas |
 |---|---|---|
-| `craft-update` | fork permanente consciente do upstream storytold | fora do escopo do sync-upstream. Minisign: verificação advisory, `SUITE_PUBKEYS` em lista (rotação = append). |
+| `craft-update` | fork permanente consciente do upstream storytold | fora do escopo do sync-upstream. |
 | `craft-ai-ui` | extraída do Local Obsidian | a superfície de IA da suíte: `ConnectionsPanel`, `StatusStrip`, `ChatPanel`, `WindowPolicy` (`ContextSource`/`LastN`/orçamento com prioridade turno atual > últimos N > doc). Só egui, sem rede: o app inicia o próprio stream e alimenta o painel; prompts, contexto e apply ficam no app. Primeiro consumidor: Local Obsidian. |
 | `craft-desktop-theme` | substitui os leitores próprios de sheets, office, pdf, paint e photo | faz `ctx.system_theme()` responder no Linux, onde o winit não informa tema: um plugin egui copia para o `RawInput` a resposta do portal XDG (observador do `craft-platform` vendorizado, feature `appearance`, que reage ao sinal de mudança). Uso: `craft_desktop_theme::follow(&cc.egui_ctx)` uma vez no binário, nunca em teste. Windows/macOS: não instala nada. |
 | `craft-icons` | padronização da casca (SVGs dos catálogos do Local Vector e do Local PDF) | um ícone Lucide (ISC) por conceito comum da suíte (tema, configurações, idioma, ajuda, atualização, IA, arquivo, edição, estado), pelo enum `Icon` e pela tabela `ALL` no formato do `SvgIconSet` do craft-ui. Sem dependências. Ícone de ferramenta específica do app fica no catálogo do app. |
