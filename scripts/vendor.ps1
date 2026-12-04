@@ -1,0 +1,121 @@
+﻿# vendor.ps1 - keeps the code of the vendored forks (libs/egui, libs/winit) equal in every app.
+# The canonical code lives in vendor/<Lib> here: *.rs, *.wgsl, every Cargo.toml and PATCHES.md, with LF.
+# Media, snapshots and the rest of each app's libs/<Lib> are the app's own and are not touched.
+# The apps' scripts/check-mirror.sh compares the same files (CRLF read as LF) and fails on drift.
+# Usage (at the root of the local-libs):
+#   powershell -File scripts/vendor.ps1 -Lib egui -Mode verify               # source x apps, changes nothing
+#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push [-Apps a,b]     # source -> apps
+#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push -Dirs C:\Dev\worktree-claude\local-x-tema
+#   powershell -File scripts/vendor.ps1 -Lib egui -Mode pull -From C:\Dev\worktree-claude\local-x-tema
+#     # app -> source: after changing the fork in a pilot app (a new patch, a rebase on the upstream)
+# local-ai is not here: its source is the Styx-Studios/local-ai repository.
+param(
+  [Parameter(Mandatory = $true)] [ValidateSet('egui', 'winit')] [string]$Lib,
+  [ValidateSet('verify', 'push', 'pull')] [string]$Mode = 'verify',
+  # Default: every app that has libs/<Lib>
+  [string[]]$Apps = @(),
+  # App folders (full path) instead of -Apps; for worktrees.
+  [string[]]$Dirs = @(),
+  # pull: the app folder whose code becomes the source.
+  [string]$From = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$src = Join-Path $root "vendor\$Lib"
+$appRel = "libs\$Lib"
+$appsRoot = 'C:\Dev\Styx-Studios'   # on the Arch: ~/Dev/dev-arch/Styx-Studios
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+
+# The files that are compared: relative path (with /) -> full path.
+function Get-CodeFiles([string]$dir) {
+  $map = @{}
+  if (-not (Test-Path $dir)) { return $map }
+  foreach ($f in Get-ChildItem $dir -Recurse -File) {
+    $rel = $f.FullName.Substring($dir.Length + 1).Replace('\', '/')
+    if ($rel -match '(\.rs|\.wgsl|(^|/)Cargo\.toml|^PATCHES\.md)$') { $map[$rel] = $f.FullName }
+  }
+  $map
+}
+
+# The bytes with CRLF read as LF.
+function Get-Lf([string]$path) {
+  # Latin-1 maps every byte to one char and back, so this is a byte-level replace.
+  $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+  $text = $latin1.GetString([System.IO.File]::ReadAllBytes($path))
+  , $latin1.GetBytes($text.Replace("`r`n", "`n"))
+}
+
+function Get-LfHash([string]$path) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  [System.BitConverter]::ToString($sha.ComputeHash((Get-Lf $path)))
+}
+
+# Makes $dst's code equal to $srcDir's: copies what differs (as LF), deletes code files $srcDir does
+# not have. Returns how many files changed.
+function Copy-Code([string]$srcDir, [string]$dstDir) {
+  $from = Get-CodeFiles $srcDir
+  $to = Get-CodeFiles $dstDir
+  $changed = 0
+  foreach ($rel in $from.Keys) {
+    $target = Join-Path $dstDir $rel.Replace('/', '\')
+    if ($to.ContainsKey($rel) -and (Get-LfHash $to[$rel]) -eq (Get-LfHash $from[$rel])) { continue }
+    New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
+    [System.IO.File]::WriteAllBytes($target, (Get-Lf $from[$rel]))
+    $changed++
+  }
+  foreach ($rel in $to.Keys) {
+    if (-not $from.ContainsKey($rel)) { Remove-Item $to[$rel]; $changed++ }
+  }
+  $changed
+}
+
+# Lists what differs between the code of two folders (empty = equal).
+function Compare-Code([string]$a, [string]$b) {
+  $x = Get-CodeFiles $a
+  $y = Get-CodeFiles $b
+  foreach ($rel in ($x.Keys | Sort-Object)) {
+    if (-not $y.ContainsKey($rel)) { "only in the source: $rel" }
+    elseif ((Get-LfHash $x[$rel]) -ne (Get-LfHash $y[$rel])) { "differs: $rel" }
+  }
+  foreach ($rel in ($y.Keys | Sort-Object)) { if (-not $x.ContainsKey($rel)) { "only in the app: $rel" } }
+}
+
+if ($Mode -eq 'pull') {
+  if (-not $From) { throw 'pull needs -From <app folder>' }
+  $n = Copy-Code (Join-Path $From $appRel) $src
+  Write-Host "vendor/$Lib <- $From : $n file(s) changed. Commit vendor/$Lib, then push to the other apps."
+  exit 0
+}
+
+if (-not (Test-Path $src)) { throw "source missing: $src" }
+$Apps = @($Apps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Dirs = @($Dirs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($Dirs.Count -gt 0) {
+  $Apps = $Dirs
+} elseif ($Apps.Count -eq 0) {
+  $Apps = Get-ChildItem $appsRoot -Directory |
+    Where-Object { Test-Path (Join-Path $_.FullName $appRel) } |
+    ForEach-Object { $_.Name }
+}
+
+$fail = 0
+foreach ($app in $Apps) {
+  $appDir = if ($Dirs.Count -gt 0) { $app } else { Join-Path $appsRoot $app }
+  $dst = Join-Path $appDir $appRel
+  if (-not (Test-Path $dst)) { Write-Warning "$app : no $appRel"; $fail++; continue }
+  if ($Mode -eq 'push') {
+    $n = Copy-Code $src $dst
+    if ($n -gt 0) { Write-Host "$app : $n file(s) copied or removed" }
+  }
+  $diff = @(Compare-Code $src $dst)
+  if ($diff.Count -eq 0) {
+    Write-Host "$app : OK"
+  } else {
+    Write-Host "$app : DIFFERS"
+    $diff | Select-Object -First 20 | ForEach-Object { Write-Host "  $_" }
+    $fail++
+  }
+}
+if ($fail -gt 0) { throw "$fail app(s) differ from vendor/$Lib." }
+Write-Host "Every app matches vendor/$Lib."

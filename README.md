@@ -58,6 +58,22 @@ num app antes do push.
 |---|---|---|
 | `assets/craft-fonts` | fonte única das fontes da suíte (antes espalhada em versões entre os apps) | as fontes vendored da suíte (CJK, árabe, hebraico, devanágari, latinas extras): build input `CRAFT_FONTS_DIR`, que cada app aponta para `assets/craft-fonts` no `.cargo/config.toml`. Espelho em `<app>/assets/craft-fonts` **só nos apps que embutem essas escritas** (mind, obsidian, office, paint, pdf, photo, sheets, slides e vector; keys, image, utils e player não carregam): `sync.ps1 -Asset craft-fonts`. |
 
+## Vendored forks (`vendor/`)
+
+Every app carries its own copy of the forked `egui` and `winit` (`libs/egui`, `libs/winit`; patches listed
+in their `PATCHES.md`). `vendor/<lib>` here is the **canonical code** of those forks: every `*.rs`, `*.wgsl`,
+`Cargo.toml` and the `PATCHES.md`, with LF. Media, test snapshots and the rest of the tree stay in the apps.
+
+- **Guard:** each app's `scripts/check-mirror.sh` compares the code of `libs/egui` and `libs/winit` with
+  `vendor/` (CRLF read as LF), and the code of `libs/local-ai` with the
+  [`Styx-Studios/local-ai`](https://github.com/Styx-Studios/local-ai) repository, its single source.
+  Equal to the current source: ok; equal to an older one: warning; anything else: error, with the files.
+- **Push to the apps:** `powershell -ExecutionPolicy Bypass -File scripts/vendor.ps1 -Lib egui -Mode push`
+  (`-Dirs <app folder>` for a worktree). `-Mode verify` only compares.
+- **Changing the fork** (new patch, rebase on the upstream): do it in a pilot app, then
+  `vendor.ps1 -Lib egui -Mode pull -From <pilot app folder>`, commit `vendor/egui`, push to the other apps.
+- Never reformat a vendored tree (`cargo fmt --all` does): the guard reads that as drift.
+
 ## Fluxo de mudança
 
 1. Edite **aqui** e rode `sync.ps1 -Mode push`.
