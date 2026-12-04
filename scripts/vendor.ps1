@@ -1,10 +1,12 @@
 ﻿# vendor.ps1 - keeps the code of the vendored forks (libs/egui, libs/winit) equal in every app.
-# The canonical code lives in vendor/<Lib> here: *.rs, *.wgsl, every Cargo.toml and PATCHES.md, with LF.
-# Media, snapshots and the rest of each app's libs/<Lib> are the app's own and are not touched.
+# The canonical code lives in vendor/<Lib> here: everything the build reads (*.rs, *.wgsl, *.glsl, *.ttf,
+# every Cargo.toml, PATCHES.md, eframe's data/icon.png, the *.js/*.dat winit includes from src/), text
+# with LF, binaries as they are. Media, snapshots and the rest of each app's libs/<Lib> are the app's own
+# and are not touched.
 # The apps' scripts/check-mirror.sh compares the same files (CRLF read as LF) and fails on drift.
 # Usage (at the root of the local-libs):
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode verify               # source x apps, changes nothing
-#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push [-Apps a,b]     # source -> apps
+#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push [-Apps a,b]     # source -> apps and the template
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode push -Dirs C:\Dev\worktree-claude\local-x-tema
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode pull -From C:\Dev\worktree-claude\local-x-tema
 #     # app -> source: after changing the fork in a pilot app (a new patch, a rebase on the upstream)
@@ -25,6 +27,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "vendor\$Lib"
 $appRel = "libs\$Lib"
 $appsRoot = 'C:\Dev\Styx-Studios'   # on the Arch: ~/Dev/dev-arch/Styx-Studios
+# The template is pushed with the apps: an app born from it must already carry the suite's fork.
+$template = 'C:\Dev\Styx-Studios-Crates\local-app-template'   # on the Arch: ~/Dev/dev-arch/Styx-Studios-Crates/local-app-template
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
 # The files that are compared: relative path (with /) -> full path.
@@ -33,13 +37,16 @@ function Get-CodeFiles([string]$dir) {
   if (-not (Test-Path $dir)) { return $map }
   foreach ($f in Get-ChildItem $dir -Recurse -File) {
     $rel = $f.FullName.Substring($dir.Length + 1).Replace('\', '/')
-    if ($rel -match '(\.rs|\.wgsl|(^|/)Cargo\.toml|^PATCHES\.md)$') { $map[$rel] = $f.FullName }
+    if ($rel -match '(\.rs|\.wgsl|\.glsl|\.ttf|(^|/)Cargo\.toml)$' -or $rel -match '^(PATCHES\.md|crates/eframe/data/icon\.png)$' -or $rel -match '^src/.*\.(js|dat)$') {
+      $map[$rel] = $f.FullName
+    }
   }
   $map
 }
 
-# The bytes with CRLF read as LF.
+# The bytes with CRLF read as LF (binaries as they are).
 function Get-Lf([string]$path) {
+  if ($path -match '\.(ttf|png)$') { return , [System.IO.File]::ReadAllBytes($path) }
   # Latin-1 maps every byte to one char and back, so this is a byte-level replace.
   $latin1 = [System.Text.Encoding]::GetEncoding(28591)
   $text = $latin1.GetString([System.IO.File]::ReadAllBytes($path))
@@ -83,7 +90,11 @@ function Compare-Code([string]$a, [string]$b) {
 
 if ($Mode -eq 'pull') {
   if (-not $From) { throw 'pull needs -From <app folder>' }
-  $n = Copy-Code (Join-Path $From $appRel) $src
+  # A wrong -From would empty vendor/<Lib>: the app folder must hold the fork.
+  $fromLib = Join-Path $From $appRel
+  if (-not (Test-Path (Join-Path $fromLib 'Cargo.toml'))) { throw "pull: $fromLib is not a vendored $Lib (no Cargo.toml)" }
+  if ((Get-CodeFiles $fromLib).Count -lt 10) { throw "pull: $fromLib has almost no code; refusing to empty vendor/$Lib" }
+  $n = Copy-Code $fromLib $src
   Write-Host "vendor/$Lib <- $From : $n file(s) changed. Commit vendor/$Lib, then push to the other apps."
   exit 0
 }
@@ -94,9 +105,11 @@ $Dirs = @($Dirs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Dirs.Count -gt 0) {
   $Apps = $Dirs
 } elseif ($Apps.Count -eq 0) {
-  $Apps = Get-ChildItem $appsRoot -Directory |
+  $Apps = @(Get-ChildItem $appsRoot -Directory |
     Where-Object { Test-Path (Join-Path $_.FullName $appRel) } |
-    ForEach-Object { $_.Name }
+    ForEach-Object { $_.FullName })
+  if (Test-Path (Join-Path $template $appRel)) { $Apps += $template }
+  $Dirs = $Apps
 }
 
 $fail = 0
