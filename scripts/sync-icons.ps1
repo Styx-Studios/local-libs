@@ -29,7 +29,8 @@ $icons = @(
   @{ Png = 'local-keys.png';    App = 'local-keys';      Src = 'assets\app-icon\hicolor\128x128\apps\local-keys.png' },
   @{ Png = 'local-utils.png';   App = 'local-utils';     Src = 'assets\app-icon\hicolor\128x128\apps\local-utils.png' },
   @{ Png = 'local-player.png';  App = 'local-player-rs'; Src = 'assets\app-icon\hicolor\128x128\apps\local-player-rs.png' },
-  @{ Png = 'localsound.png';    App = 'local-sound';     Src = 'assets\app-icon\hicolor\128x128\apps\com.localsound.app.png' }
+  @{ Png = 'localsound.png';    App = 'local-sound';     Src = 'assets\app-icon\hicolor\128x128\apps\com.localsound.app.png' },
+  @{ Png = 'localagenda.png';   App = 'local-agenda';    Src = 'assets\app-icon\hicolor\128x128\apps\com.localagenda.app.png' }
 )
 
 function Get-Sha([string]$path) {
