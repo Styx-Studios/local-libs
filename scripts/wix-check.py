@@ -1,7 +1,8 @@
 r"""Compila o .wxs de um app numa ref do git com binários falsos: valida o instalador MSI (sintaxe,
 Ids, componentes, extensões do WiX) sem o build de release, em segundos.
 
-uso: python -I wix-check.py <repo-do-app> <ref> <wxs-relativo> <package.ps1-relativo>
+uso: python -I wix-check.py <repo-do-app> <ref | --worktree> <wxs-relativo> <package.ps1-relativo>
+     (--worktree lê o disco em vez de uma ref: é o que o `cargo xtask ci` dos apps usa no Windows)
      WIX_SCOPE=perUser python -I wix-check.py ...   # MSIs com $(var.Scope) (office, sheets, slides)
 ex.: python -I wix-check.py C:/Dev/Styx-Studios/local-pdf HEAD packaging/windows/localpdf.wxs packaging/windows/package.ps1
 
@@ -21,6 +22,11 @@ repo, ref, wxs_rel, ps1_rel = sys.argv[1:5]
 
 
 def show(path):
+    if ref == "--worktree":  # o disco como está (gate local: inclui o que ainda não foi commitado)
+        try:
+            return open(os.path.join(repo, path), "rb").read()
+        except OSError as e:
+            raise subprocess.CalledProcessError(1, ["read", path]) from e
     return subprocess.run(["git", "-C", repo, "show", f"{ref}:{path}"], capture_output=True, check=True).stdout
 
 
