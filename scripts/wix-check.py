@@ -1,7 +1,8 @@
 r"""Compila o .wxs de um app numa ref do git com binários falsos: valida o instalador MSI (sintaxe,
 Ids, componentes, extensões do WiX) sem o build de release, em segundos.
 
-uso: python -I wix-check.py <repo-do-app> <ref> <wxs-relativo> <package.ps1-relativo>
+uso: python -I wix-check.py <repo-do-app> <ref | --worktree> <wxs-relativo> <package.ps1-relativo>
+     (--worktree lê o disco em vez de uma ref: é o que o `cargo xtask ci` dos apps usa no Windows)
      WIX_SCOPE=perUser python -I wix-check.py ...   # MSIs com $(var.Scope) (office, sheets, slides)
 ex.: python -I wix-check.py C:/Dev/Styx-Studios/local-pdf HEAD packaging/windows/localpdf.wxs packaging/windows/package.ps1
 
@@ -21,6 +22,11 @@ repo, ref, wxs_rel, ps1_rel = sys.argv[1:5]
 
 
 def show(path):
+    if ref == "--worktree":  # o disco como está (gate local: inclui o que ainda não foi commitado)
+        try:
+            return open(os.path.join(repo, path), "rb").read()
+        except OSError as e:
+            raise subprocess.CalledProcessError(1, ["read", path]) from e
     return subprocess.run(["git", "-C", repo, "show", f"{ref}:{path}"], capture_output=True, check=True).stdout
 
 
@@ -45,13 +51,20 @@ for name in sorted(set(re.findall(r"'([\w.-]+\.wxs)'", ps1)) - {os.path.basename
     open(path, "w", encoding="utf-8").write(text)
     extra_wxs.append(path)
     wxs += text  # its $(var.*) need defines too
-# Arquivos incluídos pelo wxs (wxi, licença rtf…) ao lado dele, da mesma ref.
-for inc in re.findall(r'<\?include\s+([^?]+?)\s*\?>', wxs):
-    p = os.path.join(os.path.dirname(wxs_rel), inc).replace("\\", "/")
+# Arquivos que o wxs lê do repo, da mesma ref: os incluídos (wxi), os de `$(sys.SOURCEFILEDIR)` (o modelo do
+# "Novo documento" do Writer, Sheets e Slides) e os de caminho relativo puro (licença rtf, banner…). O que não
+# está no git (gerado pelo package.ps1) fica de fora: aí o wxs usa $(var.*), que vira arquivo falso abaixo.
+wanted = set(re.findall(r'<\?include\s+([^?]+?)\s*\?>', wxs))
+wanted |= set(re.findall(r'\$\(sys\.SOURCEFILEDIR\)([^"<>$]+)', wxs))
+wanted |= {p for p in re.findall(r'\b(?:Source|SourceFile|Value)="([^"$:<>]+\.\w{2,5})"', wxs) if not os.path.isabs(p)}
+for rel_inc in sorted(wanted):
+    p = os.path.normpath(os.path.join(os.path.dirname(wxs_rel), rel_inc)).replace("\\", "/")
     try:
-        open(os.path.join(work, p), "wb").write(show(p))
+        data = show(p)
     except subprocess.CalledProcessError:
-        pass
+        continue
+    os.makedirs(os.path.dirname(os.path.join(work, p)), exist_ok=True)
+    open(os.path.join(work, p), "wb").write(data)
 
 
 def bmp(path):
