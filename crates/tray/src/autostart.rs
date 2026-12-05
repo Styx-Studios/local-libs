@@ -27,15 +27,30 @@ pub struct Entry {
 
 /// The program to start: the AppImage when this runs from one (its mount path changes each run),
 /// else this executable.
+///
+/// On Linux a program replaced on disk while it runs (an update) reports its own path as
+/// `<path> (deleted)`: that is refused, since an entry written with it would start nothing.
 pub fn program() -> io::Result<PathBuf> {
-    program_from(std::env::var_os("APPIMAGE"), std::env::current_exe)
+    program_from(std::env::var_os("APPIMAGE"), std::env::current_exe, cfg!(target_os = "linux"))
 }
 
-fn program_from(appimage: Option<std::ffi::OsString>, current_exe: impl FnOnce() -> io::Result<PathBuf>) -> io::Result<PathBuf> {
-    match appimage.filter(|v| !v.is_empty()) {
-        Some(appimage) => Ok(PathBuf::from(appimage)),
-        None => current_exe(),
+fn program_from(appimage: Option<std::ffi::OsString>, current_exe: impl FnOnce() -> io::Result<PathBuf>, linux: bool) -> io::Result<PathBuf> {
+    if let Some(appimage) = appimage.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(appimage));
     }
+    let exe = current_exe()?;
+    if linux && replaced_on_disk(&exe) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("this program was replaced on disk while running ({}); restart the app and try again", exe.display()),
+        ));
+    }
+    Ok(exe)
+}
+
+/// The mark the Linux kernel appends to `/proc/self/exe` when the file was unlinked.
+fn replaced_on_disk(exe: &Path) -> bool {
+    exe.as_os_str().to_string_lossy().ends_with(" (deleted)")
 }
 
 /// The Windows command line: the program in quotes (its path may have spaces), then the arguments.
@@ -269,10 +284,23 @@ mod tests {
     #[test]
     fn an_appimage_starts_the_appimage_not_its_mount() {
         let exe = || Ok(PathBuf::from("/tmp/.mount_x/usr/bin/app"));
-        assert_eq!(program_from(Some("/home/u/App.AppImage".into()), exe).unwrap(), PathBuf::from("/home/u/App.AppImage"));
-        assert_eq!(program_from(Some("".into()), exe).unwrap(), PathBuf::from("/tmp/.mount_x/usr/bin/app"));
-        assert_eq!(program_from(None, exe).unwrap(), PathBuf::from("/tmp/.mount_x/usr/bin/app"));
-        assert!(program_from(None, || Err(io::Error::other("gone"))).is_err());
+        assert_eq!(program_from(Some("/home/u/App.AppImage".into()), exe, true).unwrap(), PathBuf::from("/home/u/App.AppImage"));
+        assert_eq!(program_from(Some("".into()), exe, true).unwrap(), PathBuf::from("/tmp/.mount_x/usr/bin/app"));
+        assert_eq!(program_from(None, exe, true).unwrap(), PathBuf::from("/tmp/.mount_x/usr/bin/app"));
+        assert!(program_from(None, || Err(io::Error::other("gone")), true).is_err());
+    }
+
+    #[test]
+    fn a_program_replaced_while_running_is_refused_on_linux() {
+        let gone = || Ok(PathBuf::from("/usr/bin/local-utils (deleted)"));
+        let err = program_from(None, gone, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("replaced on disk") && err.to_string().contains("/usr/bin/local-utils (deleted)"), "{err}");
+        // The AppImage's own path is not the mount's: it survives the replaced mount.
+        assert_eq!(program_from(Some("/home/u/App.AppImage".into()), gone, true).unwrap(), PathBuf::from("/home/u/App.AppImage"));
+        // Elsewhere the words are just a file name.
+        assert_eq!(program_from(None, gone, false).unwrap(), PathBuf::from("/usr/bin/local-utils (deleted)"));
+        assert!(!replaced_on_disk(Path::new("/opt/deleted/app")));
     }
 
     #[test]
