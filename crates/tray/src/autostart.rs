@@ -53,6 +53,12 @@ fn replaced_on_disk(exe: &Path) -> bool {
     exe.as_os_str().to_string_lossy().ends_with(" (deleted)")
 }
 
+/// The same error with what was being done in front of it: a bare "Access is denied." tells the user
+/// nothing.
+fn context(what: impl std::fmt::Display, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
 /// The Windows command line: the program in quotes (its path may have spaces), then the arguments.
 pub fn command_line(program: &Path, args: &[&str]) -> String {
     let mut line = format!("\"{}\"", program.display());
@@ -92,7 +98,7 @@ pub mod xdg {
     use std::io;
     use std::path::{Path, PathBuf};
 
-    use super::Entry;
+    use super::{Entry, context};
 
     /// The user's autostart folder: `$XDG_CONFIG_HOME/autostart`, else `$HOME/.config/autostart`.
     /// The spec ignores a relative `XDG_CONFIG_HOME`.
@@ -177,11 +183,12 @@ pub mod xdg {
     pub fn set_in(dir: &Path, entry: &Entry, on: bool, program: &Path) -> io::Result<()> {
         let file = dir.join(entry.desktop_file);
         if on {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|e| context(format_args!("create the autostart folder {}", dir.display()), e))?;
             write_atomic(&file, desktop_entry(entry, program).as_bytes())
+                .map_err(|e| context(format_args!("write the autostart entry {}", file.display()), e))
         } else {
             match std::fs::remove_file(&file) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(format_args!("remove the autostart entry {}", file.display()), e)),
                 _ => Ok(()),
             }
         }
@@ -196,7 +203,7 @@ mod imp {
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 
-    use super::{Entry, command_line};
+    use super::{Entry, command_line, context};
 
     /// The Run key of the current user.
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -209,12 +216,15 @@ mod imp {
     }
 
     pub fn set(entry: &Entry, on: bool, program: &Path) -> io::Result<()> {
-        let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)?;
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+            .map_err(|e| context(format_args!(r"open HKCU\{RUN_KEY}"), e))?;
         if on {
             key.set_value(entry.run_value, &command_line(program, entry.args))
+                .map_err(|e| context(format_args!("write the Run value \"{}\"", entry.run_value), e))
         } else {
             match key.delete_value(entry.run_value) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(format_args!("remove the Run value \"{}\"", entry.run_value), e)),
                 _ => Ok(()),
             }
         }
@@ -391,7 +401,8 @@ mod tests {
         let blocked = Entry { desktop_file: "blocked.desktop", ..PLAIN };
         std::fs::create_dir(dir.join("blocked.desktop")).unwrap();
         std::fs::write(dir.join("blocked.desktop").join("keep"), "x").unwrap();
-        assert!(xdg::set_in(&dir, &blocked, true, Path::new("/opt/lu")).is_err());
+        let err = xdg::set_in(&dir, &blocked, true, Path::new("/opt/lu")).unwrap_err();
+        assert!(err.to_string().starts_with("write the autostart entry ") && err.to_string().contains("blocked.desktop"), "{err}");
         assert_eq!(names(&dir), ["blocked.desktop", PLAIN.desktop_file], "the failed write cleans its temporary file");
         assert_eq!(std::fs::read_to_string(dir.join(PLAIN.desktop_file)).unwrap(), before);
     }
