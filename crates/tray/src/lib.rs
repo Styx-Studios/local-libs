@@ -31,7 +31,10 @@
 //! A live [`Tray`] is not a promise that the user can see an icon. **Never make the tray the only
 //! way to reach the app or to quit it.**
 //!
-//! One tray per process: on Windows the handlers of `tray-icon` are global.
+//! **One tray per process, for the life of the process.** On Windows `tray-icon` keeps its event
+//! handlers in a set-once global: a second `spawn` could not replace them, and its icon's clicks would
+//! go to the first tray's channel. So there the second `spawn` (even after the first [`Tray`] was
+//! dropped) puts no icon, logs a warning and returns `None`.
 //!
 //! [`autostart`] is the other half of an app that lives in the tray: an entry that starts it at
 //! sign-in. It needs no tray backend: with the default `tray` feature off the crate is `autostart`

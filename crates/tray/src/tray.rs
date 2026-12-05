@@ -25,6 +25,22 @@ mod imp {
     }
 }
 
+/// A claim that can be taken once and never given back.
+#[cfg(any(windows, test))]
+pub(crate) struct Once(std::sync::atomic::AtomicBool);
+
+#[cfg(any(windows, test))]
+impl Once {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// `true` for the first caller only.
+    pub(crate) fn claim(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// What an app puts in the tray. `C` is the app's own command type: the tray only carries it.
 pub struct Spec<C> {
     /// The app's stable name, ASCII with no spaces (`"local-keys"`): the item's id on Linux, the
@@ -58,4 +74,17 @@ where
     C: Clone + Send + Sync + 'static,
 {
     imp::spawn(spec, to).map(|host| Tray { _host: host })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Once;
+
+    #[test]
+    fn the_process_tray_is_claimed_once() {
+        let once = Once::new();
+        assert!(once.claim());
+        assert!(!once.claim(), "a second tray would send its clicks to the first one's channel");
+        assert!(!once.claim());
+    }
 }
