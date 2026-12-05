@@ -132,6 +132,26 @@ pub mod xdg {
         )
     }
 
+    /// Writes `file` whole or not at all: the text goes to a temporary file next to it, which is then
+    /// renamed over it. A crash or a full disk mid-write leaves the old entry (or none), never half of
+    /// one for the session manager to read at the next sign-in.
+    fn write_atomic(file: &Path, contents: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+        let mut name = std::ffi::OsString::from(".");
+        name.push(file.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the entry has no file name"))?);
+        name.push(format!(".{}.tmp", std::process::id()));
+        let tmp = file.with_file_name(name);
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(contents)?;
+            f.sync_all()
+        });
+        let done = written.and_then(|()| std::fs::rename(&tmp, file));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        done
+    }
+
     /// Is the entry in `dir`?
     pub fn enabled_in(dir: &Path, entry: &Entry) -> bool {
         dir.join(entry.desktop_file).is_file()
@@ -143,7 +163,7 @@ pub mod xdg {
         let file = dir.join(entry.desktop_file);
         if on {
             std::fs::create_dir_all(dir)?;
-            std::fs::write(&file, desktop_entry(entry, program))
+            write_atomic(&file, desktop_entry(entry, program).as_bytes())
         } else {
             match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -316,5 +336,35 @@ mod tests {
         xdg::set_in(&dir, &PLAIN, false, Path::new("/opt/lu")).unwrap();
         assert!(!xdg::enabled_in(&dir, &PLAIN));
         xdg::set_in(&dir, &PLAIN, false, Path::new("/opt/lu")).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_entry_is_written_through_a_temporary_file_that_does_not_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("autostart");
+        xdg::set_in(&dir, &PLAIN, true, Path::new("/opt/lu")).unwrap();
+        xdg::set_in(&dir, &PLAIN, true, Path::new("/opt/new")).unwrap();
+        assert_eq!(names(&dir), [PLAIN.desktop_file], "the entry alone, no temporary file left");
+    }
+
+    #[test]
+    fn a_write_that_fails_keeps_the_entry_that_was_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("autostart");
+        xdg::set_in(&dir, &PLAIN, true, Path::new("/opt/lu")).unwrap();
+        let before = std::fs::read_to_string(dir.join(PLAIN.desktop_file)).unwrap();
+        // The rename cannot replace a directory: the new text never lands, and the old one is whole.
+        let blocked = Entry { desktop_file: "blocked.desktop", ..PLAIN };
+        std::fs::create_dir(dir.join("blocked.desktop")).unwrap();
+        std::fs::write(dir.join("blocked.desktop").join("keep"), "x").unwrap();
+        assert!(xdg::set_in(&dir, &blocked, true, Path::new("/opt/lu")).is_err());
+        assert_eq!(names(&dir), ["blocked.desktop", PLAIN.desktop_file], "the failed write cleans its temporary file");
+        assert_eq!(std::fs::read_to_string(dir.join(PLAIN.desktop_file)).unwrap(), before);
     }
 }
