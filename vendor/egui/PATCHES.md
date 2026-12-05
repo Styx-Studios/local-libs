@@ -55,6 +55,15 @@ test. E4 is storytold/egui `c01acc2` on 0.37's `unsafe` `Clipboard::new`; it is 
 needs the `craft/0.30.13-lang` pin. The local E4/P2b follow-up below replaces E4's temporary
 PRIMARY gap once the reviewed winit W15P API is pinned.
 
+## Local suite patches (Styx-Studios, on top of storytold/egui `next`)
+
+The Local suite vendors storytold/egui `next` at `079906a` and keeps these patches of its own on top. They
+have their own numbers (`S<n>`), so they never collide with the upstream's `E<n>` rows above.
+
+| # | Since | Crate | Change | Upstream | Source in the suite |
+|---|---|---|---|---|---|
+| S1 | 2026-11-19 (called E22 in the suite before the upstream took that number) | egui | the window title bar's close X paints the hover/press background (`weak_bg_fill`) like any other button | not proposed | suite shell (dialog X with hover) |
+
 ## Local migration follow-ups (not yet committed)
 
 ### Local E4/P2b: bounded asynchronous Wayland clipboard and PRIMARY bridge
