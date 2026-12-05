@@ -31,10 +31,17 @@ $appsRoot = 'C:\Dev\Styx-Studios'   # on the Arch: ~/Dev/dev-arch/Styx-Studios
 $template = 'C:\Dev\Styx-Studios-Crates\local-app-template'   # on the Arch: ~/Dev/dev-arch/Styx-Studios-Crates/local-app-template
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# A folder as an absolute path without a trailing separator: the relative keys below are cut from it, so
+# a relative or slash-ended path would give wrong keys (and Copy-Code would delete what it just copied).
+function Get-FullDir([string]$dir) {
+  (Resolve-Path -LiteralPath $dir).ProviderPath.TrimEnd([char]92, [char]47)
+}
+
 # The files that are compared: relative path (with /) -> full path.
 function Get-CodeFiles([string]$dir) {
   $map = @{}
-  if (-not (Test-Path $dir)) { return $map }
+  if (-not (Test-Path -LiteralPath $dir)) { return $map }
+  $dir = Get-FullDir $dir
   foreach ($f in Get-ChildItem $dir -Recurse -File) {
     $rel = $f.FullName.Substring($dir.Length + 1).Replace('\', '/')
     if ($rel -match '(\.rs|\.wgsl|\.glsl|\.ttf|(^|/)Cargo\.toml)$' -or $rel -match '^(PATCHES\.md|crates/eframe/data/icon\.png)$' -or $rel -match '^src/.*\.(js|dat)$') {
@@ -90,6 +97,8 @@ function Compare-Code([string]$a, [string]$b) {
 
 if ($Mode -eq 'pull') {
   if (-not $From) { throw 'pull needs -From <app folder>' }
+  if (-not (Test-Path -LiteralPath $From)) { throw "pull: -From $From does not exist" }
+  $From = Get-FullDir $From
   # A wrong -From would empty vendor/<Lib>: the app folder must hold the fork.
   $fromLib = Join-Path $From $appRel
   if (-not (Test-Path (Join-Path $fromLib 'Cargo.toml'))) { throw "pull: $fromLib is not a vendored $Lib (no Cargo.toml)" }
@@ -101,7 +110,10 @@ if ($Mode -eq 'pull') {
 
 if (-not (Test-Path $src)) { throw "source missing: $src" }
 $Apps = @($Apps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-$Dirs = @($Dirs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Dirs = @($Dirs | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object {
+  if (-not (Test-Path -LiteralPath $_)) { throw "-Dirs: $_ does not exist" }
+  Get-FullDir $_
+})
 if ($Dirs.Count -gt 0) {
   $Apps = $Dirs
 } elseif ($Apps.Count -eq 0) {
