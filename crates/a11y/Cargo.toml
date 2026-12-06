@@ -1,6 +1,6 @@
 [package]
 name = "craft-a11y"
-description = "The suite's accessibility check for tests: every interactive control of a screen has a name, and Tab reaches it"
+description = "The suite's keyboard-reach check for tests: Tab reaches every enabled input widget of a screen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
