@@ -59,7 +59,7 @@ whose `deny.toml` does not exempt the crate; the local `cargo check`, clippy and
 
 | Asset | Origin | What it is |
 |---|---|---|
-| `assets/craft-fonts` | the single source of the suite's fonts (before, spread in versions across the apps) | the suite's vendored fonts (CJK, Arabic, Hebrew, Devanagari, extra Latin): the build input `CRAFT_FONTS_DIR`, which each app points at `assets/craft-fonts` in `.cargo/config.toml`. Mirrored in `<app>/assets/craft-fonts` **only in the apps that embed those scripts** (mind, obsidian, office, paint, pdf, photo, sheets, slides and vector; keys, image, utils and player do not carry them): `sync.ps1 -Asset craft-fonts`. |
+| `assets/craft-fonts` | the single source of the suite's fonts (before, spread in versions across the apps) | the suite's vendored fonts (CJK, Arabic, Hebrew, Devanagari, extra Latin): the build input `CRAFT_FONTS_DIR`, which each app points at `assets/craft-fonts` in `.cargo/config.toml`. Mirrored in `<app>/assets/craft-fonts` **only in the apps that embed those scripts** (keys, image, utils and player do not carry them): `sync.ps1 -Asset craft-fonts`. |
 
 ## Vendored forks (`vendor/`)
 
