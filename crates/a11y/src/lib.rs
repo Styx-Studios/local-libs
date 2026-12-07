@@ -39,10 +39,10 @@ pub enum Problem {
     /// walk ends here: `unchecked` expected controls never had focus and are not listed. Skipping a
     /// role does not help; the control has to let go of Tab, or the test walks the screen without it.
     Trap { unchecked: usize },
-    /// The last stop before focus was lost: a press of Tab left nothing focused (the control it went
-    /// to was rebuilt under another id, or something cleared the focus), or a stop was gone from the
-    /// screen when the walk ended; Tab then starts over from the first stop. The walk ends here:
-    /// `unchecked` expected controls never had focus and are not listed.
+    /// The last stop before focus was lost: the next press of Tab left nothing focused (the control
+    /// it went to was rebuilt under another id, or something cleared the focus), and the press after
+    /// it starts over from the first stop. `unchecked` expected controls never had focus and are not
+    /// listed, as with a trap.
     Lost { unchecked: usize },
     /// No accessible name (a label, or a hint in an empty text field): a screen reader announces only
     /// the role. Reported for every input widget on screen, disabled ones included, whether or not
@@ -209,16 +209,9 @@ pub fn not_reached_by_tab<State>(harness: &mut Harness<'_, State>, options: &Opt
 
     let now = nodes(harness, options);
     let missed: Vec<Control> = wanted.into_iter().filter(|c| !visited.contains(&c.id) && now.iter().any(|(n, _)| n.id == c.id)).collect();
-    // Focus that vanished mid-walk hides everything after it, like a trap: a stop that is no longer on
-    // screen (Tab starts over from the first stop after it), or presses that left nothing focused.
-    // With nothing missed it was the end of the round. Reported at the last stop still on screen.
-    let on_screen = |id: &NodeId| now.iter().any(|(n, _)| n.id == *id);
-    let vanished = visited.iter().rposition(|id| !on_screen(id));
-    let lost_at = match (missed.is_empty(), vanished, lost) {
-        (true, ..) | (false, None, false) => None,
-        (false, Some(gone), _) => visited[..gone].iter().rev().find(|id| on_screen(id)).or(visited.get(gone)).copied(),
-        (false, None, true) => visited.last().copied(),
-    };
+    // Focus that vanished mid-walk hides what comes after it, like a trap; with nothing missed the
+    // idle press was the end of the round.
+    let lost_at = if lost && !missed.is_empty() { visited.last().copied() } else { None };
     if let Some(id) = trap.or(lost_at) {
         let unchecked = missed.len();
         let at = now.into_iter().map(|(c, _)| c).find(|c| c.id == id);
@@ -246,7 +239,7 @@ pub fn assert_tab_reaches_all<State>(harness: &mut Harness<'_, State>, screen: &
 pub fn assert_tab_reaches_all_with<State>(harness: &mut Harness<'_, State>, screen: &str, options: &Options) {
     let findings = not_reached_by_tab(harness, options);
     let lines: Vec<String> = findings.iter().map(ToString::to_string).collect();
-    assert!(findings.is_empty(), "{screen}: Tab does not reach every control ({} finding(s)):\n{}", findings.len(), lines.join("\n"));
+    assert!(findings.is_empty(), "{screen}: keyboard and name check failed ({} finding(s)):\n{}", findings.len(), lines.join("\n"));
 }
 
 #[cfg(test)]

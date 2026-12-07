@@ -159,7 +159,7 @@ fn a_control_that_leaves_with_focus_is_not_reported() {
 }
 
 #[test]
-#[should_panic(expected = "settings: Tab does not reach every control (1 finding(s)):\nSlider \"Drawn by hand\"")]
+#[should_panic(expected = "settings: keyboard and name check failed (1 finding(s)):\nSlider \"Drawn by hand\"")]
 fn the_assertion_names_the_screen_and_the_control() {
     let mut h = harness(|ui| {
         let _ = ui.button("First");
@@ -202,5 +202,5 @@ fn focus_lost_mid_walk_is_reported_at_the_last_stop() {
     h.run_steps(2);
     let found = not_reached_by_tab(&mut h, &Options::default());
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(matches!(found[0].problem, Problem::Lost { unchecked } if unchecked >= 1), "{found:?}");
+    assert_eq!((found[0].problem, found[0].name.as_str()), (Problem::Lost { unchecked: 1 }, "First"), "{found:?}");
 }
