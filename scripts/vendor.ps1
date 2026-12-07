@@ -111,6 +111,8 @@ if ($Mode -eq 'pull') {
   $fromLib = Join-Path $From $appRel
   if (-not (Test-Path (Join-Path $fromLib 'Cargo.toml'))) { throw "pull: $fromLib is not a vendored $Lib (no Cargo.toml)" }
   if ((Get-CodeFiles $fromLib).Count -lt 10) { throw "pull: $fromLib has almost no code; refusing to empty vendor/$Lib" }
+  # A pilot branch cut before the app's main received a newer fork would write that older code back here.
+  Assert-SourceCurrent $From -Offline:$Offline
   $n = Copy-Code $fromLib $src
   Write-Host "vendor/$Lib <- $From : $n file(s) changed. Commit vendor/$Lib, then push to the other apps."
   exit 0
