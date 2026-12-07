@@ -1,0 +1,17 @@
+# source-current.ps1 - dot-sourced by sync.ps1 and vendor.ps1.
+# Refuses to copy from (or into) a source checkout that does not contain origin/main. On a machine that
+# has not pulled, a push would roll the apps back to old code, and vendor.ps1's pull would write a pilot
+# app's fork over a stale vendor/. A checkout ahead of origin/main (the branch carrying the change that
+# is being rolled out) is fine.
+function Assert-SourceCurrent([string]$repo, [switch]$Offline) {
+  if ($Offline) { Write-Warning 'source not checked against origin/main (-Offline)'; return }
+  & git -C $repo fetch -q origin
+  if ($LASTEXITCODE -ne 0) {
+    throw 'git fetch failed: the source cannot be checked against origin/main. Fix the network, or pass -Offline to copy anyway.'
+  }
+  & git -C $repo merge-base --is-ancestor origin/main HEAD
+  if ($LASTEXITCODE -ne 0) {
+    $behind = & git -C $repo rev-list --count HEAD..origin/main
+    throw "the source checkout ($repo) is $behind commit(s) behind origin/main: pull (or rebase the branch) first. Nothing was copied."
+  }
+}

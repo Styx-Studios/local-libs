@@ -6,6 +6,7 @@
 #   powershell -File scripts/sync.ps1 -Crate x -Mode push -Dirs C:\Dev\worktree-claude\local-sheets-tema
 #     # pastas de app explicitas (worktrees); em push cria a copia se o app ainda nao tem a crate
 #   powershell -File scripts/sync.ps1 -Asset craft-fonts -Mode push     # asset: assets/<Asset> -> <app>/assets/<Asset>
+# push recusa quando este checkout esta atras do origin/main (da um git fetch); -Offline pula a conferencia.
 # Requer: PowerShell 5.1+, git nos repos. Rodar na raiz do repo local-libs.
 param(
   [ValidateSet('verify', 'push')] [string]$Mode = 'verify',
@@ -17,7 +18,9 @@ param(
   # Default: todos os apps que tiverem libs/craft-libs/crates/<Crate>
   [string[]]$Apps = @(),
   # Pastas de app (caminho completo) no lugar de -Apps; para worktrees e crate nova.
-  [string[]]$Dirs = @()
+  [string[]]$Dirs = @(),
+  # push sem conferir a fonte contra o origin/main (sem rede).
+  [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +38,9 @@ if ($Asset) {
 $appsRoot = 'C:\Dev\Styx-Studios'   # no Arch: ~/Dev/dev-arch/Styx-Studios
 
 if (-not (Test-Path $src)) { throw "fonte ausente: $src" }
+# push de uma fonte atras do origin/main levaria codigo velho aos apps (PC que nao deu pull).
+. (Join-Path $PSScriptRoot 'source-current.ps1')
+if ($Mode -eq 'push') { Assert-SourceCurrent $root -Offline:$Offline }
 
 # `powershell -File` entrega "a,b" como um texto so: separa aqui.
 $Apps = @($Apps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })

@@ -87,7 +87,9 @@ Other media, test snapshots and the rest of the tree stay in the apps.
 
 ## Change flow
 
-1. Edit **here** and run `sync.ps1 -Mode push`.
+1. Edit **here** and run `sync.ps1 -Mode push`. Push modes of `sync.ps1` and `vendor.ps1` (and the pull of
+   `vendor.ps1`) refuse a checkout that is behind `origin/main`, so a machine that has not pulled cannot
+   spread old code; `-Offline` skips the check.
 2. Commit this repository (`crates/` + `HASHES.<crate>` together) and push.
 3. Commit each changed app (the message points at the source commit) and push: each app's CI checks the
    build.

@@ -10,6 +10,8 @@
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode push -Dirs C:\Dev\worktree-claude\local-x-tema
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode pull -From C:\Dev\worktree-claude\local-x-tema
 #     # app -> source: after changing the fork in a pilot app (a new patch, a rebase on the upstream)
+# push and pull refuse to run when this checkout is behind origin/main (they `git fetch` first);
+# -Offline skips that check.
 # local-ai is not here: its source is the Styx-Studios/local-ai repository.
 param(
   [Parameter(Mandatory = $true)] [ValidateSet('egui', 'winit')] [string]$Lib,
@@ -19,7 +21,9 @@ param(
   # App folders (full path) instead of -Apps; for worktrees.
   [string[]]$Dirs = @(),
   # pull: the app folder whose code becomes the source.
-  [string]$From = ''
+  [string]$From = '',
+  # push/pull without checking this checkout against origin/main (no network).
+  [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,6 +98,10 @@ function Compare-Code([string]$a, [string]$b) {
   }
   foreach ($rel in ($y.Keys | Sort-Object)) { if (-not $x.ContainsKey($rel)) { "only in the app: $rel" } }
 }
+
+# push from, or pull into, a checkout behind origin/main would spread or overwrite with old code.
+. (Join-Path $PSScriptRoot 'source-current.ps1')
+if ($Mode -ne 'verify') { Assert-SourceCurrent $root -Offline:$Offline }
 
 if ($Mode -eq 'pull') {
   if (-not $From) { throw 'pull needs -From <app folder>' }
