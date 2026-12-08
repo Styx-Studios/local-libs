@@ -1,7 +1,8 @@
 name: Advisories
 
-# Once a week, `cargo deny check advisories` over the lock of every app and of local-ai, each with
-# its own deny.toml. A new advisory then shows up here, with a week to act, and not in the CI of
+# Once a week, `cargo deny check advisories` over the lock of every app and of the template, each
+# with its own deny.toml. local-ai is not here: its own lock resolves the crates.io `rustls-rustcrypto`,
+# which every app replaces with the suite's fork, so it describes no binary that ships. A new advisory then shows up here, with a week to act, and not in the CI of
 # the release that happens to come next. One issue in this repository lists what failed.
 on:
   schedule:
@@ -34,7 +35,6 @@ jobs:
           - Local-Utils
           - Local-Vector
           - Local-Writer
-          - local-ai
           - local-app-template
     steps:
       - uses: actions/checkout@v7
