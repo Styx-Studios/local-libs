@@ -1,8 +1,10 @@
-﻿# vendor.ps1 - keeps the code of the vendored forks (libs/egui, libs/winit) equal in every app.
+﻿# vendor.ps1 - keeps the code of the vendored forks (libs/egui, libs/winit, libs/rustls-rustcrypto) equal
+# in every app.
 # The canonical code lives in vendor/<Lib> here: everything the build reads (*.rs, *.wgsl, *.glsl, *.ttf,
 # every Cargo.toml, PATCHES.md, eframe's data/icon.png, the *.js/*.dat winit includes from src/), text
 # with LF, binaries as they are. Media, snapshots and the rest of each app's libs/<Lib> are the app's own
-# and are not touched.
+# and are not touched, except the few documents listed in $docFiles for a lib (rustls-rustcrypto's
+# README and licenses): push and pull copy them too, but nothing compares them.
 # The apps' scripts/check-mirror.sh compares the same files (CRLF read as LF) and fails on drift.
 # Usage (at the root of the local-libs):
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode verify               # source x apps, changes nothing
@@ -14,7 +16,7 @@
 # -Offline skips that check.
 # local-ai is not here: its source is the Styx-Studios/local-ai repository.
 param(
-  [Parameter(Mandatory = $true)] [ValidateSet('egui', 'winit')] [string]$Lib,
+  [Parameter(Mandatory = $true)] [ValidateSet('egui', 'winit', 'rustls-rustcrypto')] [string]$Lib,
   [ValidateSet('verify', 'push', 'pull')] [string]$Mode = 'verify',
   # Default: every app that has libs/<Lib>
   [string[]]$Apps = @(),
@@ -34,6 +36,11 @@ $appsRoot = 'C:\Dev\Styx-Studios'   # on the Arch: ~/Dev/dev-arch/Styx-Studios
 # The template is pushed with the apps: an app born from it must already carry the suite's fork.
 $template = 'C:\Dev\Styx-Studios-Crates\local-app-template'   # on the Arch: ~/Dev/dev-arch/Styx-Studios-Crates/local-app-template
 $utf8 = New-Object System.Text.UTF8Encoding($false)
+# Documents a push or pull carries along with the code (relative to libs/<Lib>, as LF). The guard does not
+# read them: they are not built, so a drift in them is not an error, but a push keeps them current.
+$docFiles = @{
+  'rustls-rustcrypto' = @('README.md', 'UPSTREAM-README.md', 'LICENSE-MIT', 'LICENSE-APACHE')
+}
 
 # A folder as an absolute path without a trailing separator: the relative keys below are cut from it, so
 # a relative or slash-ended path would give wrong keys (and Copy-Code would delete what it just copied).
@@ -70,11 +77,21 @@ function Get-LfHash([string]$path) {
 }
 
 # Makes $dst's code equal to $srcDir's: copies what differs (as LF), deletes code files $srcDir does
-# not have. Returns how many files changed.
+# not have, and copies the lib's documents ($docFiles) that differ. Returns how many files changed.
 function Copy-Code([string]$srcDir, [string]$dstDir) {
   $from = Get-CodeFiles $srcDir
   $to = Get-CodeFiles $dstDir
   $changed = 0
+  foreach ($doc in @($docFiles[$Lib])) {
+    if (-not $doc) { continue }
+    $a = Join-Path $srcDir $doc
+    if (-not (Test-Path -LiteralPath $a)) { continue }
+    $b = Join-Path $dstDir $doc
+    if ((Test-Path -LiteralPath $b) -and (Get-LfHash $a) -eq (Get-LfHash $b)) { continue }
+    New-Item -ItemType Directory -Force $dstDir | Out-Null
+    [System.IO.File]::WriteAllBytes($b, (Get-Lf $a))
+    $changed++
+  }
   foreach ($rel in $from.Keys) {
     $target = Join-Path $dstDir $rel.Replace('/', '\')
     if ($to.ContainsKey($rel) -and (Get-LfHash $to[$rel]) -eq (Get-LfHash $from[$rel])) { continue }
