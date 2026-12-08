@@ -352,6 +352,7 @@ mod tests {
     }
 
     // Child processes isolate environment overrides from parallel tests without unsafe set_var.
+    #[cfg(debug_assertions)] // a release build ignores the pretend variables
     #[test]
     fn pretend_versions_trigger_startup_prompts_for_every_app() {
         const CHILD: &str = "CRAFT_UPDATE_PRETEND_TEST_APP";

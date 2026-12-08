@@ -92,8 +92,13 @@ const TEST_SWITCHES: bool = cfg!(debug_assertions);
 
 /// The version this app counts as (see [`PRETEND_VAR`]).
 pub fn current_version(app: &App, fallback_pkg_version: &str) -> Option<Version> {
+    current_version_with(app, fallback_pkg_version, TEST_SWITCHES)
+}
+
+/// [`current_version`] with the test switches on or off, whatever the build.
+fn current_version_with(app: &App, fallback_pkg_version: &str, switches: bool) -> Option<Version> {
     let pretend = || std::env::var(pretend_var(app)).or_else(|_| std::env::var(PRETEND_VAR)).ok().and_then(|v| version::parse(&v));
-    TEST_SWITCHES.then(pretend).flatten().or_else(|| version::parse(fallback_pkg_version))
+    switches.then(pretend).flatten().or_else(|| version::parse(fallback_pkg_version))
 }
 
 fn pretend_var(app: &App) -> String {
@@ -445,12 +450,26 @@ pub fn update(
             #[cfg(windows)]
             Install::Portable(exe) => {
                 exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
-                windows_helper(app, paths, pid, exe, &Finish::Portable { zip: file, tmp: paths.cache.join(PORTABLE_STAGING) }, &sha256)
+                windows_helper(
+                    app,
+                    paths,
+                    pid,
+                    exe,
+                    &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
+                    &sha256,
+                )
             }
             #[cfg(windows)]
             Install::Standalone(exe) => {
                 exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
-                windows_helper(app, paths, pid, exe, &Finish::Portable { zip: file, tmp: paths.cache.join(PORTABLE_STAGING) }, &sha256)
+                windows_helper(
+                    app,
+                    paths,
+                    pid,
+                    exe,
+                    &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
+                    &sha256,
+                )
             }
             #[cfg(unix)]
             Install::Standalone(exe) => {
@@ -678,6 +697,13 @@ fn parse_helper_args(args: &[OsString]) -> Option<(u32, PathBuf, Finish, String)
 #[cfg_attr(not(windows), allow(dead_code))]
 fn msi_finish(file: &Path) -> Result<Finish, String> {
     install::msi_path(file).map(Finish::Msi)
+}
+
+/// The download's path with every link and junction resolved: the helper refuses a download it
+/// reaches through one (see [`hold_verified`]).
+#[cfg(windows)]
+fn resolved_download(file: &Path) -> Result<PathBuf, String> {
+    dunce::canonicalize(file).map_err(|e| format!("couldn't resolve {} ({e})", file.display()))
 }
 
 /// The cache folder the update helper is copied into.
@@ -944,9 +970,20 @@ fn hold_verified(file: &Path, sha256: &str) -> Result<std::fs::File, String> {
     /// `FILE_SHARE_READ` alone: others may read, as Windows Installer does, but not write or delete.
     const SHARE_READ: u32 = 1;
     let unreadable = |e: std::io::Error| format!("couldn't read {} ({e})", file.display());
+    // The installer opens the file by its path again. With a link or junction on the way, the
+    // path could be pointed at another file while this one is held; without one, a folder that
+    // holds an open file can't be renamed, so the path keeps naming the held file. The app hands
+    // over a resolved path, so a link here was put there afterwards.
+    let linked = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+    if let Some(link) = file.ancestors().find(|p| linked(p)) {
+        return Err(format!("{} is a link, so the update in {} wasn't installed", link.display(), file.display()));
+    }
     let mut held = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file).map_err(unreadable)?;
     let found = crate::http::sha256_reader(&mut held).map_err(unreadable)?;
-    if found.eq_ignore_ascii_case(sha256) {
+    if file.ancestors().any(linked) {
+        // Checked again with the file held: from here on the path can't change.
+        Err(format!("{} is reached through a link, so the update wasn't installed", file.display()))
+    } else if found.eq_ignore_ascii_case(sha256) {
         Ok(held)
     } else {
         Err(format!("{} changed after it was verified, so the update wasn't installed", file.display()))
@@ -1063,6 +1100,49 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"package", "reading stays possible: Windows Installer reads it");
         drop(held);
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The installer opens the download by path: the folders on the way can't be swapped while
+    /// the file is held, and a download reached through a junction is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_verified_download_keeps_its_path_and_is_not_reached_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let downloads = root.join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let file = downloads.join("update.msi");
+        std::fs::write(&file, b"package").unwrap();
+        let sha = crate::http::sha256_file(&file).unwrap();
+        let held = hold_verified(&file, &sha).unwrap();
+        assert!(std::fs::rename(&downloads, root.join("moved")).is_err(), "the folder was renamed under the held file");
+        drop(held);
+
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&downloads).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let error = hold_verified(&link.join("update.msi"), &sha).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
+        let _ = std::fs::remove_dir(&link);
+    }
+
+    /// A shipped app ignores the pretend variables: with the switches off only its own version counts.
+    #[test]
+    fn without_the_test_switches_only_the_real_version_counts() {
+        let child = "CRAFT_UPDATE_SWITCH_TEST_CHILD";
+        if std::env::var_os(child).is_some() {
+            let app = &crate::suite::LAUNCHER;
+            assert_eq!(current_version_with(app, "1.2.3", true), version::parse("0.0.1"));
+            assert_eq!(current_version_with(app, "1.2.3", false), version::parse("1.2.3"));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "self_update::tests::without_the_test_switches_only_the_real_version_counts", "--nocapture"])
+            .env(child, "1")
+            .env(PRETEND_VAR, "0.0.1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[cfg(unix)]

@@ -388,6 +388,8 @@ impl Http {
             req.call()
         }) {
             Ok(r) => r,
+            // Not a hiccup: the address, or a redirect on the way, isn't HTTPS.
+            Err(e @ ureq::Error::RequireHttpsOnly(_)) => return Err(AttemptError::Fatal(format!("couldn't connect: {e}"))),
             Err(e) => return Err(retry(format!("couldn't connect: {e}"), false)),
         };
         let status = resp.status().as_u16();
@@ -1198,9 +1200,13 @@ pub(crate) mod tests {
     #[test]
     fn a_plain_http_address_is_refused() {
         let http = Http::new(crate::TEST_AGENT).unwrap();
-        for result in [http.get_text("http://example.invalid/latest").map(drop), http.get_bytes("http://example.invalid/file", 16).map(drop)] {
+        let dir = tempfile::tempdir().unwrap();
+        let download = http.download("http://example.invalid/file", &dir.path().join("file"), 1, &"0".repeat(64), &Stop::default(), &mut |_| {});
+        for result in
+            [http.get_text("http://example.invalid/latest").map(drop), http.get_bytes("http://example.invalid/file", 16).map(drop), download]
+        {
             let error = result.unwrap_err();
-            assert!(error.to_lowercase().contains("https"), "{error}");
+            assert!(error.to_lowercase().contains("https only"), "{error}");
         }
     }
 }
