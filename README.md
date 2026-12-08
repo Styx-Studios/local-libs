@@ -63,17 +63,19 @@ whose `deny.toml` does not exempt the crate; the local `cargo check`, clippy and
 
 ## Vendored forks (`vendor/`)
 
-Every app carries its own copy of the forked `egui` and `winit` (`libs/egui`, `libs/winit`; patches listed
-in their `PATCHES.md`). `vendor/<lib>` here is the **canonical code** of those forks: everything the build
-reads (`*.rs`, `*.wgsl`, `*.glsl`, `*.ttf`, every `Cargo.toml`, the `PATCHES.md`, eframe's
-`data/icon.png`, the `*.js`/`*.dat` winit includes from `src/`), text with LF and binaries as they are.
-Other media, test snapshots and the rest of the tree stay in the apps.
+Every app carries its own copy of the forked `egui`, `winit` and `rustls-rustcrypto` (`libs/egui`,
+`libs/winit`, `libs/rustls-rustcrypto`, the pure-Rust TLS provider of `craft-update` and `local-ai`;
+patches listed in their `PATCHES.md`). `vendor/<lib>` here is the **canonical code** of those forks:
+everything the build reads (`*.rs`, `*.wgsl`, `*.glsl`, `*.ttf`, every `Cargo.toml`, the `PATCHES.md`,
+eframe's `data/icon.png`, the `*.js`/`*.dat` winit includes from `src/`), text with LF and binaries as they
+are. Other media, test snapshots and the rest of the tree stay in the apps, except `rustls-rustcrypto`'s
+README and licenses, which a push carries along (the guard does not compare them).
 
-- **Guard:** each app's `scripts/check-mirror.sh` compares the code of `libs/egui` and `libs/winit` with
-  `vendor/` (CRLF read as LF), and the code of `libs/local-ai` with the
+- **Guard:** each app's `scripts/check-mirror.sh` compares the code of `libs/egui`, `libs/winit` and
+  `libs/rustls-rustcrypto` with `vendor/` (CRLF read as LF), and the code of `libs/local-ai` with the
   [`Styx-Studios/local-ai`](https://github.com/Styx-Studios/local-ai) repository, its single source.
   Equal to the current source: ok; equal to an older one: warning; anything else: error, with the files.
-  An app that has `libs/egui` or `libs/winit` and a source without `vendor/<lib>` is an error too.
+  An app that has one of those `libs/<lib>` and a source without `vendor/<lib>` is an error too.
 - **Which source the guard reads:** on the app's `main`, this repository's `main`. On any other branch,
   this repository's branch **of the same name** when it exists, else `main`.
 - **Push to the apps:** `powershell -ExecutionPolicy Bypass -File scripts/vendor.ps1 -Lib egui -Mode push`
