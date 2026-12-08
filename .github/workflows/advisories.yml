@@ -1,0 +1,70 @@
+name: Advisories
+
+# Once a week, `cargo deny check advisories` over the lock of every app and of local-ai, each with
+# its own deny.toml. A new advisory then shows up here, with a week to act, and not in the CI of
+# the release that happens to come next. One issue in this repository lists what failed.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.repo }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        repo:
+          - Local-Agenda
+          - Local-Image
+          - Local-Keys
+          - Local-Mindmap
+          - Local-Notebook
+          - Local-PDF
+          - Local-Photo
+          - Local-Player
+          - Local-Raster
+          - Local-Sheets
+          - Local-Slides
+          - Local-Sound
+          - Local-Utils
+          - Local-Vector
+          - Local-Writer
+          - local-ai
+          - local-app-template
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Styx-Studios/${{ matrix.repo }}
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+
+  report:
+    name: Open or update the issue
+    needs: check
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: One issue, kept up to date
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Weekly advisories check failed"
+          body="\`cargo deny check advisories\` failed for at least one repository in the weekly run: $RUN_URL
+
+          A fix that changes the binary goes out in a release within a week (the same day when severe)."
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[0].number')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" -R "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
