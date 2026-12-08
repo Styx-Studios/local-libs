@@ -1,0 +1,83 @@
+name: CI
+
+# The source of the suite's own crates: checked here, before the apps mirror it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hashes:
+    name: HASHES match the crates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash scripts/check-hashes.sh
+
+  tests:
+    # The crates build inside an app's workspace, so they are tested in the template's: its
+    # libs/craft-libs/crates get this checkout's crates and `cargo xtask libs` runs there. A change
+    # that needs the template to change too (a new dependency in the lock) goes in a template
+    # branch of the same name, which is the one used when it exists.
+    name: Crate tests in the template (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - name: Defender without real-time scanning (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - uses: actions/checkout@v7
+        with:
+          path: local-libs
+          persist-credentials: false
+      - name: Template, with this checkout's crates
+        shell: bash
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          url=https://github.com/Styx-Studios/local-app-template.git
+          git clone --depth 1 --branch "$BRANCH" "$url" template 2>/dev/null || git clone --depth 1 "$url" template
+          echo "template at $(git -C template rev-parse --abbrev-ref HEAD) $(git -C template rev-parse --short HEAD)"
+          for dir in local-libs/crates/*/; do
+            name=$(basename "$dir")
+            [ -d "template/libs/craft-libs/crates/$name" ] || { echo "not in the template: $name"; continue; }
+            rm -rf "template/libs/craft-libs/crates/$name"
+            cp -R "$dir" "template/libs/craft-libs/crates/$name"
+          done
+      - name: Build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ok=0
+          for try in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+              libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libdbus-1-dev \
+              mesa-vulkan-drivers pkg-config fonts-dejavu-core && ok=1 && break
+            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
+            sleep 20
+          done
+          [ "$ok" = 1 ]
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            template
+            template/libs/craft-libs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Crate tests
+        working-directory: template
+        run: cargo xtask libs
