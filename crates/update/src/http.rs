@@ -72,9 +72,11 @@ pub fn is_loopback(url: &str) -> bool {
 
 /// Os seis agentes de uma configuração de TLS (mesmos timeouts/proxy dos dois
 /// providers; muda só o `CryptoProvider` que o ureq recebe).
+// Away from loopback (the `direct` agents) only HTTPS is spoken: a redirect to `http://` is refused.
 fn agents(user_agent: &str, tls: ureq::tls::TlsConfig, proxy: Option<ureq::Proxy>) -> Agents {
     let small = ureq::Agent::config_builder()
         .tls_config(tls.clone())
+        .https_only(true)
         .proxy(proxy.clone())
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
@@ -83,6 +85,7 @@ fn agents(user_agent: &str, tls: ureq::tls::TlsConfig, proxy: Option<ureq::Proxy
         .new_agent();
     let feed = ureq::Agent::config_builder()
         .tls_config(tls.clone())
+        .https_only(true)
         .proxy(proxy.clone())
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(Duration::from_secs(10)))
@@ -92,6 +95,7 @@ fn agents(user_agent: &str, tls: ureq::tls::TlsConfig, proxy: Option<ureq::Proxy
         .new_agent();
     let no_redirect = ureq::Agent::config_builder()
         .tls_config(tls.clone())
+        .https_only(true)
         .proxy(proxy.clone())
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
@@ -102,6 +106,7 @@ fn agents(user_agent: &str, tls: ureq::tls::TlsConfig, proxy: Option<ureq::Proxy
         .new_agent();
     let download = ureq::Agent::config_builder()
         .tls_config(tls.clone())
+        .https_only(true)
         .proxy(proxy.clone())
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -171,7 +176,9 @@ impl Http {
     pub fn get_api(&self, url: &str, etag: Option<&str>) -> Result<Fetched, String> {
         let mut resp = self
             .request(|a| {
-                let mut req = a.small.get(url).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
+                // loopback: a test's stand-in for the API
+                let agent = if is_loopback(url) { &a.direct } else { &a.small };
+                let mut req = agent.get(url).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
                 if let Some(tag) = etag {
                     req = req.header("If-None-Match", tag);
                 }
@@ -620,8 +627,13 @@ pub fn hex(bytes: &[u8]) -> String {
 /// SHA-256 of a file on disk.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("couldn't read {} ({e})", path.display()))?;
+    sha256_reader(&mut file).map_err(|e| format!("couldn't read {} ({e})", path.display()))
+}
+
+/// The SHA-256 of everything left in `reader`, as lowercase hex.
+pub(crate) fn sha256_reader(reader: &mut impl Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|e| format!("couldn't read {} ({e})", path.display()))?;
+    std::io::copy(reader, &mut hasher)?;
     Ok(hex(&hasher.finalize()))
 }
 
@@ -1180,5 +1192,15 @@ pub(crate) mod tests {
         let result = http.get_bytes(&format!("http://127.0.0.1:{port}/test.bin"), 100);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("more than 100 bytes"));
+    }
+
+    /// Outside loopback the updater speaks HTTPS only; nothing is sent to a plain `http://` address.
+    #[test]
+    fn a_plain_http_address_is_refused() {
+        let http = Http::new(crate::TEST_AGENT).unwrap();
+        for result in [http.get_text("http://example.invalid/latest").map(drop), http.get_bytes("http://example.invalid/file", 16).map(drop)] {
+            let error = result.unwrap_err();
+            assert!(error.to_lowercase().contains("https"), "{error}");
+        }
     }
 }
