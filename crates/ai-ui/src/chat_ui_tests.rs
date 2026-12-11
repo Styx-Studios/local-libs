@@ -136,6 +136,69 @@ fn an_apps_own_error_is_shown_as_it_is() {
     harness.get_by_label("No AI connection yet. Open the AI settings and add one.");
 }
 
+// ---- 2. The assistant's Markdown is rendered ---------------------------------------------------
+
+/// Headings, bold and code reach the reader as text without the Markdown signs.
+#[test]
+fn an_answer_in_markdown_is_rendered_without_its_signs() {
+    let mut panel = ChatPanel::default();
+    panel.push_answer("# The plan\n\nThis is **important** and `code`.\n\n- first item\n- second item\n\n> a quote");
+    let harness = harness(panel, "");
+    harness.get_by_label("The plan");
+    harness.get_by_label("This is important and code.");
+    harness.get_by_label_contains("first item");
+    harness.get_by_label_contains("second item");
+    harness.get_by_label("a quote");
+    assert!(harness.query_by_label_contains("**").is_none(), "no bold signs left");
+    assert!(harness.query_by_label_contains("# The plan").is_none(), "no heading sign left");
+}
+
+/// Mid-stream, an open fence and an unclosed `**` neither break the roll nor lose text: the code so
+/// far shows as code, the half-written bold as it is.
+#[test]
+fn a_half_streamed_answer_draws_what_it_has() {
+    let mut panel = asked("write code");
+    panel.push("Here:\n\n```rust\nfn main() {\n    let x = 1;");
+    let mut harness = harness(panel, "");
+    harness.get_by_label_contains("let x = 1;");
+    assert!(harness.query_by_label_contains("```").is_none(), "the fence is not text");
+    harness.state_mut().panel.push("\n}\n```\n\nAnd **half");
+    harness.run_steps(2);
+    harness.get_by_label_contains("And **half");
+    harness.get_by_label_contains("fn main()");
+}
+
+/// Copy and insert still get the Markdown the model wrote, not the rendered text.
+#[test]
+fn the_last_answer_keeps_the_markdown() {
+    let mut panel = ChatPanel::default();
+    panel.push_answer("**bold** and `code`");
+    let harness = harness(panel, "");
+    assert_eq!(harness.state().panel.last_answer(), Some("**bold** and `code`"));
+}
+
+/// An app with no monospace face: code is drawn in the body face instead of failing.
+#[test]
+fn code_without_a_monospace_face_still_draws() {
+    let mut panel = ChatPanel::default();
+    panel.push_answer("Run `cargo test`:\n\n```\ncargo test\n```");
+    let harness = harness_with(panel, "", false);
+    harness.get_by_label("Run cargo test:");
+    harness.get_by_label("cargo test");
+}
+
+/// The rendered answer passes kittest's accessibility check (every control named) once the ui
+/// settles.
+#[test]
+fn a_rendered_answer_passes_the_accessibility_check() {
+    let mut panel = ChatPanel::default();
+    panel.push_answer("## Steps\n\n1. **Open** the file\n2. Save it\n\n```\ncode\n```");
+    let mut harness = harness(panel, "");
+    harness.run();
+    harness.get_by_label("Steps");
+    harness.get_by_label("1. Open the file");
+}
+
 // ---- 3. "Configure a connection first." opens the connection --------------------------------------
 
 /// With no connection, the failure says so and offers the way to the connections form, which the

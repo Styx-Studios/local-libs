@@ -522,9 +522,7 @@ fn turn(ui: &mut egui::Ui, role: Role, text: &str) {
         Role::User => {
             ui.label(egui::RichText::new(format!("› {text}")).strong());
         }
-        Role::Assistant => {
-            ui.label(egui::RichText::new(text).size(14.0));
-        }
+        Role::Assistant => crate::markdown::show(ui, text, 14.0),
         Role::System => {
             ui.label(egui::RichText::new(text).small().weak());
         }
