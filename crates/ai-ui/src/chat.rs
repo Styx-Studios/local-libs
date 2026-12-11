@@ -12,6 +12,7 @@
 //! `Shift+Enter` breaks the line, and an `Enter` that belongs to an IME composition sends nothing.
 
 use crate::policy::{ContextInfo, ContextSource, WindowPolicy, window};
+use crate::problem::{Problem, ProblemKind};
 
 pub use crate::policy::{Line, Role};
 
@@ -56,6 +57,69 @@ pub struct ChatLabels<'a> {
     pub to_end: &'a str,
 }
 
+/// The panel's words that came after [`ChatLabels`], in the app's language. [`ChatPanel::show`]
+/// uses [`ChatTexts::ENGLISH`]; an app that translates them calls [`ChatPanel::show_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTexts<'a> {
+    /// A 401 or 403: the provider refused the key.
+    pub key_refused: &'a str,
+    /// A 404: the model or the address is not there.
+    pub not_found: &'a str,
+    /// A 429: a rate limit or a quota.
+    pub rate_limited: &'a str,
+    /// A 5xx: the provider is down.
+    pub unavailable: &'a str,
+    /// The provider took too long.
+    pub timeout: &'a str,
+    /// The provider could not be reached.
+    pub network: &'a str,
+    /// Any other error the provider answered with.
+    pub provider_failed: &'a str,
+    /// The fold under a failure with the whole text the client gave.
+    pub details: &'a str,
+}
+
+impl ChatTexts<'static> {
+    pub const ENGLISH: Self = Self {
+        key_refused: "The provider refused the API key.",
+        not_found: "The provider did not find the model or the address.",
+        rate_limited: "The provider's limit was reached. Wait a moment and retry.",
+        unavailable: "The provider is unavailable right now. Retry in a moment.",
+        timeout: "The provider took too long to answer.",
+        network: "Could not reach the provider. Check the address and the network.",
+        provider_failed: "The provider answered with an error.",
+        details: "Details",
+    };
+}
+
+impl Default for ChatTexts<'static> {
+    fn default() -> Self {
+        Self::ENGLISH
+    }
+}
+
+impl ChatTexts<'_> {
+    /// The sentence for a kind of failure; `None` for the app's own sentences, shown as they are.
+    fn sentence(&self, kind: ProblemKind) -> Option<&str> {
+        match kind {
+            ProblemKind::KeyRefused => Some(self.key_refused),
+            ProblemKind::NotFound => Some(self.not_found),
+            ProblemKind::RateLimited => Some(self.rate_limited),
+            ProblemKind::Unavailable => Some(self.unavailable),
+            ProblemKind::Timeout => Some(self.timeout),
+            ProblemKind::Network => Some(self.network),
+            ProblemKind::Provider => Some(self.provider_failed),
+            ProblemKind::Other => None,
+        }
+    }
+}
+
+/// A request that failed: the text as the app gave it, read, and the lines to send again.
+struct Failure {
+    problem: Problem,
+    request: Vec<Line>,
+}
+
 /// The conversation beside the document.
 pub struct ChatPanel {
     pub open: bool,
@@ -67,7 +131,7 @@ pub struct ChatPanel {
     /// An IME is composing: the next Enter belongs to it, not to the panel.
     composing: bool,
     /// The failed request, kept so "retry" resends the same thing.
-    error: Option<(String, Vec<Line>)>,
+    error: Option<Failure>,
     /// What the app must send, once the frame that produced it ends.
     request: Option<Vec<Line>>,
     /// The last request sent, kept so a failure can send the same thing again.
@@ -189,7 +253,7 @@ impl ChatPanel {
     }
     /// Starts the failed request again (the same lines, not a re-interpretation).
     pub fn retry(&mut self) -> bool {
-        let Some((_, request)) = self.error.take() else { return false };
+        let Some(Failure { request, .. }) = self.error.take() else { return false };
         self.last_request = Some(request.clone());
         self.busy = true;
         self.stick = true;
@@ -223,7 +287,7 @@ impl ChatPanel {
                 }
                 // The request that failed is the one to resend, byte for byte.
                 let request = self.last_request.clone().unwrap_or_default();
-                self.error = Some((error, request));
+                self.error = Some(Failure { problem: Problem::read(&error), request });
             }
         }
         if self.stick {
@@ -262,8 +326,14 @@ impl ChatPanel {
         }
     }
 
-    /// Draws the panel. The app owns the side panel; this is its content.
+    /// Draws the panel with the English [`ChatTexts`]. The app owns the side panel; this is its
+    /// content.
     pub fn show(&mut self, ui: &mut egui::Ui, labels: &ChatLabels<'_>) -> ChatAction {
+        self.show_with(ui, labels, &ChatTexts::ENGLISH)
+    }
+
+    /// Draws the panel, with the app's words for everything.
+    pub fn show_with(&mut self, ui: &mut egui::Ui, labels: &ChatLabels<'_>, texts: &ChatTexts<'_>) -> ChatAction {
         let mut action = ChatAction::None;
 
         // Header: what is answering, and the three things one can do about it.
@@ -368,17 +438,10 @@ impl ChatPanel {
                     if !self.answer.is_empty() {
                         turn(ui, Role::Assistant, &self.answer);
                     }
-                    if let Some((error, _)) = &self.error {
-                        ui.add_space(4.0);
-                        egui::Frame::new().fill(ui.visuals().warn_fg_color.gamma_multiply(0.12)).inner_margin(6.0).corner_radius(4.0).show(
-                            ui,
-                            |ui| {
-                                ui.label(egui::RichText::new(error).small().color(ui.visuals().warn_fg_color));
-                                if ui.small_button(labels.retry).clicked() {
-                                    action = ChatAction::Retry;
-                                }
-                            },
-                        );
+                    if let Some(failure) = &self.error
+                        && let Some(chosen) = failure_box(ui, failure, labels, texts)
+                    {
+                        action = chosen;
                     }
                     // Only when the reader is away: at the end the roll is already stuck to it, and an
                     // explicit scroll would only unstick it by the width of a gap.
@@ -394,6 +457,44 @@ impl ChatPanel {
 
         action
     }
+}
+
+/// The failed request: a sentence for what happened, the provider's own words cut short, the whole
+/// text folded under "Details", and the ways on (retry, and the connections form when that is
+/// where the fix is).
+fn failure_box(ui: &mut egui::Ui, failure: &Failure, labels: &ChatLabels<'_>, texts: &ChatTexts<'_>) -> Option<ChatAction> {
+    let mut action = None;
+    let problem = &failure.problem;
+    let warn = ui.visuals().warn_fg_color;
+    ui.add_space(4.0);
+    egui::Frame::new().fill(warn.gamma_multiply(0.12)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+        match texts.sentence(problem.kind) {
+            Some(sentence) => {
+                ui.label(egui::RichText::new(sentence).color(warn));
+                let line = problem.line();
+                if !line.is_empty() {
+                    ui.label(egui::RichText::new(line).small().weak());
+                }
+            }
+            None => {
+                ui.label(egui::RichText::new(problem.line()).small().color(warn));
+            }
+        }
+        if problem.has_details() {
+            egui::CollapsingHeader::new(egui::RichText::new(texts.details).small()).id_salt("ai-chat-error-details").show(ui, |ui| {
+                ui.label(egui::RichText::new(&problem.details).small().weak());
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.small_button(labels.retry).clicked() {
+                action = Some(ChatAction::Retry);
+            }
+            if problem.wants_settings() && ui.small_button(labels.configure).clicked() {
+                action = Some(ChatAction::Settings);
+            }
+        });
+    });
+    action
 }
 
 /// One turn of the roll: who said it, and the text in the colour of that role.
