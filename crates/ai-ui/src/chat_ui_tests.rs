@@ -4,7 +4,7 @@
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
-use crate::chat::{ChatAction, ChatLabels, ChatPanel};
+use crate::chat::{ChatAction, ChatLabels, ChatPanel, NoteTone};
 use crate::policy::ContextInfo;
 
 fn chip(_: &ContextInfo) -> String {
@@ -245,4 +245,66 @@ fn an_app_can_say_there_is_no_connection_in_its_own_words() {
     harness.get_by_label("Retry").click();
     harness.run_steps(2);
     assert_eq!(harness.state().actions, vec![ChatAction::Settings, ChatAction::Retry], "retry stays for after the form");
+}
+
+// ---- 4. The app's note stays out of the model's history ----------------------------------------
+
+/// The Writer's case: a line of the app's own under the answer. The reader sees it under the
+/// answer; the next request, the copy and the insert never carry it.
+#[test]
+fn the_apps_note_is_drawn_but_never_sent_copied_or_inserted() {
+    let mut panel = asked("Rewrite the document");
+    panel.finish(Ok("I rewrote it for you.".into()));
+    assert!(panel.set_note("The document was not changed.", NoteTone::Quiet));
+    assert_eq!(panel.note(), Some(("The document was not changed.", NoteTone::Quiet)));
+    assert_eq!(panel.last_answer(), Some("I rewrote it for you."), "copy and insert get the answer alone");
+
+    let mut harness = harness(panel, "");
+    harness.get_by_label("The document was not changed.");
+    let answer = harness.get_by_label("I rewrote it for you.").rect();
+    let note = harness.get_by_label("The document was not changed.").rect();
+    assert!(note.min.y >= answer.max.y, "the note is under its answer");
+
+    let panel = &mut harness.state_mut().panel;
+    assert!(panel.ask("And now?"));
+    let request = panel.take_request().expect("the next request");
+    assert!(request.iter().all(|line| !line.text.contains("was not changed")), "{request:?}");
+    assert!(request.iter().any(|line| line.text == "I rewrote it for you."), "the answer itself still goes");
+}
+
+/// A warning note is drawn in the warning colour and keeps its text as its accessible name.
+#[test]
+fn a_warning_note_keeps_its_name() {
+    let mut panel = asked("Shorten it");
+    panel.finish(Ok("Here it is.".into()));
+    assert!(panel.set_note("The document was not changed: it is too long.", NoteTone::Warning));
+    let harness = harness(panel, "");
+    harness.get_by_label("The document was not changed: it is too long.");
+}
+
+/// An answer with no words of its own (only an edit the app applied): the note goes under the
+/// question, and still not to the model.
+#[test]
+fn a_note_without_an_answer_goes_under_the_question() {
+    let mut panel = asked("Format it");
+    panel.finish(Ok(String::new()));
+    assert!(panel.set_note("Edited the document.", NoteTone::Quiet));
+    assert_eq!(panel.last_answer(), None);
+    assert!(panel.ask("Thanks"));
+    let request = panel.take_request().expect("the next request");
+    assert!(request.iter().all(|line| !line.text.contains("Edited the document.")), "{request:?}");
+}
+
+/// A note replaces the one before on the same turn; clearing the conversation clears the notes;
+/// with nothing in the roll there is nothing to put a note under.
+#[test]
+fn notes_follow_their_turns() {
+    let mut panel = ChatPanel::default();
+    assert!(!panel.set_note("orphan", NoteTone::Quiet), "no turn to put it under");
+    panel.push_answer("answer");
+    assert!(panel.set_note("first", NoteTone::Quiet));
+    assert!(panel.set_note("second", NoteTone::Warning));
+    assert_eq!(panel.note(), Some(("second", NoteTone::Warning)));
+    panel.clear();
+    assert_eq!(panel.note(), None);
 }

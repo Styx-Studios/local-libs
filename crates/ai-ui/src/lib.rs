@@ -18,7 +18,7 @@ pub mod policy;
 pub mod problem;
 pub mod strip;
 
-pub use chat::{ChatAction, ChatLabels, ChatPanel, ChatTexts};
+pub use chat::{ChatAction, ChatLabels, ChatPanel, ChatTexts, NoteTone};
 pub use connections::{ConnectionDraft, ConnectionsIntent, ConnectionsPanel, Labels as ConnectionsLabels, Preset};
 pub use policy::{ContextInfo, ContextKind, ContextSource, Line, Role, Side, Turns, WindowPolicy};
 pub use problem::{Problem, ProblemKind};

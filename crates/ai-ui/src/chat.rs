@@ -10,6 +10,10 @@
 //! The roll sticks to the bottom only while the reader is at the bottom: scrolling up during a
 //! stream never pulls the view back, and a button offers the way down. `Enter` sends,
 //! `Shift+Enter` breaks the line, and an `Enter` that belongs to an IME composition sends nothing.
+//!
+//! The assistant's turns are drawn as Markdown (`crate::markdown`); the text kept is the one the
+//! model wrote. A failure is read into a sentence ([`crate::problem::Problem`]), and the app may put a
+//! note of its own under a turn ([`ChatPanel::set_note`]) that never joins the conversation.
 
 use crate::policy::{ContextInfo, ContextSource, WindowPolicy, window};
 use crate::problem::{Problem, ProblemKind};
@@ -114,6 +118,25 @@ impl ChatTexts<'_> {
     }
 }
 
+/// How the app's note under a turn looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoteTone {
+    /// A side remark ("The document was not changed.").
+    #[default]
+    Quiet,
+    /// Something the reader should not miss (an edit that could not be applied).
+    Warning,
+}
+
+/// The app's own line under a turn: never part of what the model, a copy or an insert gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Note {
+    /// The line of the roll it goes under.
+    after: usize,
+    text: String,
+    tone: NoteTone,
+}
+
 /// A request that failed: the text as the app gave it, read, and the lines to send again.
 struct Failure {
     /// The text the app gave, compared with `ChatLabels::not_configured`.
@@ -128,6 +151,8 @@ struct Failure {
 pub struct ChatPanel {
     pub open: bool,
     lines: Vec<Line>,
+    /// The app's notes, each under a line of `lines`; kept apart so they never reach the model.
+    notes: Vec<Note>,
     input: String,
     /// The answer being streamed.
     answer: String,
@@ -156,6 +181,7 @@ impl Default for ChatPanel {
         Self {
             open: false,
             lines: Vec::new(),
+            notes: Vec::new(),
             input: String::new(),
             answer: String::new(),
             busy: false,
@@ -209,6 +235,24 @@ impl ChatPanel {
     /// The last answer, for "insert into the note".
     pub fn last_answer(&self) -> Option<&str> {
         self.lines.iter().rev().find(|line| line.role == Role::Assistant).map(|line| line.text.as_str())
+    }
+
+    /// The app's own line under the last turn of the roll (the answer just finished, or the question
+    /// when the answer had no words): what happened to the document, say. It is drawn with the turn
+    /// and never goes to the model, nor into [`Self::last_answer`] (copy, insert). A second note on
+    /// the same turn replaces the first. `false` when the roll is empty and there is nothing to put
+    /// it under. Call it after [`Self::finish`].
+    pub fn set_note(&mut self, text: impl Into<String>, tone: NoteTone) -> bool {
+        let Some(after) = self.lines.len().checked_sub(1) else { return false };
+        self.notes.retain(|note| note.after != after);
+        self.notes.push(Note { after, text: text.into(), tone });
+        true
+    }
+
+    /// The note under the last turn, if it has one.
+    pub fn note(&self) -> Option<(&str, NoteTone)> {
+        let last = self.lines.len().checked_sub(1)?;
+        self.notes.iter().find(|note| note.after == last).map(|note| (note.text.as_str(), note.tone))
     }
 
     /// The request built by the last send/retry; the app takes it and starts the stream.
@@ -326,6 +370,7 @@ impl ChatPanel {
     /// Forgets the conversation (the app keeps whatever it wants of it).
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.notes.clear();
         self.answer.clear();
         self.error = None;
         self.last_context = None;
@@ -447,8 +492,11 @@ impl ChatPanel {
                             }
                         }
                     }
-                    for line in &self.lines {
+                    for (index, line) in self.lines.iter().enumerate() {
                         turn(ui, line.role, &line.text);
+                        if let Some(note) = self.notes.iter().find(|note| note.after == index) {
+                            note_line(ui, note);
+                        }
                     }
                     if !self.answer.is_empty() {
                         turn(ui, Role::Assistant, &self.answer);
@@ -513,6 +561,18 @@ fn failure_box(ui: &mut egui::Ui, failure: &Failure, labels: &ChatLabels<'_>, te
         });
     });
     action
+}
+
+/// The app's note under a turn, in a smaller face: weak, or in the warning colour. A label, so
+/// its text is its accessible name.
+fn note_line(ui: &mut egui::Ui, note: &Note) {
+    ui.add_space(2.0);
+    let text = egui::RichText::new(&note.text).small();
+    let text = match note.tone {
+        NoteTone::Quiet => text.weak().italics(),
+        NoteTone::Warning => text.color(ui.visuals().warn_fg_color),
+    };
+    ui.label(text);
 }
 
 /// One turn of the roll: who said it, and the text in the colour of that role.
