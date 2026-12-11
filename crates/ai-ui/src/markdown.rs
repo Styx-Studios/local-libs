@@ -347,15 +347,55 @@ fn link(chars: &[char], start: usize) -> Option<(usize, String, usize)> {
     Some((label_end, address, close + 1))
 }
 
-/// Draws `text` as Markdown at `size` points.
-pub(crate) fn show(ui: &mut egui::Ui, text: &str, size: f32) {
+/// An answer read once: its blocks with their runs. The panel keeps one per line of the roll and
+/// reads a line again only when its text changed, so a long conversation costs nothing per frame
+/// but the drawing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Parsed {
+    blocks: Vec<(Block, Vec<(String, Style)>)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread parsed an answer (the panel's cache is tested against it).
+    pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads `text` into blocks and runs.
+pub(crate) fn parse(text: &str) -> Parsed {
+    #[cfg(test)]
+    PARSES.with(|parses| parses.set(parses.get() + 1));
+    let blocks = blocks(text)
+        .into_iter()
+        .map(|block| {
+            let runs = match &block {
+                Block::Heading { text, .. } | Block::Paragraph(text) | Block::Quote(text) => spans(text),
+                Block::Item { marker, text, .. } => {
+                    let mut runs = vec![(format!("{marker} "), Style::default())];
+                    runs.extend(spans(text));
+                    runs
+                }
+                Block::Code(code) => vec![(code.clone(), Style { code: true, ..Style::default() })],
+                // A table stays monospace text, its cells' emphasis read (`**done**` as bold).
+                Block::Table(table) => spans(table).into_iter().map(|(text, style)| (text, Style { code: true, ..style })).collect(),
+                Block::Rule => Vec::new(),
+            };
+            (block, runs)
+        })
+        .collect();
+    Parsed { blocks }
+}
+
+/// Draws a parsed answer at `size` points.
+pub(crate) fn show(ui: &mut egui::Ui, parsed: &Parsed, size: f32) {
     let looks = Looks::of(ui, size);
-    for (index, block) in blocks(text).iter().enumerate() {
+    for (index, (block, runs)) in parsed.blocks.iter().enumerate() {
         if index > 0 {
-            ui.add_space(4.0);
+            // A heading starts a section: more room above it than between two paragraphs.
+            ui.add_space(if matches!(block, Block::Heading { .. }) { 10.0 } else { 6.0 });
         }
         match block {
-            Block::Heading { level, text } => {
+            Block::Heading { level, .. } => {
                 let scale = match level {
                     1 => 1.4,
                     2 => 1.25,
@@ -363,36 +403,38 @@ pub(crate) fn show(ui: &mut egui::Ui, text: &str, size: f32) {
                     _ => 1.0,
                 };
                 let heading = Looks { size: size * scale, strong_always: true, ..looks.clone() };
-                ui.label(heading.job(&spans(text)));
+                ui.label(heading.job(runs));
             }
-            Block::Paragraph(text) => {
-                ui.label(looks.job(&spans(text)));
+            Block::Paragraph(_) => {
+                ui.label(looks.job(runs));
             }
-            Block::Item { depth, marker, text } => {
-                let mut runs = vec![(format!("{marker} "), Style::default())];
-                runs.extend(spans(text));
+            Block::Item { depth, .. } => {
                 let left = 6.0 + 14.0 * *depth as f32;
                 egui::Frame::new().inner_margin(egui::Margin { left: left as i8, ..egui::Margin::ZERO }).show(ui, |ui| {
-                    ui.label(looks.job(&runs));
+                    ui.label(looks.job(runs));
                 });
             }
-            Block::Quote(text) => {
+            Block::Quote(_) => {
                 let quote = Looks { color: ui.visuals().weak_text_color(), ..looks.clone() };
                 let shown = egui::Frame::new().inner_margin(egui::Margin { left: 10, ..egui::Margin::ZERO }).show(ui, |ui| {
-                    ui.label(quote.job(&spans(text)));
+                    ui.label(quote.job(runs));
                 });
                 let rect = shown.response.rect;
-                let stroke = egui::Stroke::new(2.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+                let stroke = egui::Stroke::new(2.0, ui.visuals().weak_text_color().gamma_multiply(0.6));
                 ui.painter().vline(rect.left() + 3.0, rect.y_range(), stroke);
             }
-            Block::Code(code) | Block::Table(code) => {
+            Block::Code(_) | Block::Table(_) => {
                 egui::Frame::new().fill(ui.visuals().code_bg_color).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(looks.job(&[(code.clone(), Style { code: true, ..Style::default() })]));
+                    ui.label(looks.job(runs));
                 });
             }
             Block::Rule => {
-                ui.separator();
+                // A line in the weak text colour: the separator's own stroke vanishes on the dark theme.
+                let width = ui.available_width();
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 9.0), egui::Sense::hover());
+                let stroke = egui::Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.6));
+                ui.painter().hline(rect.x_range(), rect.center().y, stroke);
             }
         }
     }
@@ -408,20 +450,33 @@ struct Looks {
     address: egui::Color32,
     /// The face for code: the monospace family when the app has one, else the body's.
     mono: egui::FontFamily,
+    /// The face for bold: the app's `bold` or `semibold` family (the suite's themes register one),
+    /// else the body's, with only the strong colour to set it apart.
+    bold: egui::FontFamily,
     strong_always: bool,
+}
+
+/// The bold family an app registered, if any.
+pub(crate) fn bold_family(families: &[egui::FontFamily]) -> egui::FontFamily {
+    ["bold", "semibold"]
+        .into_iter()
+        .map(|name| egui::FontFamily::Name(name.into()))
+        .find(|family| families.contains(family))
+        .unwrap_or(egui::FontFamily::Proportional)
 }
 
 impl Looks {
     fn of(ui: &egui::Ui, size: f32) -> Self {
         let visuals = ui.visuals();
-        let has_mono = ui.ctx().fonts(|fonts| fonts.families().contains(&egui::FontFamily::Monospace));
+        let families = ui.ctx().fonts(|fonts| fonts.families());
         Self {
             size,
             color: visuals.text_color(),
             strong: visuals.strong_text_color(),
             code_bg: visuals.code_bg_color,
             address: visuals.weak_text_color(),
-            mono: if has_mono { egui::FontFamily::Monospace } else { egui::FontFamily::Proportional },
+            mono: if families.contains(&egui::FontFamily::Monospace) { egui::FontFamily::Monospace } else { egui::FontFamily::Proportional },
+            bold: bold_family(&families),
             strong_always: false,
         }
     }
@@ -429,11 +484,18 @@ impl Looks {
     fn job(&self, runs: &[(String, Style)]) -> egui::text::LayoutJob {
         let mut job = egui::text::LayoutJob::default();
         for (text, style) in runs {
-            let family = if style.code { self.mono.clone() } else { egui::FontFamily::Proportional };
+            let strong = style.strong || self.strong_always;
+            let family = if style.code {
+                self.mono.clone()
+            } else if strong {
+                self.bold.clone()
+            } else {
+                egui::FontFamily::Proportional
+            };
             let size = if style.code { self.size * 0.92 } else { self.size };
             let color = if style.address {
                 self.address
-            } else if style.strong || self.strong_always {
+            } else if strong {
                 self.strong
             } else {
                 self.color
@@ -446,6 +508,8 @@ impl Looks {
                 strikethrough: if style.strike { egui::Stroke::new(1.0, color) } else { egui::Stroke::NONE },
                 ..Default::default()
             };
+            // Inline code may wrap at its spaces: no-break spaces would keep it whole, but a selection
+            // copied from it would then carry them into a terminal.
             job.append(text, 0.0, format);
         }
         job
@@ -503,6 +567,30 @@ mod tests {
         assert_eq!(styled("use `a_b`", Style { code: true, ..Style::default() }), vec!["a_b"]);
         assert_eq!(plain("see [the docs](https://example.com) now"), "see the docs (https://example.com) now");
         assert_eq!(plain("<https://example.com>"), "https://example.com");
+    }
+
+    #[test]
+    fn bold_uses_the_apps_bold_family_when_there_is_one() {
+        use egui::FontFamily;
+        assert_eq!(bold_family(&[FontFamily::Proportional, FontFamily::Name("semibold".into())]), FontFamily::Name("semibold".into()));
+        assert_eq!(
+            bold_family(&[FontFamily::Name("semibold".into()), FontFamily::Name("bold".into())]),
+            FontFamily::Name("bold".into()),
+            "bold before semibold"
+        );
+        assert_eq!(bold_family(&[FontFamily::Proportional, FontFamily::Monospace]), FontFamily::Proportional);
+    }
+
+    /// Roughly 20,000 characters of a typical answer, read once; prints the time (`--nocapture`).
+    #[test]
+    fn a_long_answer_parses_quickly() {
+        let section = "## Section\n\nA paragraph with **bold**, *italic*, `code` and a [link](https://example.com) that goes on for a while.\n\n- an item\n- another **item**\n  - nested\n\n```\nlet x = 1;\n```\n\n";
+        let answer = section.repeat(20_000 / section.len() + 1);
+        let started = std::time::Instant::now();
+        let parsed = parse(&answer);
+        let took = started.elapsed();
+        println!("parse of {} chars: {took:?} ({} blocks)", answer.chars().count(), parsed.blocks.len());
+        assert!(!parsed.blocks.is_empty());
     }
 
     #[test]

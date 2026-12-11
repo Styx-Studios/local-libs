@@ -74,7 +74,11 @@ impl Problem {
             Some(408) => ProblemKind::Timeout,
             Some(429) => ProblemKind::RateLimited,
             Some(500..=599) => ProblemKind::Unavailable,
-            Some(_) => ProblemKind::Provider,
+            // Another 4xx (some gateways answer a bad key with a 400): the words may still tell.
+            Some(_) => match by_words(&clean) {
+                Some(kind @ (ProblemKind::KeyRefused | ProblemKind::RateLimited | ProblemKind::NotFound)) => kind,
+                _ => ProblemKind::Provider,
+            },
             None => by_words(&clean).unwrap_or(if json_message.is_some() { ProblemKind::Provider } else { ProblemKind::Other }),
         };
         Self { kind, status, message: shorten(&message, SHORT_CHARS), details: shorten_keeping_lines(&clean, DETAILS_CHARS) }
@@ -313,6 +317,27 @@ mod tests {
     }
 
     /// OpenRouter passes the upstream body through as the message: the status is inside it.
+    /// A `"code"` that is text is no status: the 400 stays, and the words name the refused key.
+    #[test]
+    fn a_text_code_is_not_taken_for_a_status() {
+        let problem = Problem::read(r#"HTTP 400 Bad Request: {"error":{"message":"x","code":"invalid_api_key"}}"#);
+        assert_eq!(problem.status, Some(400));
+        assert_eq!(problem.kind, ProblemKind::KeyRefused);
+        assert_eq!(problem.line(), "HTTP 400 · x");
+        let bare = Problem::read(r#"{"error":{"message":"x","code":"invalid_api_key"}}"#);
+        assert_eq!(bare.status, None, "no number, no status");
+    }
+
+    /// Google's text status (`"status": "UNAUTHENTICATED"`) is not a number either: no status, and
+    /// the kind from the word.
+    #[test]
+    fn a_text_status_names_the_kind_without_a_number() {
+        let problem = Problem::read(r#"{"error":{"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}"#);
+        assert_eq!(problem.status, None);
+        assert_eq!(problem.kind, ProblemKind::KeyRefused);
+        assert_eq!(problem.line(), "Request had invalid authentication credentials.");
+    }
+
     #[test]
     fn a_status_inside_the_json_counts() {
         let problem = Problem::read(

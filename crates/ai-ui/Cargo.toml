@@ -12,6 +12,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# src/chat_visual_tests.rs: renders the panel to PNGs with egui_kittest's wgpu renderer (visual QA).
+snapshot = ["egui_kittest/wgpu"]
+
 [dependencies]
 # The suite's egui fork: the apps patch `egui` to the same rev, so the panels look like the app.
 egui = { workspace = true }

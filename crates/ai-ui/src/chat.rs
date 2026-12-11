@@ -153,6 +153,11 @@ pub struct ChatPanel {
     lines: Vec<Line>,
     /// The app's notes, each under a line of `lines`; kept apart so they never reach the model.
     notes: Vec<Note>,
+    /// Each line of `lines` read as Markdown, with the length of the text it was read from: a line
+    /// is read again only when its text changed.
+    parsed: Vec<(usize, crate::markdown::Parsed)>,
+    /// The streaming answer read as Markdown, with the length it had: read again only when it grew.
+    parsed_answer: (usize, crate::markdown::Parsed),
     input: String,
     /// The answer being streamed.
     answer: String,
@@ -182,6 +187,8 @@ impl Default for ChatPanel {
             open: false,
             lines: Vec::new(),
             notes: Vec::new(),
+            parsed: Vec::new(),
+            parsed_answer: (0, crate::markdown::Parsed::default()),
             input: String::new(),
             answer: String::new(),
             busy: false,
@@ -371,6 +378,7 @@ impl ChatPanel {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.notes.clear();
+        self.parsed.clear();
         self.answer.clear();
         self.error = None;
         self.last_context = None;
@@ -392,9 +400,32 @@ impl ChatPanel {
         self.show_with(ui, labels, &ChatTexts::ENGLISH)
     }
 
+    /// Brings the Markdown of the roll up to date: new lines are read, changed ones read again, the
+    /// rest kept as they were.
+    fn refresh_parsed(&mut self) {
+        self.parsed.truncate(self.lines.len());
+        for (index, line) in self.lines.iter().enumerate() {
+            let fresh = self.parsed.get(index).is_some_and(|(len, _)| *len == line.text.len());
+            if fresh {
+                continue;
+            }
+            let parsed = if line.role == Role::Assistant { crate::markdown::parse(&line.text) } else { crate::markdown::Parsed::default() };
+            match self.parsed.get_mut(index) {
+                Some(slot) => *slot = (line.text.len(), parsed),
+                None => self.parsed.push((line.text.len(), parsed)),
+            }
+        }
+        if self.answer.is_empty() {
+            self.parsed_answer = (0, crate::markdown::Parsed::default());
+        } else if self.parsed_answer.0 != self.answer.len() {
+            self.parsed_answer = (self.answer.len(), crate::markdown::parse(&self.answer));
+        }
+    }
+
     /// Draws the panel, with the app's words for everything.
     pub fn show_with(&mut self, ui: &mut egui::Ui, labels: &ChatLabels<'_>, texts: &ChatTexts<'_>) -> ChatAction {
         let mut action = ChatAction::None;
+        self.refresh_parsed();
 
         // Header: what is answering, and the three things one can do about it.
         ui.add_space(4.0);
@@ -493,13 +524,13 @@ impl ChatPanel {
                         }
                     }
                     for (index, line) in self.lines.iter().enumerate() {
-                        turn(ui, line.role, &line.text);
+                        turn(ui, line.role, &line.text, self.parsed.get(index).map(|(_, parsed)| parsed));
                         if let Some(note) = self.notes.iter().find(|note| note.after == index) {
                             note_line(ui, note);
                         }
                     }
                     if !self.answer.is_empty() {
-                        turn(ui, Role::Assistant, &self.answer);
+                        turn(ui, Role::Assistant, &self.answer, Some(&self.parsed_answer.1));
                     }
                     if let Some(failure) = &self.error
                         && let Some(chosen) = failure_box(ui, failure, labels, texts)
@@ -531,21 +562,22 @@ fn failure_box(ui: &mut egui::Ui, failure: &Failure, labels: &ChatLabels<'_>, te
     let warn = ui.visuals().warn_fg_color;
     ui.add_space(4.0);
     egui::Frame::new().fill(warn.gamma_multiply(0.12)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         match texts.sentence(problem.kind) {
             Some(sentence) => {
                 ui.label(egui::RichText::new(sentence).color(warn));
                 let line = problem.line();
                 if !line.is_empty() {
-                    ui.label(egui::RichText::new(line).small().weak());
+                    ui.label(egui::RichText::new(line).size(12.0).weak());
                 }
             }
             None => {
-                ui.label(egui::RichText::new(problem.line()).small().color(warn));
+                ui.label(egui::RichText::new(problem.line()).size(13.0).color(warn));
             }
         }
         if problem.has_details() {
-            egui::CollapsingHeader::new(egui::RichText::new(texts.details).small()).id_salt("ai-chat-error-details").show(ui, |ui| {
-                ui.label(egui::RichText::new(&problem.details).small().weak());
+            egui::CollapsingHeader::new(egui::RichText::new(texts.details).size(12.0)).id_salt("ai-chat-error-details").show(ui, |ui| {
+                ui.label(egui::RichText::new(&problem.details).size(12.0).weak());
             });
         }
         ui.horizontal(|ui| {
@@ -567,7 +599,8 @@ fn failure_box(ui: &mut egui::Ui, failure: &Failure, labels: &ChatLabels<'_>, te
 /// its text is its accessible name.
 fn note_line(ui: &mut egui::Ui, note: &Note) {
     ui.add_space(2.0);
-    let text = egui::RichText::new(&note.text).small();
+    // 12 points, not egui's `small` (about 9): the note is read, not glanced at.
+    let text = egui::RichText::new(&note.text).size(12.0);
     let text = match note.tone {
         NoteTone::Quiet => text.weak().italics(),
         NoteTone::Warning => text.color(ui.visuals().warn_fg_color),
@@ -576,13 +609,16 @@ fn note_line(ui: &mut egui::Ui, note: &Note) {
 }
 
 /// One turn of the roll: who said it, and the text in the colour of that role.
-fn turn(ui: &mut egui::Ui, role: Role, text: &str) {
+fn turn(ui: &mut egui::Ui, role: Role, text: &str, parsed: Option<&crate::markdown::Parsed>) {
     ui.add_space(4.0);
     match role {
         Role::User => {
             ui.label(egui::RichText::new(format!("› {text}")).strong());
         }
-        Role::Assistant => crate::markdown::show(ui, text, 14.0),
+        Role::Assistant => match parsed {
+            Some(parsed) => crate::markdown::show(ui, parsed, 14.0),
+            None => crate::markdown::show(ui, &crate::markdown::parse(text), 14.0),
+        },
         Role::System => {
             ui.label(egui::RichText::new(text).small().weak());
         }

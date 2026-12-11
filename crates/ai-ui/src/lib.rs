@@ -26,3 +26,5 @@ pub use strip::{StatusStrip, StripAction, StripLabels};
 
 #[cfg(test)]
 mod chat_ui_tests;
+#[cfg(all(test, feature = "snapshot"))]
+mod chat_visual_tests;

@@ -12,7 +12,7 @@ fn chip(_: &ContextInfo) -> String {
 }
 
 /// The words of a Writer-like app: `not_configured` is set only while there is no connection.
-fn labels(not_configured: &'static str) -> ChatLabels<'static> {
+pub(crate) fn labels(not_configured: &'static str) -> ChatLabels<'static> {
     ChatLabels {
         title: "AI assistant",
         not_configured,
@@ -197,6 +197,37 @@ fn a_rendered_answer_passes_the_accessibility_check() {
     harness.run();
     harness.get_by_label("Steps");
     harness.get_by_label("1. Open the file");
+}
+
+/// A finished answer is read once, not every frame; while an answer streams, only it is read again,
+/// and only when it grew.
+#[test]
+fn finished_answers_are_not_parsed_again_every_frame() {
+    let parses = || crate::markdown::PARSES.with(std::cell::Cell::get);
+    let mut panel = ChatPanel::default();
+    panel.push_answer("# One\n\n**long** answer");
+    panel.push_answer("- two\n- items");
+    let mut harness = harness(panel, "");
+    let settled = parses();
+    harness.run_steps(10);
+    assert_eq!(parses(), settled, "ten frames, no new parse");
+
+    let panel = &mut harness.state_mut().panel;
+    assert!(panel.ask("more"));
+    let _ = panel.take_request();
+    panel.push("Streaming **so far");
+    harness.run_steps(5);
+    assert_eq!(parses(), settled + 1, "the streaming answer once, the finished ones not at all");
+    harness.state_mut().panel.push(" and more**");
+    harness.run_steps(5);
+    assert_eq!(parses(), settled + 2, "read again only because it grew");
+
+    // Clearing and a new answer of the same length: read anew, never the old blocks.
+    let panel = &mut harness.state_mut().panel;
+    panel.clear();
+    panel.push_answer("- ONE\n- items");
+    harness.run_steps(2);
+    harness.get_by_label_contains("ONE");
 }
 
 // ---- 3. "Configure a connection first." opens the connection --------------------------------------
