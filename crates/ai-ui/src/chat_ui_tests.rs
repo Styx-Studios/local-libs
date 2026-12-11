@@ -135,3 +135,51 @@ fn an_apps_own_error_is_shown_as_it_is() {
     let harness = harness(panel, "");
     harness.get_by_label("No AI connection yet. Open the AI settings and add one.");
 }
+
+// ---- 3. "Configure a connection first." opens the connection --------------------------------------
+
+/// With no connection, the failure says so and offers the way to the connections form, which the
+/// keyboard reaches too.
+#[test]
+fn no_connection_offers_the_connections_form() {
+    let mut panel = asked("hello");
+    panel.finish(Err("Configure a connection first.".into()));
+    let mut harness = harness(panel, "Configure a connection first.");
+    harness.get_by_label("Configure a connection first.");
+    harness.get_by_label("Open settings").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().actions, vec![ChatAction::Settings]);
+
+    // The keyboard: focus the button, then Enter.
+    harness.state_mut().actions.clear();
+    harness.get_by_label("Open settings").focus();
+    harness.run_steps(1);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert_eq!(harness.state().actions, vec![ChatAction::Settings]);
+}
+
+/// A connection that is there: an ordinary failure offers retry, not the form.
+#[test]
+fn an_ordinary_failure_does_not_offer_the_form() {
+    let mut panel = asked("hello");
+    panel.finish(Err("Something else went wrong.".into()));
+    let harness = harness(panel, "");
+    harness.get_by_label("Retry");
+    assert!(harness.query_by_label("Open settings").is_none());
+}
+
+/// An app whose sentence is not its `not_configured` label says so with `finish_unconfigured`.
+#[test]
+fn an_app_can_say_there_is_no_connection_in_its_own_words() {
+    let mut panel = asked("hello");
+    panel.finish_unconfigured("No AI connection yet. Open the AI settings and add one.");
+    let mut harness = harness(panel, "");
+    harness.get_by_label("No AI connection yet. Open the AI settings and add one.");
+    harness.get_by_label("Open settings").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().actions, vec![ChatAction::Settings]);
+    harness.get_by_label("Retry").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().actions, vec![ChatAction::Settings, ChatAction::Retry], "retry stays for after the form");
+}

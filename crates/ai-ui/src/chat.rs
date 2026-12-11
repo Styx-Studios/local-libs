@@ -116,6 +116,10 @@ impl ChatTexts<'_> {
 
 /// A request that failed: the text as the app gave it, read, and the lines to send again.
 struct Failure {
+    /// The text the app gave, compared with `ChatLabels::not_configured`.
+    raw: String,
+    /// The app said there is no connection to send to ([`ChatPanel::finish_unconfigured`]).
+    unconfigured: bool,
     problem: Problem,
     request: Vec<Line>,
 }
@@ -287,11 +291,22 @@ impl ChatPanel {
                 }
                 // The request that failed is the one to resend, byte for byte.
                 let request = self.last_request.clone().unwrap_or_default();
-                self.error = Some(Failure { problem: Problem::read(&error), request });
+                self.error = Some(Failure { problem: Problem::read(&error), raw: error, unconfigured: false, request });
             }
         }
         if self.stick {
             self.scroll_end = true;
+        }
+    }
+
+    /// The request could not start because there is no connection (or it lacks a key or a model):
+    /// like `finish(Err(message))`, and the failure offers the connections form
+    /// ([`ChatAction::Settings`]) beside retry. A plain `finish(Err(..))` whose text is the app's
+    /// `ChatLabels::not_configured` is taken the same way.
+    pub fn finish_unconfigured(&mut self, message: impl Into<String>) {
+        self.finish(Err(message.into()));
+        if let Some(failure) = self.error.as_mut() {
+            failure.unconfigured = true;
         }
     }
 
@@ -489,7 +504,10 @@ fn failure_box(ui: &mut egui::Ui, failure: &Failure, labels: &ChatLabels<'_>, te
             if ui.small_button(labels.retry).clicked() {
                 action = Some(ChatAction::Retry);
             }
-            if problem.wants_settings() && ui.small_button(labels.configure).clicked() {
+            // No connection: the way to make one, reached by Tab like any button.
+            let unconfigured =
+                failure.unconfigured || (!labels.not_configured.trim().is_empty() && failure.raw.trim() == labels.not_configured.trim());
+            if (unconfigured || problem.wants_settings()) && ui.small_button(labels.configure).clicked() {
                 action = Some(ChatAction::Settings);
             }
         });
