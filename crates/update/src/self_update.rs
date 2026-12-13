@@ -178,6 +178,19 @@ pub fn window_open(paths: &Paths) -> Option<bool> {
     }
 }
 
+/// Removes the restart helper's copy of the app (`<cache>/launcher-update-helper`, as large as the
+/// app) once no update waits for the app to close; called at the next start.
+pub fn clean_helper(paths: &Paths) {
+    let helper = paths.cache.join(HELPER_DIR);
+    if pending_until(paths).is_some() || !helper.exists() {
+        return;
+    }
+    match std::fs::remove_dir_all(&helper) {
+        Ok(()) => log::info!("removed the update helper's copy of the app"),
+        Err(e) => log::warn!("couldn't remove the update helper's copy of the app ({e})"),
+    }
+}
+
 /// Records an update waiting for the app to close, until `until`.
 pub(crate) fn write_pending(paths: &Paths, until: i64) -> Result<(), String> {
     std::fs::create_dir_all(&paths.cache).map_err(|e| format!("couldn't schedule the update ({e})"))?;
@@ -579,6 +592,10 @@ pub fn update(
             }
         }
     })();
+    match &scheduled {
+        Ok(()) => log::info!("{}: {} is scheduled; it finishes once the app closes", app.name, release.version_label()),
+        Err(e) => log::warn!("{}: couldn't schedule {} ({e})", app.name, release.version_label()),
+    }
     unmark_unless_scheduled(paths, scheduled)
 }
 
@@ -894,10 +911,15 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     let _ = std::fs::remove_file(pending_file(&paths));
     // Called off by the user: nothing to report, and nothing to start.
     if done.as_ref().is_err_and(|e| e == CANCELLED) {
+        log::info!("{}: the update was called off", app.name);
         return Some(Err(CANCELLED.into()));
     }
-    if let Err(e) = &done {
-        record_failure(&paths, e);
+    match &done {
+        Ok(_) => log::info!("{}: the update is installed", app.name),
+        Err(e) => {
+            log::warn!("{}: the update wasn't installed: {e}", app.name);
+            record_failure(&paths, e);
+        }
     }
     // Asked again now: a copy that never closed, or one opened again, must not be joined by a
     // second one.
@@ -1189,19 +1211,18 @@ fn run_step_with(
     wait_watch::entered(pid);
     // The test hook needs the result, so it is stored rather than consumed by the branch.
     let exit = wait_while_pending(pid, wait, paths);
-    let exit = match exit {
-        Some(process::Exit::Exited) if paths.and_then(window_open) == Some(true) => {
-            Some(process::Exit::Unknown(format!("{} was opened again before the update could be installed", app.name)))
-        }
-        other => other,
-    };
+    // The app closed, but a window of it is open again: the user went on in it.
+    let reopened = exit == Some(process::Exit::Exited) && paths.and_then(window_open) == Some(true);
     #[cfg(test)]
-    wait_watch::returned(pid, exit == Some(process::Exit::Exited));
+    wait_watch::returned(pid, exit == Some(process::Exit::Exited) && !reopened);
     let download = match step {
         Finish::Msi(file) | Finish::Portable { zip: file, .. } => file,
     };
     let result = match exit {
         None => Err(CANCELLED.to_string()),
+        Some(process::Exit::Exited) if reopened => {
+            Err(format!("{} was opened again before the update could be installed; update again from it", app.name))
+        }
         Some(process::Exit::Exited) => {
             // Held until the step is over: the installer reads the very file whose hash was checked.
             hold_verified(download, sha256).and_then(|_held| match step {
@@ -2225,7 +2246,8 @@ mod tests {
         )
         .unwrap_err();
         drop(window);
-        assert!(error.contains("opened again"), "{error}");
+        assert!(error.contains("was opened again before the update could be installed; update again from it"), "{error}");
+        assert!(!error.contains("couldn't tell"), "{error}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "0.1.0");
     }
 
@@ -2238,6 +2260,23 @@ mod tests {
         write_pending(&paths, crate::now() - 1).unwrap();
         assert_eq!(wait_while_pending(exited_pid(), std::time::Duration::from_secs(5), Some(&paths)), None, "past its time");
         assert_eq!(wait_while_pending(exited_pid(), std::time::Duration::from_secs(5), None), Some(process::Exit::Exited));
+    }
+
+    /// The helper's copy of the app goes at the next start, unless an update still waits.
+    #[test]
+    fn the_helpers_copy_goes_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let helper = paths.cache.join(HELPER_DIR);
+        std::fs::create_dir_all(&helper).unwrap();
+        std::fs::write(helper.join("localsound.exe"), b"80 MB of program").unwrap();
+        write_pending(&paths, crate::now() + 600).unwrap();
+        clean_helper(&paths);
+        assert!(helper.exists(), "removed while an update waits");
+        cancel_pending(&paths);
+        clean_helper(&paths);
+        assert!(!helper.exists(), "the copy stayed");
+        clean_helper(&paths);
     }
 
     #[test]

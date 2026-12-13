@@ -397,6 +397,7 @@ pub(crate) fn download_checked(release: &Release, asset: &Asset, job: &mut Job<'
         Transfer::Reconnecting { done, total } => phase(JobPhase::Reconnecting { done, total }),
     })?;
     (job.phase)(JobPhase::Verifying);
+    log::info!("downloaded {} and checked its SHA-256 ({}…)", asset.name, sha.get(..12).unwrap_or(&sha));
     Ok((dest, sha))
 }
 

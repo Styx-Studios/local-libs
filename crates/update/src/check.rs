@@ -25,13 +25,16 @@ pub(crate) fn latest_by_pages(app: &App, current_version: &str, redirect: Get<'_
         };
         let candidate = Release { version: Some(found), ..release::release_from_sums(repo, &tag, &[]) };
         if offered(candidate, current_version).is_none() {
+            log::info!("{}: the latest release is {tag}; running {current_version}, nothing to offer", app.name);
             return Ok(None);
         }
         let sums_url = format!("{}{tag}/SHA256SUMS.txt", release::download_prefix(repo));
         let Some(sums) = text(&sums_url)? else {
             return Err(format!("{} {tag} publishes no SHA256SUMS.txt, so it can't be verified. Download it from {}", app.name, app.releases_url()));
         };
-        return Ok(Some(release::release_from_sums(repo, &tag, &release::parse_sha256sums(&sums))));
+        let found = release::release_from_sums(repo, &tag, &release::parse_sha256sums(&sums));
+        log::info!("{}: {tag} is an update for {current_version} ({} files in SHA256SUMS.txt)", app.name, found.assets.len() - 1);
+        return Ok(Some(found));
     }
     Ok(None)
 }

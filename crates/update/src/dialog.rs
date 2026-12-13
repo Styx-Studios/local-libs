@@ -34,6 +34,10 @@ pub struct StartupPrompt {
     /// one), so the prompt offers the manual download alone instead of promising a restart that
     /// could never happen.
     pub download_only: bool,
+    /// An update is installed (or scheduled) and waits for the app to close. The prompt is then a
+    /// small strip at the bottom, not modal and with no backdrop, so the app's own dialogs (the
+    /// "Unsaved Changes" its close asks) stay reachable; its one action calls the update off.
+    pub waiting: bool,
 }
 
 impl StartupPrompt {
@@ -49,6 +53,7 @@ impl StartupPrompt {
             status_message: None,
             is_installing: false,
             download_only: false,
+            waiting: false,
         }
     }
 
@@ -56,6 +61,14 @@ impl StartupPrompt {
     pub fn show(&mut self, ctx: &egui::Context) -> StartupPromptResponse {
         if !self.open {
             return StartupPromptResponse::Later;
+        }
+
+        if self.waiting {
+            let response = self.show_waiting(ctx);
+            if response == StartupPromptResponse::Later {
+                self.open = false;
+            }
+            return response;
         }
 
         let mut response = StartupPromptResponse::Pending;
@@ -188,6 +201,61 @@ impl StartupPrompt {
             self.open = false;
         }
 
+        response
+    }
+}
+
+impl StartupPrompt {
+    /// The waiting strip (see [`Self::waiting`]).
+    fn show_waiting(&mut self, ctx: &egui::Context) -> StartupPromptResponse {
+        let mut response = StartupPromptResponse::Pending;
+        let pal = Palette::new(ctx, self.app);
+        let message = self.status_message.clone().unwrap_or_else(|| format!("An update is waiting for {} to close.", self.app.name));
+        // Not modal, no backdrop, at the bottom edge: the app's dialogs sit in the middle.
+        egui::Area::new(egui::Id::unique("craft_update.waiting_strip"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.card_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border_color))
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        let width = card_width(ctx);
+                        ui.set_width(width);
+                        style_card(ui, &pal);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_height(26.0);
+                            let text_width = (width - 130.0).max(80.0);
+                            ui.allocate_ui_with_layout(Vec2::new(text_width, 26.0), Layout::top_down(Align::Min), |ui| {
+                                ui.add(egui::Label::new(RichText::new(&message).size(11.5).color(pal.text_primary)).wrap());
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (rect, close) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                                close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+                                let color = if close.hovered() { pal.text_primary } else { pal.text_muted };
+                                let (center, reach) = (rect.center(), 4.5);
+                                let stroke = egui::Stroke::new(1.5, color);
+                                ui.painter().line_segment([center + Vec2::new(-reach, -reach), center + Vec2::new(reach, reach)], stroke);
+                                ui.painter().line_segment([center + Vec2::new(-reach, reach), center + Vec2::new(reach, -reach)], stroke);
+                                if close.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    response = StartupPromptResponse::Later;
+                                }
+                                let call_off = egui::Button::new(RichText::new("CALL OFF").size(10.5).monospace().color(pal.text_primary))
+                                    .corner_radius(egui::CornerRadius::ZERO)
+                                    .min_size(Vec2::new(80.0, 24.0));
+                                let call_off = ui.add(call_off);
+                                // Esc calls it off only from the strip's own button: otherwise it
+                                // belongs to the app (its close dialog's Cancel, above all).
+                                let escape = call_off.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                                if call_off.clicked() || escape {
+                                    response = StartupPromptResponse::Later;
+                                }
+                            });
+                        });
+                    });
+            });
         response
     }
 }
@@ -561,6 +629,7 @@ mod tests {
             status_message: None,
             is_installing: false,
             download_only: false,
+            waiting: false,
         }
     }
 
@@ -1012,6 +1081,71 @@ mod tests {
         let fills = rect_fills(&output);
         let alert = fills.iter().any(|(_, fill)| *fill == DARK_STATUS);
         assert!(alert, "status alert frame missing: {fills:?}");
+    }
+
+    /// A waiting update and the app's own "Unsaved Changes" dialog (an `egui::Window`, as the apps
+    /// draw it) on one screen: no backdrop, the strip clear of the dialog, the dialog's buttons
+    /// clickable, and the strip offering only to call the update off.
+    #[test]
+    fn a_waiting_update_leaves_the_apps_close_dialog_usable() {
+        let ctx = dark_context();
+        let mut prompt = prompt_for(true);
+        prompt.waiting = true;
+        prompt.status_message = Some("The update will be installed when you close PhotoCraft.".into());
+        let mut saved = false;
+        let mut run = |events: Vec<Event>, saved: &mut bool| {
+            let mut response = StartupPromptResponse::Pending;
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
+                egui::Window::new("Unsaved Changes").anchor(Align2::CENTER_CENTER, Vec2::ZERO).collapsible(false).resizable(false).show(
+                    ui.ctx(),
+                    |ui| {
+                        ui.label("Save changes to the document before closing?");
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                *saved = true;
+                            }
+                            let _ = ui.button("Don't Save");
+                            let _ = ui.button("Cancel");
+                        });
+                    },
+                );
+                response = prompt.show(ui.ctx());
+            });
+            output.textures_delta.clear();
+            (response, output)
+        };
+        run(Vec::new(), &mut saved);
+        let (response, output) = run(Vec::new(), &mut saved);
+        assert_eq!(response, StartupPromptResponse::Pending);
+        let painted = painted_text(&output);
+        assert!(painted.contains("CALL OFF") && painted.contains("will be installed"), "{painted}");
+        for absent in ["LATER", "UPDATE AND RESTART", "DOWNLOAD", "What's new"] {
+            assert!(!painted.contains(absent), "{absent} while waiting: {painted}");
+        }
+        let fills = rect_fills(&output);
+        assert!(!fills.iter().any(|(r, _)| r.width() >= screen().width() - 1.0 && r.height() >= screen().height() - 1.0), "a backdrop: {fills:?}");
+        // The strip stays clear of the dialog's buttons.
+        let call_off = text_pos(&output, "CALL OFF").expect("CALL OFF");
+        let save = text_pos(&output, "Save").expect("the dialog's Save");
+        assert!(call_off.y > save.y + 40.0, "the strip ({call_off:?}) sits under the dialog ({save:?})");
+        // The dialog's Save is clickable through everything.
+        let click = |pressed| Event::PointerButton { pos: save, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(vec![Event::PointerMoved(save)], &mut saved);
+        run(vec![click(true)], &mut saved);
+        run(vec![click(false)], &mut saved);
+        assert!(saved, "the dialog's Save didn't get the click");
+        // Esc belongs to the dialog: it doesn't call the update off.
+        let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let (response, _) = run(vec![escape], &mut saved);
+        assert_eq!(response, StartupPromptResponse::Pending);
+        // CALL OFF answers Later (the updater calls the update off).
+        let (_, output) = run(Vec::new(), &mut saved);
+        let call_off = text_pos(&output, "CALL OFF").expect("CALL OFF");
+        let click = |pressed| Event::PointerButton { pos: call_off, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(vec![Event::PointerMoved(call_off)], &mut saved);
+        run(vec![click(true)], &mut saved);
+        let (response, _) = run(vec![click(false)], &mut saved);
+        assert_eq!(response, StartupPromptResponse::Later);
     }
 
     #[test]
