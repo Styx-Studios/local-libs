@@ -409,7 +409,12 @@ impl Updater {
     /// Calls off the update that waits for the app to close, as the strip's CALL OFF does: for an
     /// app's own command or menu item (the keyboard's way to it). False when none waits.
     pub fn call_off(&mut self) -> bool {
-        if !self.installed || self.install.is_some() {
+        // Elsewhere a called-off update stays installed: what's left to call off is the waiting file.
+        let waits = match self.own_paths() {
+            Some(paths) => self_update::pending_until(&paths).is_some(),
+            None => self.restart || self.observing,
+        };
+        if !self.installed || self.install.is_some() || !waits {
             return false;
         }
         self.prompt = None;

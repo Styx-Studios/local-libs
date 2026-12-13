@@ -99,7 +99,9 @@ impl StartupPrompt {
                         ui.set_width(card_width(ctx));
                         style_card(ui, &pal);
                         let version_line = format!("v{} to {}", self.running_version, self.release.version_label());
-                        if card_header(ui, self.app, &pal, true, &version_line) {
+                        // A release the system already holds is no update to download: it only restarts.
+                        let pill = if self.restart_only { "RESTART" } else { "UPDATE" };
+                        if card_header(ui, self.app, &pal, Some(pill), &version_line) {
                             response = StartupPromptResponse::Later;
                         }
 
@@ -356,8 +358,8 @@ fn style_card(ui: &mut egui::Ui, pal: &Palette) {
 }
 
 /// Header row: app icon (or its initial in a badge), name, developer, `second_line` and a close
-/// button. `update_pill` adds the "UPDATE" chip. True when the close button was clicked.
-fn card_header(ui: &mut egui::Ui, app: &App, pal: &Palette, update_pill: bool, second_line: &str) -> bool {
+/// button. `pill` adds a chip ("UPDATE", "RESTART"). True when the close button was clicked.
+fn card_header(ui: &mut egui::Ui, app: &App, pal: &Palette, pill: Option<&str>, second_line: &str) -> bool {
     let Palette { text_primary, text_muted, fill, on_fill, .. } = *pal;
     let mut closed = false;
     ui.horizontal(|ui| {
@@ -381,11 +383,11 @@ fn card_header(ui: &mut egui::Ui, app: &App, pal: &Palette, update_pill: bool, s
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(app.name).size(15.0).strong().color(text_primary));
                 ui.label(RichText::new(format!("by {}", app.developer)).size(11.5).color(text_muted));
-                if update_pill {
+                if let Some(pill) = pill {
                     // A chip, not accent-coloured text: small accent text misses WCAG's 4.5:1 for
                     // several apps (PdfCraft's red on the dark card, amber on the light one).
                     egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(4, 1)).show(ui, |ui| {
-                        ui.label(RichText::new("UPDATE").size(10.0).monospace().color(on_fill));
+                        ui.label(RichText::new(pill).size(10.0).monospace().color(on_fill));
                     });
                 }
             });
@@ -469,7 +471,7 @@ impl CheckResultDialog {
                     .show(ui, |ui| {
                         ui.set_width(card_width(ctx));
                         style_card(ui, &pal);
-                        if card_header(ui, self.app, &pal, false, &format!("v{}", self.running_version)) {
+                        if card_header(ui, self.app, &pal, None, &format!("v{}", self.running_version)) {
                             response = CheckResultResponse::Close;
                         }
                         ui.add_space(8.0);
@@ -1046,10 +1048,10 @@ mod tests {
         let (_, output) = frame(&ctx, &mut prompt, Vec::new());
         let painted = painted_text(&output);
         let label = format!("RESTART TO USE {}", prompt.release.version_label().to_uppercase());
-        for expected in [label.as_str(), "already installed", "LATER"] {
+        for expected in [label.as_str(), "already installed", "LATER", "RESTART"] {
             assert!(painted.contains(expected), "missing {expected:?} in painted text {painted:?}");
         }
-        assert!(!painted.contains("UPDATE AND RESTART"), "an installed release must not be downloaded again: {painted:?}");
+        assert!(!painted.contains("UPDATE"), "an installed release must not be offered as an update: {painted:?}");
     }
 
     #[test]
