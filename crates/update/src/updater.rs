@@ -70,13 +70,15 @@ pub struct Updater {
     /// restart helper tells an open window from a background process of the same program by it.
     window_lock: Option<std::fs::File>,
     lock_tried: bool,
+    /// The waiting update's time, as last read: when its file goes, whether its time was up.
+    pending_deadline: Option<i64>,
 }
 
 /// What the card says while an installed update waits for the app to close. On Windows nothing is
 /// installed yet: the helper runs the installer once the app has closed.
 fn waiting_text(app: &str) -> String {
     if cfg!(windows) {
-        format!("The update will be installed when you close {app}; it reopens by itself. Close this card to call it off.")
+        format!("The update will be installed when you close {app}; it reopens by itself. Call it off to keep this version.")
     } else {
         format!("The update is installed. Close {app} to finish; it restarts by itself.")
     }
@@ -116,6 +118,7 @@ impl Updater {
             pending_checked: None,
             window_lock: None,
             lock_tried: false,
+            pending_deadline: None,
         }
     }
 
@@ -239,7 +242,8 @@ impl Updater {
                 if self.prompt.is_none() && self.install.is_none() && !self.installed && self.waiting_elsewhere() {
                     // Another copy of the app scheduled this update: it installs once that copy closes.
                     let mut prompt = StartupPrompt::new(self.app, release, self.version.clone());
-                    prompt.status_message = Some(format!("An update is waiting for {} to close.", self.app.name));
+                    prompt.status_message =
+                        Some(format!("An update is waiting for {0} to close. Calling it off here calls it off for every {0} window.", self.app.name));
                     prompt.waiting = true;
                     self.installed = true;
                     self.prompt = Some(prompt);
@@ -406,16 +410,33 @@ impl Updater {
         }
         self.pending_checked = Some(std::time::Instant::now());
         let Some(paths) = self.own_paths() else { return };
-        if self_update::pending_until(&paths).is_none() {
+        let deadline = self_update::pending_deadline(&paths).or(self.pending_deadline);
+        self.pending_deadline = self_update::pending_deadline(&paths);
+        if self_update::pending_until(&paths).is_some() {
+            return;
+        }
+        self.installed = false;
+        self.restart = false;
+        self.pending_deadline = None;
+        let timed_out = deadline.is_some_and(|d| d <= crate::now());
+        // Why it went: its time was up, or the helper recorded why, or nothing to say (it was
+        // installed, or called off).
+        let reason = if timed_out {
             // The app decides: past its time, the helper is told to stop (within a second).
             self_update::cancel_pending(&paths);
-            log::warn!("{}: the update waited for the app to close and didn't run", self.app.name);
-            self.installed = false;
-            self.restart = false;
-            if let Some(prompt) = &mut self.prompt {
-                prompt.status_message = Some(format!("The update didn't run: {} wasn't closed in time. You can try again.", self.app.name));
-                prompt.waiting = false;
+            Some(format!("The update didn't run: {} wasn't closed in time. You can try again.", self.app.name))
+        } else {
+            self.take_failure().map(|e| card_line(&e))
+        };
+        log::info!("{}: the waiting update is gone ({})", self.app.name, reason.as_deref().unwrap_or("installed or called off"));
+        match reason {
+            Some(reason) => {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.status_message = Some(reason);
+                    prompt.waiting = false;
+                }
             }
+            None => self.prompt = None,
         }
     }
 
@@ -604,6 +625,8 @@ mod tests {
         let text = waiting_text("Local Writer");
         if cfg!(windows) {
             assert!(text.contains("will be installed when you close Local Writer"), "{text}");
+            assert!(text.contains("Call it off to keep this version."), "{text}");
+            assert!(!text.contains("card"), "{text}");
             assert!(!text.contains("is installed"), "{text}");
         } else {
             assert!(text.contains("is installed"), "{text}");
@@ -647,6 +670,44 @@ mod tests {
         }
     }
 
+    /// The waiting update went away before its time: the card says why (the helper's recorded
+    /// error), or nothing at all (called off, or installed by the copy that scheduled it).
+    #[test]
+    fn a_pending_update_that_went_away_says_why_or_nothing() {
+        if !cfg!(windows) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        let waiting = |u: &mut Updater| {
+            self_update::write_pending(&paths, crate::now() + 600).unwrap();
+            u.installed = true;
+            let mut prompt = StartupPrompt::new(&PHOTOCRAFT, newer(), "0.1.0");
+            prompt.waiting = true;
+            u.prompt = Some(prompt);
+            u.pending_checked = None;
+            u.tick(&ctx);
+            u.pending_checked = None;
+        };
+        // Gone with nothing recorded (installed, or called off elsewhere): the strip just goes.
+        waiting(&mut u);
+        self_update::cancel_pending(&paths);
+        u.tick(&ctx);
+        assert!(!u.installed);
+        assert!(u.prompt.is_none(), "{:?}", u.prompt.as_ref().map(|p| p.status_message.clone()));
+
+        // Refused because a window was open: the helper's own words.
+        waiting(&mut u);
+        self_update::record_failure(&paths, "PhotoCraft was opened again before the update could be installed; update again from it");
+        self_update::cancel_pending(&paths);
+        u.tick(&ctx);
+        let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+        assert!(message.contains("was opened again"), "{message:?}");
+        assert!(!message.contains("in time"), "{message:?}");
+    }
+
     /// Another copy scheduled the update: this one says it waits, and offers nothing to start.
     #[test]
     fn a_second_copy_says_the_update_waits_for_the_first() {
@@ -659,7 +720,10 @@ mod tests {
         settle(&mut u, &ctx);
         let prompt = u.prompt.as_ref().expect("the strip");
         assert!(prompt.waiting, "offered the update again");
-        assert_eq!(prompt.status_message.as_deref(), Some("An update is waiting for PhotoCraft to close."));
+        assert_eq!(
+            prompt.status_message.as_deref(),
+            Some("An update is waiting for PhotoCraft to close. Calling it off here calls it off for every PhotoCraft window.")
+        );
         assert!(u.installed, "nothing starts a second update");
     }
 

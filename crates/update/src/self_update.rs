@@ -191,6 +191,25 @@ pub fn clean_helper(paths: &Paths) {
     }
 }
 
+/// Adds `line` to the helper's own log (`<data>/logs/self-update.log`), keeping the last 200
+/// lines: the helper runs before the app's logger, which would never see it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn helper_log(paths: &Paths, line: &str) {
+    const KEEP: usize = 200;
+    let file = paths.logs().join("self-update.log");
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    let entry = format!("{} {line}", jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_else(|_| jiff::Timestamp::now()));
+    lines.push(&entry);
+    let start = lines.len().saturating_sub(KEEP);
+    let text = lines[start..].join("\n") + "\n";
+    let written = std::fs::create_dir_all(paths.logs()).map_err(|e| e.to_string()).and_then(|()| crate::paths::write_atomic(&file, text.as_bytes()));
+    if let Err(e) = written {
+        log::warn!("couldn't write the update helper's log ({e})");
+    }
+    log::info!("{line}");
+}
+
 /// Records an update waiting for the app to close, until `until`.
 pub(crate) fn write_pending(paths: &Paths, until: i64) -> Result<(), String> {
     std::fs::create_dir_all(&paths.cache).map_err(|e| format!("couldn't schedule the update ({e})"))?;
@@ -200,8 +219,12 @@ pub(crate) fn write_pending(paths: &Paths, until: i64) -> Result<(), String> {
 /// Until when an update waits for this app to close: `None` once it ran, was called off, or its
 /// time is up (then it's offered again).
 pub fn pending_until(paths: &Paths) -> Option<i64> {
-    let text = std::fs::read_to_string(pending_file(paths)).ok()?;
-    text.trim().parse::<i64>().ok().filter(|until| *until > crate::now())
+    pending_deadline(paths).filter(|until| *until > crate::now())
+}
+
+/// The time the waiting update was given, past or not; `None` when none waits.
+pub fn pending_deadline(paths: &Paths) -> Option<i64> {
+    std::fs::read_to_string(pending_file(paths)).ok()?.trim().parse::<i64>().ok()
 }
 
 /// Calls off the update waiting for the app to close: the helper stops at its next look (within a
@@ -901,6 +924,7 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     };
     // Nothing runs unless this is the app's own update, signed like this helper.
     if let Err(e) = check_helper(app, &me, &paths, &exe, &step).and_then(|()| signed_like(app, &me, &exe)) {
+        helper_log(&paths, &format!("refused: {e}"));
         record_failure(&paths, &e);
         return Some(Err(e));
     }
@@ -908,19 +932,21 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     let registered =
         matches!(step, Finish::Msi(_)) && matches!(crate::msi_copy::windows::find(app, &exe), Some(crate::msi_copy::MsiCopy::Registered { .. }));
     let done = run_step_with(app, &me, pid, &exe, &step, &sha256, CLOSE_WAIT, Some(&paths));
-    let _ = std::fs::remove_file(pending_file(&paths));
     // Called off by the user: nothing to report, and nothing to start.
     if done.as_ref().is_err_and(|e| e == CANCELLED) {
-        log::info!("{}: the update was called off", app.name);
+        helper_log(&paths, "called off");
+        let _ = std::fs::remove_file(pending_file(&paths));
         return Some(Err(CANCELLED.into()));
     }
     match &done {
-        Ok(_) => log::info!("{}: the update is installed", app.name),
+        Ok(_) => helper_log(&paths, &format!("{} is installed", app.name)),
         Err(e) => {
-            log::warn!("{}: the update wasn't installed: {e}", app.name);
+            helper_log(&paths, &format!("not installed: {e}"));
             record_failure(&paths, e);
         }
     }
+    // After the error is recorded: a copy that sees the pending update gone reads why.
+    let _ = std::fs::remove_file(pending_file(&paths));
     // Asked again now: a copy that never closed, or one opened again, must not be joined by a
     // second one.
     let closed = done.is_ok() || process::wait_for_exit(pid, std::time::Duration::ZERO) == process::Exit::Exited;
@@ -940,8 +966,12 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     }
     let started = signed_like(app, &me, &exe)
         .and_then(|()| process::spawn_detached(std::process::Command::new(&exe)).map_err(|e| format!("couldn't start {} ({e})", exe.display())));
-    if let Err(e) = &started {
-        record_failure(&paths, e);
+    match &started {
+        Ok(()) => helper_log(&paths, &format!("started {} again", app.name)),
+        Err(e) => {
+            helper_log(&paths, &format!("couldn't start the app again: {e}"));
+            record_failure(&paths, e);
+        }
     }
     Some(done.and(started))
 }
@@ -2277,6 +2307,20 @@ mod tests {
         clean_helper(&paths);
         assert!(!helper.exists(), "the copy stayed");
         clean_helper(&paths);
+    }
+
+    /// The helper's own log: what it did, with no app logger behind it, at most 200 lines.
+    #[test]
+    fn the_helper_keeps_a_short_log_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        for n in 0..250 {
+            helper_log(&paths, &format!("line {n}"));
+        }
+        let text = std::fs::read_to_string(paths.logs().join("self-update.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 200);
+        assert!(lines[0].ends_with("line 50") && lines[199].ends_with("line 249"), "{:?} … {:?}", lines[0], lines[199]);
     }
 
     #[test]

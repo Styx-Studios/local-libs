@@ -19,3 +19,23 @@ Every window of an app holds a shared lock on `<cache>/window.lock` while it liv
 `Updater` on the first frame). The restart helper tests it with an exclusive lock: while any window
 holds it, nothing is installed under it and no second copy is started. A background agent or an MCP
 server of the same program has no `Updater`, so it never counts.
+
+## The waiting strip
+
+Once an update is scheduled it waits for the app to close. The prompt is then a small strip, not
+modal and with no backdrop: as wide as its text (at most about 340 points), at the right edge and
+48 points above the bottom, so it covers neither the app's bottom bar (status bar, tabs) nor the
+dialogs the app shows in the middle (the "Unsaved Changes" its close asks). It offers CALL OFF and
+the X; Esc calls it off only while CALL OFF has the focus, otherwise Esc stays the app's. A second
+copy of the app sees the same waiting update and says so; calling it off there calls it off for
+every window.
+
+## Logs
+
+- Each app's logger must let `craft_update=info` through in its default filter, or the updater's
+  lines (the version found, the download and its checksum, scheduled, called off) never reach the
+  app's log. Local Sound, for example: `"warn,localsound*=info,craft_update=info"` in
+  `apps/localsound/src/logging.rs`. This is set app by app, with the mirror.
+- The restart helper (`--finish-update`) runs before the app's logger. It writes its own lines
+  (installed, not installed and why, called off, started again) to `<data>/logs/self-update.log`,
+  keeping the last 200.

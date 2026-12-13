@@ -211,9 +211,11 @@ impl StartupPrompt {
         let mut response = StartupPromptResponse::Pending;
         let pal = Palette::new(ctx, self.app);
         let message = self.status_message.clone().unwrap_or_else(|| format!("An update is waiting for {} to close.", self.app.name));
-        // Not modal, no backdrop, at the bottom edge: the app's dialogs sit in the middle.
+        // Not modal, no backdrop, as wide as its text (at most 340), at the right and above the
+        // app's bottom bar (status bar, tabs): the app's dialogs sit in the middle, its controls
+        // along the edges.
         egui::Area::new(egui::Id::unique("craft_update.waiting_strip"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -STRIP_LIFT))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -222,26 +224,14 @@ impl StartupPrompt {
                     .corner_radius(egui::CornerRadius::ZERO)
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
-                        let width = card_width(ctx);
-                        ui.set_width(width);
                         style_card(ui, &pal);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.set_min_height(26.0);
-                            let text_width = (width - 130.0).max(80.0);
-                            ui.allocate_ui_with_layout(Vec2::new(text_width, 26.0), Layout::top_down(Align::Min), |ui| {
+                        ui.horizontal(|ui| {
+                            let text_width = (ctx.content_rect().width() - 24.0 - 150.0).clamp(80.0, STRIP_TEXT);
+                            ui.scope(|ui| {
+                                ui.set_max_width(text_width);
                                 ui.add(egui::Label::new(RichText::new(&message).size(11.5).color(pal.text_primary)).wrap());
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (rect, close) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
-                                close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
-                                let color = if close.hovered() { pal.text_primary } else { pal.text_muted };
-                                let (center, reach) = (rect.center(), 4.5);
-                                let stroke = egui::Stroke::new(1.5, color);
-                                ui.painter().line_segment([center + Vec2::new(-reach, -reach), center + Vec2::new(reach, reach)], stroke);
-                                ui.painter().line_segment([center + Vec2::new(-reach, reach), center + Vec2::new(reach, -reach)], stroke);
-                                if close.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    response = StartupPromptResponse::Later;
-                                }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let call_off = egui::Button::new(RichText::new("CALL OFF").size(10.5).monospace().color(pal.text_primary))
                                     .corner_radius(egui::CornerRadius::ZERO)
                                     .min_size(Vec2::new(80.0, 24.0));
@@ -252,6 +242,16 @@ impl StartupPrompt {
                                 if call_off.clicked() || escape {
                                     response = StartupPromptResponse::Later;
                                 }
+                                let (rect, close) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                                close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+                                let color = if close.hovered() { pal.text_primary } else { pal.text_muted };
+                                let (center, reach) = (rect.center(), 4.5);
+                                let stroke = egui::Stroke::new(1.5, color);
+                                ui.painter().line_segment([center + Vec2::new(-reach, -reach), center + Vec2::new(reach, reach)], stroke);
+                                ui.painter().line_segment([center + Vec2::new(-reach, reach), center + Vec2::new(reach, -reach)], stroke);
+                                if close.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    response = StartupPromptResponse::Later;
+                                }
                             });
                         });
                     });
@@ -259,6 +259,12 @@ impl StartupPrompt {
         response
     }
 }
+
+/// How far the waiting strip sits above the window's bottom edge: over the suite's bottom bars
+/// (status bar, tabs), which are lower than this.
+const STRIP_LIFT: f32 = 48.0;
+/// The widest the waiting strip's text gets.
+const STRIP_TEXT: f32 = 190.0;
 
 /// The card's colours for the current theme and app.
 #[derive(Clone, Copy)]
@@ -1128,6 +1134,17 @@ mod tests {
         let call_off = text_pos(&output, "CALL OFF").expect("CALL OFF");
         let save = text_pos(&output, "Save").expect("the dialog's Save");
         assert!(call_off.y > save.y + 40.0, "the strip ({call_off:?}) sits under the dialog ({save:?})");
+        // Compact, at the right, above the app's bottom bar (status bar, tabs): it covers neither.
+        // The strip's frame: the largest filled rectangle around CALL OFF that isn't the dialog's.
+        let strip = rect_fills(&output)
+            .into_iter()
+            .map(|(r, _)| r)
+            .filter(|r| r.contains(call_off) && !r.contains(save))
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("the strip");
+        assert!(strip.width() <= 360.0, "{strip:?} spans the window");
+        assert!(strip.max.x >= screen().max.x - 20.0, "{strip:?} isn't at the right");
+        assert!(strip.max.y <= screen().max.y - 40.0, "{strip:?} covers the bottom bar");
         // The dialog's Save is clickable through everything.
         let click = |pressed| Event::PointerButton { pos: save, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         run(vec![Event::PointerMoved(save)], &mut saved);
