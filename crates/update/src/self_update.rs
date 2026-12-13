@@ -144,17 +144,20 @@ fn window_lock_file(paths: &Paths) -> PathBuf {
     paths.cache.join("window.lock")
 }
 
-/// Takes the window lock for as long as the returned file lives. `None` when it can't be taken
-/// (another window of the app holds it, or the folder can't be written): then that window counts.
+/// Takes the window lock, shared, for as long as the returned file lives: every window of the app
+/// holds it (an app may have several), and the helper's exclusive test sees any of them. Waits
+/// only while the helper tests it (an instant). `None` only when the file can't be made or locked.
 pub fn hold_window_lock(paths: &Paths) -> Option<std::fs::File> {
-    std::fs::create_dir_all(&paths.cache).ok()?;
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(window_lock_file(paths)).ok()?;
-    file.try_lock().ok()?;
+    let failed = |e: std::io::Error| log::warn!("couldn't take the window lock ({e})");
+    std::fs::create_dir_all(&paths.cache).map_err(failed).ok()?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(window_lock_file(paths)).map_err(failed).ok()?;
+    file.lock_shared().map_err(failed).ok()?;
     Some(file)
 }
 
-/// Whether a window of the app is open: `Some(true)` when another holder has the window lock,
-/// `Some(false)` when it's free (or was never made), `None` when that can't be told.
+/// Whether a window of the app is open: `Some(true)` when any window holds the window lock (an
+/// exclusive lock can't be had), `Some(false)` when it's free (or was never made), `None` when that
+/// can't be told.
 pub fn window_open(paths: &Paths) -> Option<bool> {
     let file = match std::fs::OpenOptions::new().write(true).open(window_lock_file(paths)) {
         Ok(file) => file,
@@ -743,16 +746,19 @@ fn relaunch_flatpak_after_exit(app: &App, paths: &Paths) -> Result<(), String> {
     // If the old process is still alive after `CLOSE_WAIT` the helper gives up WITHOUT launching a
     // second copy, which is the safe choice: the update is in place, and the next start runs it.
     let n = polls(CLOSE_WAIT);
+    // As the Unix helper: only while the update still waits, and never beside a window opened
+    // again (the window lock; the sandbox's cache is the same path on the host).
+    let after = FLATPAK_AFTER_WAIT;
     let (wait_clause, target_arg) = match (host_pid, instance_id) {
         (Some(pid), _) => (
             format!(
-                r#"pid=$1; p=$2; shift 2; i=0; while kill -0 "$pid" 2>/dev/null; do [ $i -ge {n} ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done; [ -e "$p" ] || exit 1; rm -f -- "$p"; exec "$@""#
+                r#"pid=$1; p=$2; lock=$3; shift 3; i=0; while kill -0 "$pid" 2>/dev/null; do [ $i -ge {n} ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done; {after}"#
             ),
             pid.to_string(),
         ),
         (None, Some(id)) => (
             format!(
-                r#"id=$1; p=$2; shift 2; i=0; while flatpak ps --columns=instance 2>/dev/null | grep -q "^$id$"; do [ $i -ge {n} ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done; [ -e "$p" ] || exit 1; rm -f -- "$p"; exec "$@""#
+                r#"id=$1; p=$2; lock=$3; shift 3; i=0; while flatpak ps --columns=instance 2>/dev/null | grep -q "^$id$"; do [ $i -ge {n} ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done; {after}"#
             ),
             id,
         ),
@@ -760,18 +766,24 @@ fn relaunch_flatpak_after_exit(app: &App, paths: &Paths) -> Result<(), String> {
         (None, None) => return Err(format!("{} is updated; quit and reopen it to start the new version", app.name)),
     };
     let script = format!("({wait_clause}) &");
-    process::spawn_detached(flatpak_restart_command(app, &script, &target_arg, &pending_file(paths)))
+    process::spawn_detached(flatpak_restart_command(app, &script, &target_arg, &pending_file(paths), &window_lock_file(paths)))
         .map_err(|e| format!("couldn't schedule the Flatpak restart ({e})"))
 }
 
+/// What the Flatpak restart does once the old instance is gone: what the Unix helper does
+/// ([`WAIT_THEN_RUN`]), with the pending file in `$p` and the window lock in `$lock`.
 #[cfg(target_os = "linux")]
-fn flatpak_restart_command(app: &App, script: &str, target: &str, pending: &Path) -> std::process::Command {
+const FLATPAK_AFTER_WAIT: &str =
+    r#"[ -e "$p" ] || exit 1; rm -f -- "$p"; command -v flock >/dev/null 2>&1 || exit 0; flock -n "$lock" true 2>/dev/null || exit 0; exec "$@""#;
+
+#[cfg(target_os = "linux")]
+fn flatpak_restart_command(app: &App, script: &str, target: &str, pending: &Path, lock: &Path) -> std::process::Command {
     let app_id = app.bundle_id();
     // flatpak run reapplies persistent overrides; removing inherited variables alone is insufficient.
     let global_unset = format!("--unset-env={PRETEND_VAR}");
     let app_unset = format!("--unset-env={}", pretend_var(app));
     let mut cmd = process::command("flatpak-spawn");
-    cmd.args(["--host", "sh", "-c", script, "sh", target]).arg(pending).args(["flatpak", "run", &global_unset, &app_unset, &app_id]);
+    cmd.args(["--host", "sh", "-c", script, "sh", target]).arg(pending).arg(lock).args(["flatpak", "run", &global_unset, &app_unset, &app_id]);
     clear_pretend_version(&mut cmd, app);
     cmd
 }
@@ -2005,7 +2017,7 @@ mod tests {
     #[test]
     fn flatpak_restart_unsets_persistent_pretend_version_overrides() {
         for app in &crate::suite::SUITE {
-            let cmd = flatpak_restart_command(app, "exec \"$@\"", "123", Path::new("/tmp/pending"));
+            let cmd = flatpak_restart_command(app, "exec \"$@\"", "123", Path::new("/tmp/pending"), Path::new("/tmp/window.lock"));
             let args: Vec<_> = cmd.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
             let expected = [
                 "flatpak".to_string(),
@@ -2134,6 +2146,36 @@ mod tests {
         assert!(restart_with(false), "the app wasn't reopened");
     }
 
+    /// The Flatpak restart tests the window lock as the Unix helper does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_flatpak_restart_starts_nothing_beside_an_open_window() {
+        if crate::process::capture("sh", &["-c", "command -v flock"], std::time::Duration::from_secs(5)).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let marker = dir.path().join("started");
+        let run = |window: bool| {
+            write_pending(&paths, crate::now() + 600).unwrap();
+            let held = window.then(|| hold_window_lock(&paths).expect("the lock"));
+            let script = format!("p=$1; lock=$2; shift 2; {FLATPAK_AFTER_WAIT}");
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &script, "sh"])
+                .arg(pending_file(&paths))
+                .arg(window_lock_file(&paths))
+                .arg("touch")
+                .arg(&marker)
+                .status()
+                .unwrap();
+            drop(held);
+            assert!(status.success(), "{status}");
+            marker.exists()
+        };
+        assert!(!run(true), "started beside an open window");
+        assert!(run(false), "not started with no window open");
+    }
+
     /// The user opened a window again while the helper waited: no second copy beside it.
     #[cfg(unix)]
     #[test]
@@ -2147,10 +2189,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
         assert_eq!(window_open(&paths), Some(false), "no window ever");
-        let held = hold_window_lock(&paths).expect("the lock");
+        // Two windows of the app (those without a single instance): both hold it.
+        let first = hold_window_lock(&paths).expect("the first window's lock");
         assert_eq!(window_open(&paths), Some(true));
-        assert!(hold_window_lock(&paths).is_none(), "a second window doesn't take it");
-        drop(held);
+        let second = hold_window_lock(&paths).expect("the second window's lock");
+        // The first closes: the second still counts, and nothing installs under it.
+        drop(first);
+        assert_eq!(window_open(&paths), Some(true));
+        drop(second);
         assert_eq!(window_open(&paths), Some(false));
     }
 
