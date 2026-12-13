@@ -240,10 +240,26 @@ fn portable_program_names(app: &App, running: &std::ffi::OsStr) -> Vec<OsString>
 }
 
 /// Whether the helper starts the app after the update step: always after a successful one, and
-/// after a failed one only while its exe is still there.
+/// after a failed one only while its exe is still there and the old copy has closed. A copy that
+/// is still open (it held its close for unsaved work) keeps running as it is: a second one would
+/// only meet it, and the failure waits for its next start.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn restarts(step_succeeded: bool, exe_exists: bool) -> bool {
-    step_succeeded || exe_exists
+fn restarts(step_succeeded: bool, exe_exists: bool, app_closed: bool) -> bool {
+    step_succeeded || (exe_exists && app_closed)
+}
+
+/// How long the restart helper waits for the app to close. The app closes through its normal
+/// path, which may ask about unsaved work and wait for the user to answer; a cap only keeps a
+/// helper from waiting forever on a copy that is never closed.
+pub const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// `wait` in words, for an error.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_words(wait: std::time::Duration) -> String {
+    match wait.as_secs() {
+        s if s >= 120 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    }
 }
 
 /// The exe to start after an MSI update of a registered copy: the one its registrations name now
@@ -397,7 +413,7 @@ pub fn update(
     crate::install::bind_artifact_version(app, release, &asset)?;
     let mut job = Job { http, paths, stop, phase, install_locations: &Default::default(), replace: false };
     let (file, sha256) = install::download_checked(release, &asset, &mut job)?;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = &sha256;
     #[cfg(windows)]
     windows_precheck(app, install, paths, &file)?;
@@ -426,7 +442,7 @@ pub fn update(
             }
             #[cfg(target_os = "linux")]
             Install::Package(kind, exe) => {
-                let result = install::linux::install_package(*kind, &file, stop, phase);
+                let result = install::linux::install_package(*kind, &file, &sha256, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
                 relaunch_after_exit(app, pid, &[exe.as_os_str()])
@@ -440,7 +456,7 @@ pub fn update(
                     // would install a second one beside it.
                     None => return Err(format!("this copy of {} can't update itself; download the new version instead", app.name)),
                 };
-                let result = install::linux::install_flatpak_bundle(&file, system, stop, phase);
+                let result = install::linux::install_flatpak_bundle(&file, &sha256, system, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
                 relaunch_flatpak_after_exit(app)
@@ -559,19 +575,29 @@ fn replace_standalone(app: &App, tarball: &Path, exe: &Path) -> Result<(), Strin
 }
 
 /// Starts `sh`, which waits for `pid` to exit and then runs `command`. Detached, so it outlives us.
+/// The update is already in place: a copy still open after [`CLOSE_WAIT`] is not started again,
+/// and its next start is the new version.
 #[cfg(unix)]
 fn relaunch_after_exit(app: &App, pid: u32, command: &[&std::ffi::OsStr]) -> Result<(), String> {
-    process::spawn_detached(helper_command(app, pid, command)).map_err(|e| format!("couldn't schedule the restart ({e})"))
+    process::spawn_detached(helper_command(app, pid, CLOSE_WAIT, command)).map_err(|e| format!("couldn't schedule the restart ({e})"))
 }
 
+/// Polls ten times a second, at most `wait` long.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn polls(wait: std::time::Duration) -> u128 {
+    wait.as_millis() / 100
+}
+
+/// The helper's script: waits for `$1` to exit, polling at most `$2` times, then runs the rest. A
+/// process still running when the polls run out is left alone, and nothing is started.
 #[cfg(unix)]
-fn helper_command(app: &App, pid: u32, command: &[&std::ffi::OsStr]) -> std::process::Command {
+const WAIT_THEN_RUN: &str =
+    r#"pid=$1; n=$2; shift 2; i=0; while kill -0 "$pid" 2>/dev/null; do [ "$i" -ge "$n" ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#;
+
+#[cfg(unix)]
+fn helper_command(app: &App, pid: u32, wait: std::time::Duration, command: &[&std::ffi::OsStr]) -> std::process::Command {
     let mut cmd = process::command("/bin/sh");
-    cmd.arg("-c")
-        .arg(r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exec "$@""#)
-        .arg("sh")
-        .arg(pid.to_string())
-        .args(command);
+    cmd.arg("-c").arg(WAIT_THEN_RUN).arg("sh").arg(pid.to_string()).arg(polls(wait).to_string()).args(command);
     clear_pretend_version(&mut cmd, app);
     cmd
 }
@@ -621,15 +647,18 @@ fn relaunch_flatpak_after_exit(app: &App) -> Result<(), String> {
     let host_pid = flatpak_host_pid();
     let instance_id = flatpak_instance_id();
     // Each wait clause polls until the old process is gone, then execs the relaunch command.
-    // If the old process is still alive after 60 s the helper gives up WITHOUT launching a second
-    // copy, which is the safe choice: the user can relaunch manually once the old one exits.
+    // If the old process is still alive after `CLOSE_WAIT` the helper gives up WITHOUT launching a
+    // second copy, which is the safe choice: the update is in place, and the next start runs it.
+    let n = polls(CLOSE_WAIT);
     let (wait_clause, target_arg) = match (host_pid, instance_id) {
         (Some(pid), _) => (
-            r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null; do [ $i -ge 600 ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#,
+            format!(r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null; do [ $i -ge {n} ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#),
             pid.to_string(),
         ),
         (None, Some(id)) => (
-            r#"id=$1; shift; i=0; while flatpak ps --columns=instance 2>/dev/null | grep -q "^$id$"; do [ $i -ge 600 ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#,
+            format!(
+                r#"id=$1; shift; i=0; while flatpak ps --columns=instance 2>/dev/null | grep -q "^$id$"; do [ $i -ge {n} ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#
+            ),
             id,
         ),
         // Without either, starting it again could only meet the old copy still running.
@@ -753,10 +782,12 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     // Read before the step: the update may move or replace the old exe.
     let registered =
         matches!(step, Finish::Msi(_)) && matches!(crate::msi_copy::windows::find(app, &exe), Some(crate::msi_copy::MsiCopy::Registered { .. }));
-    let done = run_step(app, &me, pid, &exe, &step, &sha256, std::time::Duration::from_secs(60));
+    let done = run_step(app, &me, pid, &exe, &step, &sha256, CLOSE_WAIT);
     if let Err(e) = &done {
         record_failure(&paths, e);
     }
+    // Asked again now: a copy that never closed must not be joined by a second one.
+    let closed = done.is_ok() || process::wait_for_exit(pid, std::time::Duration::ZERO) == process::Exit::Exited;
     // The new app (a portable copy may now run under the app's new name), or the old one when the step failed.
     let (exe, done) = match done {
         Ok(started) => (exe_after_msi(app, registered, &started), Ok(())),
@@ -764,7 +795,7 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     };
     // A failed move can leave no program to start; its recorded error already says how to get
     // the app back, and a restart error must not replace it.
-    if !restarts(done.is_ok(), exe.is_file()) {
+    if !restarts(done.is_ok(), exe.is_file(), closed) {
         return Some(done);
     }
     let started = signed_like(app, &me, &exe)
@@ -786,9 +817,9 @@ fn failure_file(paths: &Paths) -> PathBuf {
     paths.logs().join("self-update-error.txt")
 }
 
-/// Records a failed update: the next check offers the update again, and the next start logs `error`.
+/// Records a failed update: the next check offers the update again, and the next start shows `error`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn record_failure(paths: &Paths, error: &str) {
+pub(crate) fn record_failure(paths: &Paths, error: &str) {
     let _ = std::fs::remove_file(marker(paths));
     let _ = std::fs::create_dir_all(paths.logs());
     let _ = crate::paths::write_atomic(&failure_file(paths), error.as_bytes());
@@ -999,44 +1030,50 @@ fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, sh
     #[cfg(test)]
     wait_watch::entered(pid);
     // The test hook needs the result, so it is stored rather than consumed by the branch.
-    let waited = process::wait_for_exit(pid, wait);
+    let exit = process::wait_for_exit(pid, wait);
     #[cfg(test)]
-    wait_watch::returned(pid, waited);
+    wait_watch::returned(pid, exit == process::Exit::Exited);
     let download = match step {
         Finish::Msi(file) | Finish::Portable { zip: file, .. } => file,
     };
-    let result = if waited {
-        // Held until the step is over: the installer reads the very file whose hash was checked.
-        hold_verified(download, sha256).and_then(|_held| match step {
-            Finish::Msi(msi) => signed_like(app, reference, msi)
-                .and_then(|()| msi_step(app, exe))
-                .and_then(|step| crate::msi_migrate::windows::run(msi, &step))
-                .map(|()| exe.to_path_buf()),
-            Finish::Portable { zip, tmp } => match (exe.parent(), exe.file_name()) {
-                (Some(dir), Some(running)) => {
-                    let names = portable_program_names(app, running);
-                    crate::portable::unpack_over(zip, tmp, dir, &names, &|file| {
-                        // The expected executable must be signed even when its contents aren't a PE file.
-                        if file.file_name().is_some_and(|n| names.iter().any(|name| name == n)) || is_program(file) {
-                            signed_like(app, reference, file)
-                        } else {
-                            Ok(())
-                        }
-                    })
-                    .map(|installed| {
-                        let new = dir.join(&installed);
-                        if !installed.eq_ignore_ascii_case(running) {
-                            // The program under the old name would stay behind at the old version.
-                            let _ = std::fs::remove_file(exe);
-                        }
-                        new
-                    })
-                }
-                _ => Err(format!("{} isn't in a folder", app.name)),
-            },
-        })
-    } else {
-        Err(format!("{} was still running after a minute, so the update wasn't installed", app.name))
+    let result = match exit {
+        process::Exit::Exited => {
+            // Held until the step is over: the installer reads the very file whose hash was checked.
+            hold_verified(download, sha256).and_then(|_held| match step {
+                Finish::Msi(msi) => signed_like(app, reference, msi)
+                    .and_then(|()| msi_step(app, exe))
+                    .and_then(|step| crate::msi_migrate::windows::run(msi, &step))
+                    .map(|()| exe.to_path_buf()),
+                Finish::Portable { zip, tmp } => match (exe.parent(), exe.file_name()) {
+                    (Some(dir), Some(running)) => {
+                        let names = portable_program_names(app, running);
+                        crate::portable::unpack_over(zip, tmp, dir, &names, &|file| {
+                            // The expected executable must be signed even when its contents aren't a PE file.
+                            if file.file_name().is_some_and(|n| names.iter().any(|name| name == n)) || is_program(file) {
+                                signed_like(app, reference, file)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map(|installed| {
+                            let new = dir.join(&installed);
+                            if !installed.eq_ignore_ascii_case(running) {
+                                // The program under the old name would stay behind at the old version.
+                                let _ = std::fs::remove_file(exe);
+                            }
+                            new
+                        })
+                    }
+                    _ => Err(format!("{} isn't in a folder", app.name)),
+                },
+            })
+        }
+        process::Exit::Running => {
+            Err(format!("{} was still running after {}, so the update wasn't installed. Close it, then update again", app.name, in_words(wait)))
+        }
+        process::Exit::Unknown(why) => {
+            Err(format!("couldn't tell whether {} had closed ({why}), so the update wasn't installed. Close it, then update again", app.name))
+        }
     };
     match step {
         Finish::Msi(msi) => {
@@ -1778,7 +1815,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_restarted_launcher_does_not_inherit_a_pretend_version() {
-        let cmd = helper_command(&crate::suite::LAUNCHER, 1, &[std::ffi::OsStr::new("/usr/bin/true")]);
+        let cmd = helper_command(&crate::suite::LAUNCHER, 1, CLOSE_WAIT, &[std::ffi::OsStr::new("/usr/bin/true")]);
         assert!(cmd.get_envs().any(|(k, v)| k == PRETEND_VAR && v.is_none()), "the helper must remove {PRETEND_VAR}");
     }
 
@@ -1837,6 +1874,23 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(marker.exists(), "never started after the old launcher exited");
+    }
+
+    /// A copy still open when the wait runs out is left alone: nothing is started beside it.
+    #[cfg(unix)]
+    #[test]
+    fn the_restart_starts_nothing_beside_a_copy_that_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let mut old = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let wait = std::time::Duration::from_millis(300);
+        let mut helper =
+            helper_command(&crate::suite::LAUNCHER, old.id(), wait, &[std::ffi::OsStr::new("touch"), marker.as_os_str()]).spawn().unwrap();
+        let status = helper.wait().unwrap();
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(!status.success(), "the helper should say it gave up");
+        assert!(!marker.exists(), "started a second copy beside the one still open");
     }
 
     /// A real disk image: the new `ArtCraft Launcher.app` replaces the old one in place.
@@ -2089,10 +2143,25 @@ mod tests {
 
     #[test]
     fn a_failed_step_that_removed_the_app_starts_nothing_and_keeps_its_message() {
-        assert!(restarts(true, true));
-        assert!(restarts(true, false));
-        assert!(restarts(false, true));
-        assert!(!restarts(false, false));
+        assert!(restarts(true, true, true));
+        assert!(restarts(true, false, true));
+        assert!(restarts(false, true, true));
+        assert!(!restarts(false, false, true));
+    }
+
+    /// The copy held its close (unsaved work) past the wait: it is still the one running, so the
+    /// helper starts no second copy, and the failure waits for its next start.
+    #[test]
+    fn a_copy_that_is_still_open_is_not_started_again() {
+        assert!(!restarts(false, true, false));
+        assert!(!restarts(false, false, false));
+    }
+
+    #[test]
+    fn the_wait_is_long_enough_to_answer_a_save_prompt() {
+        assert!(CLOSE_WAIT >= std::time::Duration::from_secs(10 * 60));
+        assert_eq!(in_words(CLOSE_WAIT), "30 minutes");
+        assert_eq!(in_words(std::time::Duration::from_millis(300)), "0 seconds");
     }
 
     /// A release or a running copy whose version can't be read is never shown to be an upgrade.

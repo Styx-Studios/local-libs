@@ -60,6 +60,10 @@ pub struct Updater {
     restart: bool,
     /// An update is installed and waits for the app to exit; nothing starts a second one.
     installed: bool,
+    /// Where the restart helper leaves a failed update's error; `None`: the app's own folders.
+    paths: Option<Paths>,
+    /// The error the last update left (read at start), until the prompt shows it.
+    failure: Option<String>,
 }
 
 impl Updater {
@@ -84,7 +88,34 @@ impl Updater {
             prompt: None,
             restart: false,
             installed: false,
+            paths: None,
+            failure: None,
         }
+    }
+
+    /// Reads a failed update's error from `paths` instead of the app's own folders (tests).
+    pub fn with_paths(mut self, paths: Paths) -> Self {
+        self.paths = Some(paths);
+        self
+    }
+
+    /// Why the last update didn't finish, when it didn't: read once, by the check at start. The
+    /// startup prompt shows it when it offers the update again; an app may show it otherwise.
+    pub fn last_failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// The error the restart helper left, taken so it's told once. A test without its own folders
+    /// never touches the app's real ones.
+    fn take_failure(&self) -> Option<String> {
+        let paths = match &self.paths {
+            Some(paths) => paths.clone(),
+            None if self.source.is_none() => Paths::for_app(self.app).ok()?,
+            None => return None,
+        };
+        let failure = self_update::take_failure(&paths)?;
+        log::warn!("{}: the last update didn't finish: {failure}", self.app.name);
+        Some(failure)
     }
 
     /// Replaces the network with `source` (tests).
@@ -102,6 +133,7 @@ impl Updater {
     /// The check at start, once. Later calls do nothing.
     pub fn check_at_start(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.started, true) {
+            self.failure = self.take_failure();
             self.begin(ctx, false);
         }
     }
@@ -171,7 +203,10 @@ impl Updater {
             Ok(Some(release)) => {
                 self.status = Status::Idle;
                 if self.prompt.is_none() && self.install.is_none() && !self.installed {
-                    self.prompt = Some(StartupPrompt::new(self.app, release, self.version.clone()));
+                    let mut prompt = StartupPrompt::new(self.app, release, self.version.clone());
+                    // Offered again because the last try failed: say why, once.
+                    prompt.status_message = self.failure.take().map(|e| format!("The last update didn't finish: {e}"));
+                    self.prompt = Some(prompt);
                 }
             }
             Ok(None) => self.status = if requested { Status::UpToDate } else { Status::Idle },
@@ -384,9 +419,10 @@ mod tests {
             let mut u = Updater::new(app, "99.0.0").with_pins_path(no_pins());
             assert_eq!(u.version, "0.0.1", "{} ignored its pretend version", app.id);
             let version = u.version.clone();
-            let repo = app.repo;
             u = u.with_source(Arc::new(move || {
-                crate::offered_release(r#"[{"tag_name":"v1.0.0","name":"Test release","draft":false,"prerelease":false}]"#, repo, &version)
+                let release =
+                    Release { tag: "v1.0.0".into(), version: crate::version::parse("v1.0.0"), name: "Test release".into(), ..Release::default() };
+                Ok(crate::check::offered(release, &version))
             }));
             let ctx = egui::Context::default();
             u.check_at_start(&ctx);
@@ -421,6 +457,27 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "{} pretend-version regression failed", app.id);
         }
+    }
+
+    /// The restart helper couldn't install (the app stayed open, or the installer failed): the
+    /// next start offers the update again and says why the last one didn't finish, once.
+    #[test]
+    fn the_next_start_says_why_the_last_update_did_not_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        self_update::record_failure(&paths, "Local Writer was still running after 30 minutes, so the update wasn't installed");
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+        assert!(message.starts_with("The last update didn't finish: "), "{message:?}");
+        assert!(message.contains("still running after 30 minutes"), "{message:?}");
+
+        let mut again = updater(Ok(Some(newer()))).with_paths(paths);
+        again.check_at_start(&ctx);
+        settle(&mut again, &ctx);
+        assert_eq!(again.prompt.as_ref().and_then(|p| p.status_message.clone()), None, "told once");
     }
 
     #[test]
