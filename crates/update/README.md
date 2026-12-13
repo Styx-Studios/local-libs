@@ -36,6 +36,18 @@ every window.
   lines (the version found, the download and its checksum, scheduled, called off) never reach the
   app's log. Local Sound, for example: `"warn,localsound*=info,craft_update=info"` in
   `apps/localsound/src/logging.rs`. This is set app by app, with the mirror.
-- The restart helper (`--finish-update`) runs before the app's logger. It writes its own lines
-  (installed, not installed and why, called off, started again) to `<data>/logs/self-update.log`,
-  keeping the last 200.
+- `<data>/logs/self-update.log` is the restart helper's own log, outside the app's logger:
+  - Windows: the helper (`--finish-update`) installs the update once the app has closed, and writes
+    every step there (installed, not installed and why, called off, started again), keeping the
+    last 200 lines.
+  - Linux and macOS: the update is installed while the app runs, so its lines are in the app's log.
+    The helper there is a small shell script that only starts the app again; it writes one line to
+    `self-update.log`, and only when the program it should start isn't there. Nothing else from it
+    is logged.
+
+## Linux packages
+
+A deb, rpm or pacman copy can find its release already on the system (another window updated it,
+or the system's own upgrade did). The card then offers RESTART TO USE <version>, and the update
+downloads nothing: it only starts the app again. A program replaced on disk while it runs is named
+`<path> (deleted)` by Linux; the updater starts the program at `<path>`.

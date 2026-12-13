@@ -38,6 +38,9 @@ pub struct StartupPrompt {
     /// small strip at the bottom, not modal and with no backdrop, so the app's own dialogs (the
     /// "Unsaved Changes" its close asks) stay reachable; its one action calls the update off.
     pub waiting: bool,
+    /// The system already holds this release (a Linux package another window or the system's own
+    /// upgrade installed): the card offers to restart into it, nothing is downloaded.
+    pub restart_only: bool,
 }
 
 impl StartupPrompt {
@@ -54,6 +57,7 @@ impl StartupPrompt {
             is_installing: false,
             download_only: false,
             waiting: false,
+            restart_only: false,
         }
     }
 
@@ -120,8 +124,15 @@ impl StartupPrompt {
                                 ui.label(RichText::new("Downloading and installing update…").size(12.0).color(text_primary));
                             });
                         } else {
-                            let desc =
-                                format!("{} {} is available with the latest features and bug fixes.", self.app.name, self.release.version_label());
+                            let desc = if self.restart_only {
+                                format!(
+                                    "{0} {1} is already installed on this system. Restart {0} to use it.",
+                                    self.app.name,
+                                    self.release.version_label()
+                                )
+                            } else {
+                                format!("{} {} is available with the latest features and bug fixes.", self.app.name, self.release.version_label())
+                            };
                             // Wraps explicitly: an Area does not, and the long line would widen the card past a narrow window.
                             ui.add(egui::Label::new(RichText::new(desc).size(12.5).color(text_muted)).wrap());
                         }
@@ -167,11 +178,17 @@ impl StartupPrompt {
                                     // alert above, and a restart that cannot happen must not be
                                     // promised beside it.
                                     if self.is_self_updating && !self.download_only {
-                                        let update_btn =
-                                            egui::Button::new(RichText::new("UPDATE AND RESTART").size(10.5).strong().monospace().color(on_fill))
-                                                .fill(fill)
-                                                .corner_radius(egui::CornerRadius::ZERO)
-                                                .min_size(Vec2::new(140.0, 26.0));
+                                        // The same answer either way: the update itself skips the
+                                        // download when the system holds the release already.
+                                        let label = if self.restart_only {
+                                            format!("RESTART TO USE {}", self.release.version_label().to_uppercase())
+                                        } else {
+                                            "UPDATE AND RESTART".to_string()
+                                        };
+                                        let update_btn = egui::Button::new(RichText::new(label).size(10.5).strong().monospace().color(on_fill))
+                                            .fill(fill)
+                                            .corner_radius(egui::CornerRadius::ZERO)
+                                            .min_size(Vec2::new(140.0, 26.0));
                                         if ui.add(update_btn).clicked() {
                                             response = StartupPromptResponse::UpdateAndRestart;
                                         }
@@ -636,6 +653,7 @@ mod tests {
             is_installing: false,
             download_only: false,
             waiting: false,
+            restart_only: false,
         }
     }
 
@@ -1011,6 +1029,22 @@ mod tests {
         assert!(!painted.contains("DOWNLOAD"), "self-updating copy must not offer the manual download button: {painted:?}");
         let card = rect_fills(&output).iter().any(|(_, fill)| *fill == DARK_CARD);
         assert!(card, "dialog card missing");
+    }
+
+    #[test]
+    fn a_release_already_installed_is_offered_as_a_restart() {
+        let ctx = dark_context();
+        let mut prompt = prompt_for(true);
+        prompt.restart_only = true;
+        let (sizing, _) = frame(&ctx, &mut prompt, Vec::new());
+        assert_eq!(sizing, StartupPromptResponse::Pending);
+        let (_, output) = frame(&ctx, &mut prompt, Vec::new());
+        let painted = painted_text(&output);
+        let label = format!("RESTART TO USE {}", prompt.release.version_label().to_uppercase());
+        for expected in [label.as_str(), "already installed", "LATER"] {
+            assert!(painted.contains(expected), "missing {expected:?} in painted text {painted:?}");
+        }
+        assert!(!painted.contains("UPDATE AND RESTART"), "an installed release must not be downloaded again: {painted:?}");
     }
 
     #[test]

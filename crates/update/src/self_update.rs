@@ -196,7 +196,7 @@ pub fn clean_helper(paths: &Paths) {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn helper_log(paths: &Paths, line: &str) {
     const KEEP: usize = 200;
-    let file = paths.logs().join("self-update.log");
+    let file = helper_log_file(paths);
     let old = std::fs::read_to_string(&file).unwrap_or_default();
     let mut lines: Vec<&str> = old.lines().collect();
     let entry = format!("{} {line}", jiff::Timestamp::now().round(jiff::Unit::Second).unwrap_or_else(|_| jiff::Timestamp::now()));
@@ -208,6 +208,11 @@ fn helper_log(paths: &Paths, line: &str) {
         log::warn!("couldn't write the update helper's log ({e})");
     }
     log::info!("{line}");
+}
+
+/// The update helper's own log.
+fn helper_log_file(paths: &Paths) -> PathBuf {
+    paths.logs().join("self-update.log")
 }
 
 /// Records an update waiting for the app to close, until `until`.
@@ -243,10 +248,59 @@ pub fn current(app: &App) -> Option<Install> {
     current_at(app, &exe, TEST_SWITCHES && std::env::var_os(DEV_VAR).is_some())
 }
 
+/// The program that `exe` names on disk. On Linux a running program whose file was replaced (a
+/// package upgraded under it, another window's update) is reported as `<path> (deleted)`: the
+/// path without the suffix, when it exists, is the program to start again.
+fn live_exe(exe: &Path, linux: bool, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let live = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")).map(Path::new);
+    match live {
+        Some(live) if linux && exists(live) => live.to_path_buf(),
+        _ => exe.to_path_buf(),
+    }
+}
+
+/// Whether the system package already holds `offered` (another window's update, or the system's
+/// own upgrade): then the app only needs to start again, nothing is downloaded.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn already_installed(installed: Option<&Version>, offered: Option<&Version>) -> bool {
+    matches!((installed, offered), (Some(i), Some(o)) if version::compare(i, o) != std::cmp::Ordering::Less)
+}
+
+/// The version of the app's package that the system has installed now (it may be newer than the
+/// running program).
+#[cfg(target_os = "linux")]
+fn package_version(app: &App, kind: PackageKind) -> Option<Version> {
+    let t = std::time::Duration::from_secs(10);
+    let text = match kind {
+        PackageKind::Deb => process::capture("dpkg-query", &["-W", "-f", "${Version}", app.id], t)?,
+        PackageKind::Rpm => process::capture("rpm", &["-q", "--qf", "%{VERSION}", app.id], t)?,
+        PackageKind::ArchPkg => {
+            let mut stems: Vec<String> = app.stems().map(str::to_string).collect();
+            stems.push(app.bundle_id());
+            let listed = stems.iter().find_map(|s| process::capture("pacman", &["-Q", s], t))?;
+            crate::packages::parse_pacman(&listed).into_iter().next()?.1
+        }
+        _ => return None,
+    };
+    version::parse_package(&text)
+}
+
+/// Whether this copy is a system package that already holds `release` (another window updated
+/// it, or the system's own upgrade did): the app then only has to start again.
+pub fn held_by_system(app: &App, release: &Release) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(Install::Package(kind, _)) = current(app) {
+        return already_installed(package_version(app, kind).as_ref(), release.version.as_ref());
+    }
+    let _ = (app, release);
+    false
+}
+
 /// [`current`] for a known executable and opt-in setting, without reading the ambient
 /// environment.
 fn current_at(app: &App, exe: &Path, opted_in: bool) -> Option<Install> {
-    let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let exe = live_exe(exe, cfg!(target_os = "linux"), Path::exists);
+    let exe = exe.canonicalize().unwrap_or(exe);
     if is_development_build(&exe, opted_in) {
         return None;
     }
@@ -517,6 +571,19 @@ pub fn update(
             }
         }
     }
+    // The system package holds this version already: nothing to download, only a restart.
+    #[cfg(target_os = "linux")]
+    if let Install::Package(kind, exe) = install
+        && already_installed(package_version(app, *kind).as_ref(), release.version.as_ref())
+    {
+        log::info!("{}: {} is already installed on this system; it only has to start again", app.name, release.version_label());
+        last()?;
+        mark_installed(paths, release);
+        if let Err(e) = write_pending(paths, crate::now() + i64::try_from(CLOSE_WAIT.as_secs()).unwrap_or(i64::MAX)) {
+            return unmark_unless_scheduled(paths, Err(e));
+        }
+        return unmark_unless_scheduled(paths, relaunch_after_exit(app, std::process::id(), paths, &[exe.as_os_str()]));
+    }
     let (asset, _) = pick_asset(release, &[app.id], platform, &[install.kind()])
         .ok_or_else(|| format!("{} {} has no {} for {}", app.name, release.version_label(), install.kind().label(), platform.label()))?;
     let asset = asset.clone();
@@ -698,7 +765,7 @@ fn replace_standalone(app: &App, tarball: &Path, exe: &Path) -> Result<(), Strin
 /// and its next start is the new version.
 #[cfg(unix)]
 fn relaunch_after_exit(app: &App, pid: u32, paths: &Paths, command: &[&std::ffi::OsStr]) -> Result<(), String> {
-    process::spawn_detached(helper_command(app, pid, CLOSE_WAIT, &pending_file(paths), &window_lock_file(paths), command))
+    process::spawn_detached(helper_command(app, pid, CLOSE_WAIT, &pending_file(paths), &window_lock_file(paths), &helper_log_file(paths), command))
         .map_err(|e| format!("couldn't schedule the restart ({e})"))
 }
 
@@ -710,16 +777,21 @@ fn polls(wait: std::time::Duration) -> u128 {
 
 /// The helper's script: waits for `$1` to exit, polling at most `$2` times, while the pending file
 /// `$3` is there; then removes it and runs the rest, unless a window of the app holds the window
-/// lock `$4` (the user opened it again). A process still running when the polls run out is left
+/// lock `$4` (the user opened it again). A program that isn't there to start is written to the
+/// helper's log `$5`, its only trace. A process still running when the polls run out is left
 /// alone, and a removed pending file (the update called off) starts nothing. Without `flock` the
 /// lock can't be tested, so the restart is skipped: the update itself is already in place.
 #[cfg(unix)]
-const WAIT_THEN_RUN: &str = r#"pid=$1; n=$2; p=$3; lock=$4; shift 4; i=0
+const WAIT_THEN_RUN: &str = r#"pid=$1; n=$2; p=$3; lock=$4; log=$5; shift 5; i=0
 while kill -0 "$pid" 2>/dev/null; do [ "$i" -ge "$n" ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done
 [ -e "$p" ] || exit 1
 rm -f -- "$p"
 command -v flock >/dev/null 2>&1 || exit 0
 flock -n "$lock" true 2>/dev/null || exit 0
+case $1 in */*) [ -f "$1" ] && [ -x "$1" ] ;; *) command -v "$1" >/dev/null 2>&1 ;; esac || {
+  mkdir -p -- "${log%/*}" && printf "%s couldn't start %s again; open it yourself\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$log"
+  exit 1
+}
 exec "$@""#;
 
 #[cfg(unix)]
@@ -729,10 +801,11 @@ fn helper_command(
     wait: std::time::Duration,
     pending: &Path,
     lock: &Path,
+    log: &Path,
     command: &[&std::ffi::OsStr],
 ) -> std::process::Command {
     let mut cmd = process::command("/bin/sh");
-    cmd.arg("-c").arg(WAIT_THEN_RUN).arg("sh").arg(pid.to_string()).arg(polls(wait).to_string()).arg(pending).arg(lock);
+    cmd.arg("-c").arg(WAIT_THEN_RUN).arg("sh").arg(pid.to_string()).arg(polls(wait).to_string()).arg(pending).arg(lock).arg(log);
     cmd.args(command);
     clear_pretend_version(&mut cmd, app);
     cmd
@@ -2037,6 +2110,7 @@ mod tests {
             CLOSE_WAIT,
             Path::new("/tmp/pending"),
             Path::new("/tmp/window.lock"),
+            Path::new("/tmp/self-update.log"),
             &[std::ffi::OsStr::new("/usr/bin/true")],
         );
         assert!(cmd.get_envs().any(|(k, v)| k == PRETEND_VAR && v.is_none()), "the helper must remove {PRETEND_VAR}");
@@ -2117,6 +2191,7 @@ mod tests {
             wait,
             &pending_file(&paths),
             &window_lock_file(&paths),
+            &helper_log_file(&paths),
             &[std::ffi::OsStr::new("touch"), marker.as_os_str()],
         )
         .spawn()
@@ -2143,6 +2218,7 @@ mod tests {
             CLOSE_WAIT,
             &pending_file(&paths),
             &window_lock_file(&paths),
+            &helper_log_file(&paths),
             &[std::ffi::OsStr::new("touch"), marker.as_os_str()],
         )
         .spawn()
@@ -2175,6 +2251,7 @@ mod tests {
             CLOSE_WAIT,
             &pending_file(&paths),
             &window_lock_file(&paths),
+            &helper_log_file(&paths),
             &[std::ffi::OsStr::new("touch"), marker.as_os_str()],
         )
         .status()
@@ -2321,6 +2398,58 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 200);
         assert!(lines[0].ends_with("line 50") && lines[199].ends_with("line 249"), "{:?} … {:?}", lines[0], lines[199]);
+    }
+
+    /// A program replaced on disk while it runs: Linux names it `<path> (deleted)`.
+    #[test]
+    fn a_replaced_program_is_started_from_its_path() {
+        let exists = |p: &Path| p == Path::new("/usr/bin/localsound");
+        let deleted = Path::new("/usr/bin/localsound (deleted)");
+        assert_eq!(live_exe(deleted, true, exists), PathBuf::from("/usr/bin/localsound"));
+        // Only on Linux, and only when the program is there again.
+        assert_eq!(live_exe(deleted, false, exists), deleted);
+        assert_eq!(live_exe(Path::new("/opt/x/app (deleted)"), true, exists), PathBuf::from("/opt/x/app (deleted)"));
+        assert_eq!(live_exe(Path::new("/usr/bin/localsound"), true, exists), PathBuf::from("/usr/bin/localsound"));
+    }
+
+    /// The package already holds the offered version: nothing to download, only a restart.
+    #[test]
+    fn an_installed_package_of_the_offered_version_is_not_downloaded_again() {
+        let v = |s: &str| crate::version::parse(s);
+        assert!(already_installed(v("0.2.6").as_ref(), v("0.2.6").as_ref()));
+        assert!(already_installed(v("0.2.7").as_ref(), v("0.2.6").as_ref()));
+        assert!(!already_installed(v("0.2.5").as_ref(), v("0.2.6").as_ref()));
+        assert!(!already_installed(None, v("0.2.6").as_ref()));
+        assert!(!already_installed(v("0.2.6").as_ref(), None));
+    }
+
+    /// A program that can't be started again leaves a line in the helper's log, not silence.
+    #[cfg(unix)]
+    #[test]
+    fn the_restart_logs_a_program_it_cannot_start() {
+        if crate::process::capture("sh", &["-c", "command -v flock"], std::time::Duration::from_secs(5)).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        write_pending(&paths, crate::now() + 600).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let missing = dir.path().join("localsound (deleted)");
+        let status = helper_command(
+            &crate::suite::LAUNCHER,
+            gone.id(),
+            CLOSE_WAIT,
+            &pending_file(&paths),
+            &window_lock_file(&paths),
+            &helper_log_file(&paths),
+            &[missing.as_os_str()],
+        )
+        .status()
+        .unwrap();
+        assert!(!status.success());
+        let log = std::fs::read_to_string(helper_log_file(&paths)).unwrap_or_default();
+        assert!(log.contains("couldn't start") && log.contains("localsound (deleted)"), "{log:?}");
     }
 
     #[test]

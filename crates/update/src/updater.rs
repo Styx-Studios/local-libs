@@ -51,7 +51,8 @@ pub struct Updater {
     /// The check running (or queued behind it) was asked for by the user.
     requested: bool,
     started: bool,
-    check: Option<Receiver<Checked>>,
+    /// The check's answer, and whether the system already holds the release it offers.
+    check: Option<Receiver<(Checked, bool)>>,
     install: Option<(Receiver<Result<(), String>>, Release)>,
     /// Stops the running installation: closing the card (its X, CANCEL or Esc) cancels the
     /// download, or the restart it would schedule, instead of only hiding it.
@@ -88,7 +89,13 @@ fn waiting_text(app: &str) -> String {
 /// text is in the log).
 fn card_line(error: &str) -> String {
     let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
-    crate::release::truncate(line, 300)
+    sentence(&crate::release::truncate(line, 300))
+}
+
+/// An error as the card shows it: a sentence, its first letter a capital.
+fn sentence(error: &str) -> String {
+    let mut chars = error.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 impl Updater {
@@ -217,6 +224,7 @@ impl Updater {
         }
         let (tx, rx) = channel();
         let (source, app, version, ctx) = (self.source.clone(), self.app, self.version.clone(), ctx.clone());
+        let real = source.is_none();
         let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
             let ask = || match source {
                 Some(ask) => ask(),
@@ -224,16 +232,20 @@ impl Updater {
             };
             let answer =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).unwrap_or_else(|_| Err("the update check failed unexpectedly".into()));
-            let _ = tx.send(answer);
+            // Asked here, off the UI thread: the package manager answers it.
+            let held = real && matches!(&answer, Ok(Some(release)) if self_update::held_by_system(app, release));
+            let _ = tx.send((answer, held));
             ctx.request_repaint();
         });
         match spawned {
             Ok(_) => self.check = Some(rx),
-            Err(e) => self.finish_check(Err(format!("couldn't start the update check ({e})"))),
+            Err(e) => self.finish_check(Err(format!("couldn't start the update check ({e})")), false),
         }
     }
 
-    fn finish_check(&mut self, answer: Checked) {
+    /// `held`: the system already holds the release offered (Linux packages), which then only
+    /// needs a restart.
+    fn finish_check(&mut self, answer: Checked, held: bool) {
         let requested = std::mem::take(&mut self.requested);
         match answer {
             Ok(Some(release)) => {
@@ -251,6 +263,7 @@ impl Updater {
                     let mut prompt = StartupPrompt::new(self.app, release, self.version.clone());
                     // Offered again because the last try failed: say why, once.
                     prompt.status_message = self.failure.take().map(|e| format!("The last update didn't finish: {}", card_line(&e)));
+                    prompt.restart_only = held;
                     self.prompt = Some(prompt);
                 }
             }
@@ -269,14 +282,14 @@ impl Updater {
         self.watch_pending(ctx);
         if let Some(rx) = &self.check {
             match rx.try_recv() {
-                Ok(answer) => {
+                Ok((answer, held)) => {
                     self.check = None;
-                    self.finish_check(answer);
+                    self.finish_check(answer, held);
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
                 Err(TryRecvError::Disconnected) => {
                     self.check = None;
-                    self.finish_check(Err("the update check stopped unexpectedly".into()));
+                    self.finish_check(Err("the update check stopped unexpectedly".into()), false);
                 }
             }
         }
@@ -317,7 +330,7 @@ impl Updater {
                             // A copy it cannot tell apart can only be updated by its own installer:
                             // the prompt keeps the reason and stops offering the restart.
                             prompt.download_only |= crate::msi_copy::is_ambiguity(&e);
-                            prompt.status_message = Some(e);
+                            prompt.status_message = Some(sentence(&e));
                         }
                     }
                 }
@@ -619,6 +632,25 @@ mod tests {
         assert!(!message.contains('\n') && message.chars().count() <= 340, "{} chars: {message:?}", message.chars().count());
     }
 
+    /// The system package already holds the offered version: the card offers only the restart.
+    #[test]
+    fn a_release_the_system_holds_is_offered_as_a_restart() {
+        let mut u = updater(Ok(None));
+        u.finish_check(Ok(Some(newer())), true);
+        assert!(u.prompt.as_ref().is_some_and(|p| p.restart_only), "not offered as a restart");
+        let mut u = updater(Ok(None));
+        u.finish_check(Ok(Some(newer())), false);
+        assert!(u.prompt.as_ref().is_some_and(|p| !p.restart_only), "a download offered as a restart");
+    }
+
+    #[test]
+    fn errors_on_the_card_read_as_sentences() {
+        assert_eq!(sentence("the downloaded package changed after it was verified"), "The downloaded package changed after it was verified");
+        assert_eq!(sentence("Local Sound was opened again"), "Local Sound was opened again");
+        assert_eq!(sentence(""), "");
+        assert_eq!(card_line("couldn't reach github.com\nmore"), "Couldn't reach github.com");
+    }
+
     /// On Windows nothing is installed until the app closes, and the card says so.
     #[test]
     fn the_card_says_what_happens_when_the_app_closes() {
@@ -822,7 +854,8 @@ mod tests {
         assert!(tx.send(Err("disk full".into())).is_ok());
         u.tick(&ctx);
         let prompt = u.prompt.as_ref().map(|p| (p.is_installing, p.status_message.clone()));
-        assert_eq!(prompt, Some((false, Some("disk full".into()))));
+        // The card shows the reason as a sentence.
+        assert_eq!(prompt, Some((false, Some("Disk full".into()))));
         assert!(u.install.is_none());
     }
 
