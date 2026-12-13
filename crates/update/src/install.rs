@@ -377,7 +377,7 @@ pub fn available_kinds() -> Vec<PackageKind> {
 /// Returns the file and the SHA-256 it was checked against: whoever installs the file later, in
 /// another process or as root, checks it again.
 pub(crate) fn download_checked(release: &Release, asset: &Asset, job: &mut Job<'_>) -> Result<(PathBuf, String), String> {
-    if !release::valid_file_name(&asset.name) {
+    if !release::valid_asset_name(&asset.name) {
         return Err("the release has an unexpected file name".into());
     }
     let sha = match &asset.sha256 {
@@ -737,9 +737,11 @@ fn run_as_root(args: &[&std::ffi::OsStr]) -> Result<(), String> {
 fn root_outcome(code: Option<i32>) -> Result<(), String> {
     match code {
         Some(0) => Ok(()),
-        // pkexec: 126 = the password prompt was dismissed, 127 = not authorized.
-        Some(126 | 127) => Err("cancelled".into()),
+        // pkexec: 126 = the password prompt was dismissed, 127 = not authorized (or the program
+        // couldn't run). Either way nothing was installed, and the user is told so.
+        Some(126 | 127) => Err(NOT_AUTHORIZED.into()),
         Some(CHANGED_AFTER_CHECK) => Err(CHANGED_MESSAGE.into()),
+        Some(TOOLS_MISSING) => Err(TOOLS_MESSAGE.into()),
         Some(c) => Err(format!("the system installer stopped with error {c}")),
         None => Err("the system installer was interrupted".into()),
     }
@@ -750,6 +752,15 @@ fn root_outcome(code: Option<i32>) -> Result<(), String> {
 const CHANGED_AFTER_CHECK: i32 = 120;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const CHANGED_MESSAGE: &str = "the downloaded package changed after it was verified, so it wasn't installed. Try the update again";
+/// The exit code of [`linux::VERIFY_THEN_RUN`] when a tool it needs (`sha256sum`, `mktemp`…) is missing.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const TOOLS_MISSING: i32 = 121;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const TOOLS_MESSAGE: &str =
+    "this system lacks a tool needed to check the package before installing it (sha256sum, mktemp, head), so nothing was installed";
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const NOT_AUTHORIZED: &str =
+    "permission to install wasn't given (the password prompt was closed, or this account may not install software), so nothing was installed";
 
 /// How the error of an installer call shared by several apps ends (see `linux::shared_outcome`).
 const SHARED_CALL: &str = "apps together. Try them one at a time.";
@@ -786,8 +797,8 @@ pub(crate) mod linux {
     use crate::protocol::CANCELLED;
 
     use super::{
-        App, CHANGED_AFTER_CHECK, CHANGED_MESSAGE, INSTALLER, InstallSource, Installed, JobPhase, PackageKind, Path, PathBuf, Paths, Record,
-        SHARED_CALL, SYSTEM_BIN_DIRS, Stop, cancelled, find_in, pkexec, process, run_as_root, swap_into_place, tree, turn,
+        App, CHANGED_AFTER_CHECK, INSTALLER, InstallSource, Installed, JobPhase, PackageKind, Path, PathBuf, Paths, Record, SHARED_CALL,
+        SYSTEM_BIN_DIRS, Stop, TOOLS_MISSING, cancelled, find_in, pkexec, process, run_as_root, swap_into_place, tree, turn,
     };
 
     /// apt waits this long for another package tool (a software centre, automatic updates) to
@@ -832,20 +843,27 @@ pub(crate) mod linux {
         }
     }
 
-    /// Root's side of an install, run by `pkexec` as `sh -c VERIFY_THEN_RUN sh <n> <command…>
-    /// <sha256>:<file>…`: the first `n` words are the installer's command; each package after them
-    /// is copied into a new folder only root can write, checked against the SHA-256 the app verified,
-    /// and the installer gets the copies. The download folder is the user's own, so any of their
-    /// programs could swap a package between the app's check and root's read of it; the copy can't
-    /// be swapped. Arguments are never parsed by a shell: each stays one word.
+    /// Root's side of an install, run by `pkexec` as `sh -c VERIFY_THEN_RUN sh <n> <max> <command…>
+    /// <sha256>:<file>…`: the first `n` words are the installer's command (its program an absolute
+    /// path); each package after them must be a regular file (not a link, a pipe or a folder), is
+    /// copied (at most `max` bytes) into a new folder under `/var/tmp` that only root can read,
+    /// and is checked against the SHA-256 the app verified. Only when every package matches are the
+    /// copies made readable (apt's `_apt` user reads them) and handed to the installer. The download
+    /// folder is the user's own, so any of their programs could swap a package between the app's
+    /// check and root's read of it; the copy can't be swapped. Arguments are never parsed by a
+    /// shell: each stays one word. Exit codes: 120 a package isn't the verified file, 121 a tool the
+    /// check needs is missing, 129 interrupted; the folder is removed in every case.
     pub(crate) const VERIFY_THEN_RUN: &str = r#"set -eu
+umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+for t in sha256sum mktemp head chmod basename rm; do command -v "$t" >/dev/null 2>&1 || exit 121; done
 n=$1
-shift
-d=$(mktemp -d)
+max=$2
+shift 2
+d=$(mktemp -d -p "${CRAFT_VERIFY_TMP:-/var/tmp}")
 trap 'rm -rf -- "$d"' EXIT
-chmod 755 "$d"
+trap 'exit 129' HUP INT TERM
 i=0
 for a do
   shift
@@ -854,28 +872,41 @@ for a do
   else
     sha=${a%%:*}
     f=${a#*:}
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || exit 120
     c="$d/$i-$(basename -- "$f")"
-    cp -- "$f" "$c"
-    chmod 644 "$c"
+    head -c "$max" < "$f" > "$c"
     sum=$(sha256sum < "$c")
     [ "${sum%% *}" = "$sha" ] || exit 120
     set -- "$@" "$c"
   fi
   i=$((i+1))
 done
+chmod 755 "$d"
+chmod 644 "$d"/*
 "$@""#;
 
-    /// `command` behind [`VERIFY_THEN_RUN`]; the packages follow as [`verified_target`]s.
-    pub(crate) fn verified(command: &[&str]) -> Vec<OsString> {
+    /// The largest package root copies: the largest download ([`crate::http`]'s cap).
+    const MAX_PACKAGE: u64 = 2 << 30;
+
+    /// `command` behind [`VERIFY_THEN_RUN`], its program resolved to an absolute path in the
+    /// system's own folders; the packages follow as [`verified_target`]s.
+    pub(crate) fn verified(command: &[&str]) -> Result<Vec<OsString>, String> {
+        let words: Vec<&OsStr> = command.iter().map(OsStr::new).collect();
+        let command = super::with_absolute_program(&SYSTEM_BIN_DIRS, &words)?;
         let head = ["/bin/sh", "-c", VERIFY_THEN_RUN, "sh"].map(OsString::from);
-        head.into_iter().chain(std::iter::once(command.len().to_string().into())).chain(command.iter().map(OsString::from)).collect()
+        let sizes = [command.len().to_string(), MAX_PACKAGE.to_string()].map(OsString::from);
+        Ok(head.into_iter().chain(sizes).chain(command).collect())
     }
 
-    /// One package for [`VERIFY_THEN_RUN`]: the checksum the app verified, a colon, the file. The
-    /// checksum is hex, so the first colon ends it whatever the path holds.
+    /// One package for [`VERIFY_THEN_RUN`]: the checksum the app verified, a colon, the file, an
+    /// absolute path (root's shell starts elsewhere). The checksum is hex, so the first colon ends
+    /// it whatever the path holds.
     pub(crate) fn verified_target(file: &Path, sha256: &str) -> Result<OsString, String> {
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("the package has no valid checksum, so it wasn't installed".into());
+        }
+        if !file.is_absolute() {
+            return Err(format!("{} isn't a full path, so it wasn't installed", file.display()));
         }
         let mut target = OsString::from(format!("{}:", sha256.to_ascii_lowercase()));
         target.push(file.as_os_str());
@@ -993,7 +1024,7 @@ done
         };
         let mut flatpak = vec!["/usr/bin/flatpak"];
         flatpak.extend_from_slice(flatpak_bundle_flags(true));
-        args.extend(verified(&flatpak));
+        args.extend(verified(&flatpak)?);
         args.push(verified_target(file, sha256)?);
         Ok(args)
     }
@@ -1010,14 +1041,11 @@ done
         if output.status.success() {
             return Ok(());
         }
-        // pkexec: 126 = the password prompt was dismissed, 127 = not authorized.
-        if output.status.code() == Some(CHANGED_AFTER_CHECK) {
-            return Err(CHANGED_MESSAGE.into());
-        }
-        if matches!(output.status.code(), Some(126 | 127)) {
+        // The codes of pkexec and of the root script, as for the system packages.
+        if matches!(output.status.code(), Some(126 | 127 | CHANGED_AFTER_CHECK | TOOLS_MISSING)) {
             let detail = String::from_utf8_lossy(&output.stderr);
             log::warn!("flatpak bundle install ended with {:?}: {}", output.status.code(), detail.trim());
-            return Err(CANCELLED.into());
+            return super::root_outcome(output.status.code());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let err = stderr.trim();
@@ -1091,7 +1119,7 @@ done
         phase: &mut dyn FnMut(JobPhase),
     ) -> Result<(), String> {
         if let Some(command) = install_command(kind) {
-            return as_root(root, verified(command), &verified_target(file, sha256)?, stop, phase, JobPhase::Installing);
+            return as_root(root, verified(command)?, &verified_target(file, sha256)?, stop, phase, JobPhase::Installing);
         }
         match kind {
             PackageKind::Flatpak => install_flatpak_bundle_via(root, file, sha256, false, stop, phase),
@@ -1929,7 +1957,7 @@ mod tests {
         let words = |args: Vec<std::ffi::OsString>| args.into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>();
         let tail = |pkexec: &[&str]| {
             let mut all: Vec<String> = pkexec.iter().map(|s| s.to_string()).collect();
-            all.extend(["/bin/sh", "-c", super::linux::VERIFY_THEN_RUN, "sh", "7", "/usr/bin/flatpak"].map(String::from));
+            all.extend(["/bin/sh", "-c", super::linux::VERIFY_THEN_RUN, "sh", "7", &(2u64 << 30).to_string(), "/usr/bin/flatpak"].map(String::from));
             all.extend(system.iter().map(|s| s.to_string()));
             all.push(format!("{sha}:{}", file.display()));
             all
@@ -1943,37 +1971,122 @@ mod tests {
         assert!(missing.contains("pkexec"), "{missing}");
     }
 
-    /// Root's side of an install (`VERIFY_THEN_RUN`), run here without root: the installer gets a
-    /// copy of each package that still has the checksum the app verified, and nothing otherwise.
+    /// Root's side of an install (`VERIFY_THEN_RUN`), run here without root, under `shell` (dash
+    /// is `/bin/sh` on Debian and Ubuntu; bash elsewhere), with its temporary folders in `tmp`.
+    #[cfg(target_os = "linux")]
+    fn run_verify(shell: &str, tmp: &Path, command: &[&str], packages: &[(&Path, &str)]) -> std::process::Output {
+        let args = super::linux::verified(command).unwrap();
+        assert_eq!(args[0], "/bin/sh");
+        let targets = packages.iter().map(|(file, sha)| super::linux::verified_target(file, sha).unwrap());
+        std::process::Command::new(shell).args(&args[1..]).args(targets).env("CRAFT_VERIFY_TMP", tmp).output().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sha_of(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    /// The shells root's script must run under: `/bin/sh` and, where there is one, bash.
+    #[cfg(target_os = "linux")]
+    fn shells() -> Vec<&'static str> {
+        ["/bin/sh", "/bin/bash", "/usr/bin/dash"].into_iter().filter(|s| Path::new(s).exists()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_empty_dir(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    /// The installer gets a copy of each package that still has the checksum the app verified,
+    /// readable only once every package matched, and nothing otherwise; the folder always goes.
     #[cfg(target_os = "linux")]
     #[test]
     fn root_installs_a_copy_of_the_verified_package_and_refuses_a_swapped_one() {
-        use sha2::{Digest, Sha256};
+        for shell in shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            // A name with a space, a quote and a colon: each argument stays one word.
+            let package = dir.path().join("it's a:package.deb");
+            std::fs::write(&package, b"the verified package").unwrap();
+            let sha = sha_of(b"the verified package");
+            // `cat` stands in for the installer: it reads the file it is given.
+            let installed = run_verify(shell, tmp.path(), &["cat"], &[(&package, &sha)]);
+            assert!(installed.status.success(), "{shell}: {}", String::from_utf8_lossy(&installed.stderr));
+            assert_eq!(installed.stdout, b"the verified package", "{shell}");
+            // The installer is handed a readable copy in root's folder, not the user's file.
+            let listed = run_verify(shell, tmp.path(), &["stat", "-c", "%a %n"], &[(&package, &sha)]);
+            let listed = String::from_utf8(listed.stdout).unwrap();
+            assert!(listed.starts_with("644 ") && listed.trim().ends_with("it's a:package.deb"), "{shell}: {listed}");
+            assert!(listed.contains(&tmp.path().display().to_string()) && !listed.contains(&dir.path().display().to_string()), "{listed}");
+            assert!(is_empty_dir(tmp.path()), "{shell}: the folder stays behind");
+            // Swapped after the app's check: refused before the installer runs.
+            std::fs::write(&package, b"something else").unwrap();
+            let refused = run_verify(shell, tmp.path(), &["echo", "installed"], &[(&package, &sha)]);
+            assert_eq!(refused.status.code(), Some(120), "{shell}");
+            assert!(refused.stdout.is_empty(), "{shell}: the installer ran");
+            assert!(is_empty_dir(tmp.path()), "{shell}: the folder stays behind");
+            assert_eq!(root_outcome(refused.status.code()), Err(super::CHANGED_MESSAGE.into()));
+        }
+    }
+
+    /// A link (to the right content, even), a pipe or a folder in place of the package: refused at
+    /// once, without blocking on the pipe, and nothing is copied out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_refuses_anything_but_a_regular_file() {
         let dir = tempfile::tempdir().unwrap();
-        // A name with a space, a quote and a colon: each argument stays one word.
-        let package = dir.path().join("it's a:package.deb");
-        std::fs::write(&package, b"the verified package").unwrap();
-        let sha = format!("{:x}", Sha256::digest(b"the verified package"));
-        let run = |command: &[&str], sha: &str| {
-            let args = super::linux::verified(command);
-            let target = super::linux::verified_target(&package, sha).unwrap();
-            std::process::Command::new(&args[0]).args(&args[1..]).arg(target).output().unwrap()
-        };
-        // `cat` stands in for the installer: it reads the file it is given.
-        let installed = run(&["cat"], &sha);
-        assert!(installed.status.success(), "{}", String::from_utf8_lossy(&installed.stderr));
-        assert_eq!(installed.stdout, b"the verified package");
-        // The installer is handed a copy in root's folder, not the user's file.
-        let listed = run(&["echo"], &sha);
-        let copy = String::from_utf8(listed.stdout).unwrap();
-        assert!(!copy.trim().starts_with(&dir.path().display().to_string()), "{copy}");
-        assert!(copy.trim().ends_with("it's a:package.deb"), "{copy}");
-        // Swapped after the app's check: refused before the installer runs.
-        std::fs::write(&package, b"something else").unwrap();
-        let refused = run(&["echo", "installed"], &sha);
-        assert_eq!(refused.status.code(), Some(120));
-        assert!(refused.stdout.is_empty(), "the installer ran: {}", String::from_utf8_lossy(&refused.stdout));
-        assert_eq!(root_outcome(refused.status.code()), Err(super::CHANGED_MESSAGE.into()));
+        let real = dir.path().join("elsewhere.deb");
+        std::fs::write(&real, b"the verified package").unwrap();
+        let sha = sha_of(b"the verified package");
+        let link = dir.path().join("link.deb");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let folder = dir.path().join("folder.deb");
+        std::fs::create_dir(&folder).unwrap();
+        let fifo = dir.path().join("fifo.deb");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        for shell in shells() {
+            for bad in [&link, &folder, &fifo] {
+                let tmp = tempfile::tempdir().unwrap();
+                let out = run_verify(shell, tmp.path(), &["echo", "installed"], &[(bad, &sha)]);
+                assert_eq!(out.status.code(), Some(120), "{shell}: {}", bad.display());
+                assert!(out.stdout.is_empty(), "{shell}: the installer ran for {}", bad.display());
+                assert!(is_empty_dir(tmp.path()), "{shell}: a copy of {} stayed", bad.display());
+            }
+        }
+    }
+
+    /// Two packages in one call: both copied and checked; one bad one stops both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_checks_every_package_of_a_shared_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.deb"), dir.path().join("b.rpm"));
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        for shell in shells() {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = run_verify(shell, tmp.path(), &["cat"], &[(&a, &sha_of(b"first")), (&b, &sha_of(b"second"))]);
+            assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout, b"firstsecond", "{shell}");
+            let out = run_verify(shell, tmp.path(), &["cat"], &[(&a, &sha_of(b"first")), (&b, &sha_of(b"other"))]);
+            assert_eq!(out.status.code(), Some(120), "{shell}");
+            assert!(out.stdout.is_empty(), "{shell}: the installer ran");
+            assert!(is_empty_dir(tmp.path()), "{shell}");
+        }
+    }
+
+    /// A program that isn't in the system's folders never reaches root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_installer_reaches_root_by_its_full_path() {
+        let args = super::linux::verified(&["cat"]).unwrap();
+        let program = args[6].to_str().unwrap();
+        assert!(program.starts_with('/') && program.ends_with("/cat"), "{program}");
+        assert!(super::linux::verified(&["no-such-installer-here"]).is_err());
+        assert_eq!(root_outcome(Some(121)), Err(super::TOOLS_MESSAGE.into()));
+        assert_eq!(root_outcome(Some(126)), Err(super::NOT_AUTHORIZED.into()));
+        assert_eq!(root_outcome(Some(127)), Err(super::NOT_AUTHORIZED.into()));
     }
 
     #[cfg(target_os = "linux")]
@@ -1982,6 +2095,8 @@ mod tests {
         for bad in ["", "abc", &"g".repeat(64)] {
             assert!(super::linux::verified_target(Path::new("/d/a.deb"), bad).is_err(), "{bad:?}");
         }
+        // Root's shell starts in another folder: a relative path would name another file.
+        assert!(super::linux::verified_target(Path::new("downloads/a.deb"), &"ab".repeat(32)).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -1990,7 +2105,9 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Output;
         let dismissed = Output { status: std::process::ExitStatus::from_raw(126 << 8), stdout: Vec::new(), stderr: Vec::new() };
-        assert_eq!(super::linux::flatpak_bundle_error(&dismissed).unwrap_err(), "cancelled");
+        assert_eq!(super::linux::flatpak_bundle_error(&dismissed).unwrap_err(), super::NOT_AUTHORIZED);
+        let changed = Output { status: std::process::ExitStatus::from_raw(120 << 8), stdout: Vec::new(), stderr: Vec::new() };
+        assert_eq!(super::linux::flatpak_bundle_error(&changed).unwrap_err(), super::CHANGED_MESSAGE);
         let failed =
             Output { status: std::process::ExitStatus::from_raw(1 << 8), stdout: Vec::new(), stderr: b"error: something went wrong\n".to_vec() };
         assert_eq!(super::linux::flatpak_bundle_error(&failed).unwrap_err(), "Flatpak couldn't install the bundle: something went wrong");
@@ -2673,20 +2790,23 @@ mod tests {
         let (ran, results) = two_debs_through_pkexec(0);
         assert_eq!(ran.len(), 1, "{ran:?}");
         // Root checks each package again (`VERIFY_THEN_RUN`) before apt-get gets it.
-        let (verify, rest) = ran[0].split_at(5);
-        assert_eq!(verify, ["/bin/sh", "-c", linux::VERIFY_THEN_RUN, "sh", "6"]);
+        let (verify, rest) = ran[0].split_at(6);
+        assert_eq!(verify, ["/bin/sh", "-c", linux::VERIFY_THEN_RUN, "sh", "6", &(2u64 << 30).to_string()]);
         let (command, files) = rest.split_at(6);
-        assert_eq!(command, ["apt-get", "-o", "DPkg::Lock::Timeout=60", "install", "-y", "--allow-downgrades"]);
+        // The installer by its full path, from the system's own folders.
+        assert!(command[0].starts_with('/') && command[0].ends_with("/apt-get"), "{command:?}");
+        assert_eq!(command[1..], ["-o", "DPkg::Lock::Timeout=60", "install", "-y", "--allow-downgrades"]);
         let mut files = files.to_vec();
         files.sort();
         let sha = "ab".repeat(32);
         assert_eq!(files, [format!("{sha}:/downloads/a.deb"), format!("{sha}:/downloads/b.deb")]);
         assert_eq!(results, [Ok(()), Ok(())]);
 
-        // The password prompt was dismissed: one call, and both apps are cancelled, not failed.
+        // The password prompt was dismissed: one call, and both apps say nothing was installed.
         let (ran, results) = two_debs_through_pkexec(126);
         assert_eq!(ran.len(), 1, "{ran:?}");
-        assert_eq!(results, vec![Err("cancelled".to_string()); 2]);
+        let error = format!("{} while handling 2 apps together. Try them one at a time.", super::NOT_AUTHORIZED);
+        assert_eq!(results, vec![Err(error); 2]);
 
         // apt failed: both apps say so, and how to find the one at fault.
         let (ran, results) = two_debs_through_pkexec(100);

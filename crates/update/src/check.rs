@@ -36,11 +36,18 @@ pub(crate) fn latest_by_pages(app: &App, current_version: &str, redirect: Get<'_
     Ok(None)
 }
 
-/// The tag `repo`'s `releases/latest` redirects to. `Ok(None)` when the repository has no
-/// published release (a 404, or the redirect to its release list); any other target is refused:
-/// the tag must come from the repository's own `https://github.com/<repo>/releases/tag/<tag>`.
+/// The tag `repo`'s `releases/latest` redirects to. `Ok(None)` when the repository exists and has
+/// no published release (the redirect to its release list). A renamed repository's redirect to the
+/// new name's `releases/latest` is followed once. Anything else is refused: the tag must come from
+/// the repository's own `https://github.com/<repo>/releases/tag/<tag>`, and a 404 (no such
+/// repository) is an error, not "no releases".
 fn latest_tag(repo: &str, redirect: Get<'_>) -> Result<Option<String>, String> {
-    let Some(location) = redirect(&format!("https://github.com/{repo}/releases/latest"))? else { return Ok(None) };
+    let asked = format!("https://github.com/{repo}/releases/latest");
+    let missing = || format!("github.com has no repository {repo}");
+    let mut location = redirect(&asked)?.ok_or_else(missing)?;
+    if let Some(next) = release::latest_hop(&location, repo, &asked) {
+        location = redirect(&next)?.ok_or_else(missing)?;
+    }
     if let Some(tag) = release::tag_from_redirect(&location, repo) {
         return Ok(Some(tag));
     }
@@ -172,11 +179,49 @@ mod tests {
         let mut site = Site::at("v1.2.0");
         site.latest = Err("couldn't reach github.com (timed out)".into());
         assert_eq!(site.check(&LOCALWRITER, "1.0.0"), Err("couldn't reach github.com (timed out)".into()));
-        // No published release: github.com answers the release list (or a 404).
+        // No published release: github.com answers the release list.
         site.latest = Ok(Some("https://github.com/Styx-Studios/Local-Writer/releases".into()));
         assert_eq!(site.check(&LOCALWRITER, "1.0.0"), Ok(None));
+        // A 404 says the repository isn't there, not that it is up to date.
         site.latest = Ok(None);
-        assert_eq!(site.check(&LOCALWRITER, "1.0.0"), Ok(None));
+        let error = site.check(&LOCALWRITER, "1.0.0").unwrap_err();
+        assert!(error.contains("no repository"), "{error}");
+    }
+
+    /// A 404 for the current repository never sends the check to a former one.
+    #[test]
+    fn a_missing_repository_does_not_fall_back_to_a_former_one() {
+        let app = crate::release::RENAMED_FOR_TESTS;
+        let asked = RefCell::new(Vec::new());
+        let redirect = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            Ok(None)
+        };
+        assert!(latest_by_pages(&app, "0.9.0", &redirect, &|_| Ok(None)).is_err());
+        assert_eq!(*asked.borrow(), [LATEST]);
+    }
+
+    /// A copy built before the rename asks the old name; GitHub answers 301 to the new name's
+    /// `releases/latest`, which is asked once more. A second hop is refused.
+    #[test]
+    fn a_renamed_repository_is_followed_one_hop() {
+        let old = App { repo: "Anon5T4R/local-office", former_repos: &[], ..LOCALWRITER };
+        let asked = RefCell::new(Vec::new());
+        let redirect = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            Ok(Some(match url {
+                "https://github.com/Anon5T4R/local-office/releases/latest" => LATEST.to_string(),
+                _ => "https://github.com/Styx-Studios/Local-Writer/releases/tag/v1.0.0".to_string(),
+            }))
+        };
+        let text = |_: &str| Ok(Some(format!("{HASH}  localwriter-1.0.0-windows-x64.msi\n")));
+        let release = latest_by_pages(&old, "0.9.0", &redirect, &text).unwrap().expect("the release under the new name");
+        assert_eq!(release.tag, "v1.0.0");
+        assert_eq!(*asked.borrow(), ["https://github.com/Anon5T4R/local-office/releases/latest", LATEST]);
+
+        let looping =
+            |url: &str| Ok(Some(if url == LATEST { "https://github.com/Anon5T4R/local-office/releases/latest" } else { LATEST }.to_string()));
+        assert!(latest_by_pages(&old, "0.9.0", &looping, &text).is_err(), "only one hop");
     }
 
     /// A renamed repository: its new home has no release yet, so the former one is asked.
@@ -186,12 +231,14 @@ mod tests {
         let asked = RefCell::new(Vec::new());
         let redirect = |url: &str| {
             asked.borrow_mut().push(url.to_string());
-            Ok(match url {
-                "https://github.com/Anon5T4R/local-office/releases/latest" => {
-                    Some("https://github.com/Anon5T4R/local-office/releases/tag/v1.0.0".to_string())
+            Ok(Some(
+                match url {
+                    "https://github.com/Anon5T4R/local-office/releases/latest" => "https://github.com/Anon5T4R/local-office/releases/tag/v1.0.0",
+                    // The new home exists and has no release yet.
+                    _ => "https://github.com/Styx-Studios/Local-Writer/releases",
                 }
-                _ => None,
-            })
+                .to_string(),
+            ))
         };
         let text = |_: &str| Ok(Some(format!("{HASH}  localwriter-1.0.0-windows-x64.msi\n")));
         let release = latest_by_pages(&app, "0.9.0", &redirect, &text).unwrap().expect("the former repository's release");

@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use crate::PackageKind;
 use crate::app::App;
 use crate::platform::{Platform, pick_asset};
+#[cfg(windows)]
+use crate::protocol::CANCELLED;
 use crate::protocol::JobPhase;
 use crate::release::Release;
 use crate::version::{self, Version};
@@ -125,6 +127,37 @@ pub fn just_updated_to(paths: &Paths, release: &Release) -> bool {
 
 fn marker(paths: &Paths) -> PathBuf {
     paths.data.join("self-update.txt")
+}
+
+/// While an update waits for the app to close: a file that holds until when (Unix seconds). The
+/// restart helper goes ahead only while it is there, and removes it once it's done; the app shows
+/// the wait, calls it off by removing it ([`cancel_pending`]), and offers the update again once
+/// it's gone or past ([`pending_until`]).
+fn pending_file(paths: &Paths) -> PathBuf {
+    paths.cache.join("update-pending.txt")
+}
+
+/// Records an update waiting for the app to close, until `until`.
+pub(crate) fn write_pending(paths: &Paths, until: i64) -> Result<(), String> {
+    std::fs::create_dir_all(&paths.cache).map_err(|e| format!("couldn't schedule the update ({e})"))?;
+    crate::paths::write_atomic(&pending_file(paths), format!("{until}\n").as_bytes()).map_err(|e| format!("couldn't schedule the update ({e})"))
+}
+
+/// Until when an update waits for this app to close: `None` once it ran, was called off, or its
+/// time is up (then it's offered again).
+pub fn pending_until(paths: &Paths) -> Option<i64> {
+    let text = std::fs::read_to_string(pending_file(paths)).ok()?;
+    text.trim().parse::<i64>().ok().filter(|until| *until > crate::now())
+}
+
+/// Calls off the update waiting for the app to close: the helper stops at its next look (within a
+/// second) without installing or starting anything, and on Windows the update is offered again.
+pub fn cancel_pending(paths: &Paths) {
+    let _ = std::fs::remove_file(pending_file(paths));
+    // On Windows nothing was installed yet; elsewhere the update is in place and stays recorded.
+    if cfg!(windows) {
+        let _ = std::fs::remove_file(marker(paths));
+    }
 }
 
 /// How this copy is installed, if it's one the app knows how to replace.
@@ -423,6 +456,10 @@ pub fn update(
     // Written before the swap starts: the Windows helper runs alongside this process and clears
     // it when it fails, which a write after scheduling could undo.
     mark_installed(paths, release);
+    // Before the helper starts: it goes ahead only while this is there.
+    if let Err(e) = write_pending(paths, crate::now() + i64::try_from(CLOSE_WAIT.as_secs()).unwrap_or(i64::MAX)) {
+        return unmark_unless_scheduled(paths, Err(e));
+    }
     let pid = std::process::id();
     let scheduled = (|| -> Result<(), String> {
         match install {
@@ -432,20 +469,20 @@ pub fn update(
                 let placed = install::macos::install_dmg(app, &file, Some(&existing), None, false, paths, &install::macos::Expect::release(release));
                 let _ = std::fs::remove_file(&file);
                 let placed = placed?;
-                relaunch_after_exit(app, pid, &[Path::new("/usr/bin/open").as_os_str(), placed.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &[Path::new("/usr/bin/open").as_os_str(), placed.as_os_str()])
             }
             #[cfg(target_os = "linux")]
             Install::AppImage(path) => {
                 replace_appimage(&file, path)?;
                 let _ = std::fs::remove_file(&file);
-                relaunch_after_exit(app, pid, &[path.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &[path.as_os_str()])
             }
             #[cfg(target_os = "linux")]
             Install::Package(kind, exe) => {
                 let result = install::linux::install_package(*kind, &file, &sha256, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_after_exit(app, pid, &[exe.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &[exe.as_os_str()])
             }
             #[cfg(target_os = "linux")]
             Install::Flatpak => {
@@ -459,7 +496,7 @@ pub fn update(
                 let result = install::linux::install_flatpak_bundle(&file, &sha256, system, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_flatpak_after_exit(app)
+                relaunch_flatpak_after_exit(app, paths)
             }
             #[cfg(windows)]
             Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?, &sha256),
@@ -492,7 +529,7 @@ pub fn update(
                 let result = replace_standalone(app, &file, exe);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_after_exit(app, pid, &[exe.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &[exe.as_os_str()])
             }
             #[allow(unreachable_patterns)]
             _ => {
@@ -516,6 +553,7 @@ fn mark_installed(paths: &Paths, release: &Release) {
 fn unmark_unless_scheduled(paths: &Paths, scheduled: Result<(), String>) -> Result<(), String> {
     if scheduled.is_err() {
         let _ = std::fs::remove_file(marker(paths));
+        let _ = std::fs::remove_file(pending_file(paths));
     }
     scheduled
 }
@@ -578,8 +616,16 @@ fn replace_standalone(app: &App, tarball: &Path, exe: &Path) -> Result<(), Strin
 /// The update is already in place: a copy still open after [`CLOSE_WAIT`] is not started again,
 /// and its next start is the new version.
 #[cfg(unix)]
-fn relaunch_after_exit(app: &App, pid: u32, command: &[&std::ffi::OsStr]) -> Result<(), String> {
-    process::spawn_detached(helper_command(app, pid, CLOSE_WAIT, command)).map_err(|e| format!("couldn't schedule the restart ({e})"))
+fn relaunch_after_exit(app: &App, pid: u32, paths: &Paths, command: &[&std::ffi::OsStr]) -> Result<(), String> {
+    process::spawn_detached(helper_command(app, pid, CLOSE_WAIT, &pending_file(paths), command))
+        .map_err(|e| format!("couldn't schedule the restart ({e})"))
+}
+
+/// A `pgrep -f` pattern for a process started as `program` (its command line begins with it), so
+/// a copy the user opened again is not joined by a second one. Empty for no program.
+#[cfg(unix)]
+fn started_as(program: Option<&std::ffi::OsStr>) -> String {
+    program.and_then(|p| p.to_str()).map(|p| format!("^{}( |$)", process::pgrep_pattern(p))).unwrap_or_default()
 }
 
 /// Polls ten times a second, at most `wait` long.
@@ -588,16 +634,29 @@ fn polls(wait: std::time::Duration) -> u128 {
     wait.as_millis() / 100
 }
 
-/// The helper's script: waits for `$1` to exit, polling at most `$2` times, then runs the rest. A
-/// process still running when the polls run out is left alone, and nothing is started.
+/// The helper's script: waits for `$1` to exit, polling at most `$2` times, while the pending file
+/// `$3` is there; then removes it and runs the rest, unless a process matching `$4` (the app,
+/// opened again) runs. A process still running when the polls run out is left alone, and a removed
+/// pending file (the update called off) starts nothing.
 #[cfg(unix)]
-const WAIT_THEN_RUN: &str =
-    r#"pid=$1; n=$2; shift 2; i=0; while kill -0 "$pid" 2>/dev/null; do [ "$i" -ge "$n" ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#;
+const WAIT_THEN_RUN: &str = r#"pid=$1; n=$2; p=$3; pat=$4; shift 4; i=0
+while kill -0 "$pid" 2>/dev/null; do [ "$i" -ge "$n" ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done
+[ -e "$p" ] || exit 1
+rm -f -- "$p"
+[ -n "$pat" ] && pgrep -f -- "$pat" >/dev/null 2>&1 && exit 0
+exec "$@""#;
 
 #[cfg(unix)]
-fn helper_command(app: &App, pid: u32, wait: std::time::Duration, command: &[&std::ffi::OsStr]) -> std::process::Command {
+fn helper_command(app: &App, pid: u32, wait: std::time::Duration, pending: &Path, command: &[&std::ffi::OsStr]) -> std::process::Command {
     let mut cmd = process::command("/bin/sh");
-    cmd.arg("-c").arg(WAIT_THEN_RUN).arg("sh").arg(pid.to_string()).arg(polls(wait).to_string()).args(command);
+    cmd.arg("-c")
+        .arg(WAIT_THEN_RUN)
+        .arg("sh")
+        .arg(pid.to_string())
+        .arg(polls(wait).to_string())
+        .arg(pending)
+        .arg(started_as(command.last().copied()));
+    cmd.args(command);
     clear_pretend_version(&mut cmd, app);
     cmd
 }
@@ -643,7 +702,7 @@ fn flatpak_host_pid() -> Option<u32> {
 
 /// Starts a host helper that waits for this Flatpak instance to exit, then relaunches it via Flatpak on the host.
 #[cfg(target_os = "linux")]
-fn relaunch_flatpak_after_exit(app: &App) -> Result<(), String> {
+fn relaunch_flatpak_after_exit(app: &App, paths: &Paths) -> Result<(), String> {
     let host_pid = flatpak_host_pid();
     let instance_id = flatpak_instance_id();
     // Each wait clause polls until the old process is gone, then execs the relaunch command.
@@ -652,12 +711,14 @@ fn relaunch_flatpak_after_exit(app: &App) -> Result<(), String> {
     let n = polls(CLOSE_WAIT);
     let (wait_clause, target_arg) = match (host_pid, instance_id) {
         (Some(pid), _) => (
-            format!(r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null; do [ $i -ge {n} ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#),
+            format!(
+                r#"pid=$1; p=$2; shift 2; i=0; while kill -0 "$pid" 2>/dev/null; do [ $i -ge {n} ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done; [ -e "$p" ] || exit 1; rm -f -- "$p"; exec "$@""#
+            ),
             pid.to_string(),
         ),
         (None, Some(id)) => (
             format!(
-                r#"id=$1; shift; i=0; while flatpak ps --columns=instance 2>/dev/null | grep -q "^$id$"; do [ $i -ge {n} ] && exit 1; sleep 0.1; i=$((i+1)); done; exec "$@""#
+                r#"id=$1; p=$2; shift 2; i=0; while flatpak ps --columns=instance 2>/dev/null | grep -q "^$id$"; do [ $i -ge {n} ] && exit 1; [ -e "$p" ] || exit 1; sleep 0.1; i=$((i+1)); done; [ -e "$p" ] || exit 1; rm -f -- "$p"; exec "$@""#
             ),
             id,
         ),
@@ -665,17 +726,18 @@ fn relaunch_flatpak_after_exit(app: &App) -> Result<(), String> {
         (None, None) => return Err(format!("{} is updated; quit and reopen it to start the new version", app.name)),
     };
     let script = format!("({wait_clause}) &");
-    process::spawn_detached(flatpak_restart_command(app, &script, &target_arg)).map_err(|e| format!("couldn't schedule the Flatpak restart ({e})"))
+    process::spawn_detached(flatpak_restart_command(app, &script, &target_arg, &pending_file(paths)))
+        .map_err(|e| format!("couldn't schedule the Flatpak restart ({e})"))
 }
 
 #[cfg(target_os = "linux")]
-fn flatpak_restart_command(app: &App, script: &str, target: &str) -> std::process::Command {
+fn flatpak_restart_command(app: &App, script: &str, target: &str, pending: &Path) -> std::process::Command {
     let app_id = app.bundle_id();
     // flatpak run reapplies persistent overrides; removing inherited variables alone is insufficient.
     let global_unset = format!("--unset-env={PRETEND_VAR}");
     let app_unset = format!("--unset-env={}", pretend_var(app));
     let mut cmd = process::command("flatpak-spawn");
-    cmd.args(["--host", "sh", "-c", script, "sh", target, "flatpak", "run", &global_unset, &app_unset, &app_id]);
+    cmd.args(["--host", "sh", "-c", script, "sh", target]).arg(pending).args(["flatpak", "run", &global_unset, &app_unset, &app_id]);
     clear_pretend_version(&mut cmd, app);
     cmd
 }
@@ -782,11 +844,18 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     // Read before the step: the update may move or replace the old exe.
     let registered =
         matches!(step, Finish::Msi(_)) && matches!(crate::msi_copy::windows::find(app, &exe), Some(crate::msi_copy::MsiCopy::Registered { .. }));
-    let done = run_step(app, &me, pid, &exe, &step, &sha256, CLOSE_WAIT);
+    let pending = pending_file(&paths);
+    let done = run_step_with(app, &me, pid, &exe, &step, &sha256, CLOSE_WAIT, Some(&pending));
+    let _ = std::fs::remove_file(&pending);
+    // Called off by the user: nothing to report, and nothing to start.
+    if done.as_ref().is_err_and(|e| e == CANCELLED) {
+        return Some(Err(CANCELLED.into()));
+    }
     if let Err(e) = &done {
         record_failure(&paths, e);
     }
-    // Asked again now: a copy that never closed must not be joined by a second one.
+    // Asked again now: a copy that never closed, or one opened again, must not be joined by a
+    // second one.
     let closed = done.is_ok() || process::wait_for_exit(pid, std::time::Duration::ZERO) == process::Exit::Exited;
     // The new app (a portable copy may now run under the app's new name), or the old one when the step failed.
     let (exe, done) = match done {
@@ -796,6 +865,9 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     // A failed move can leave no program to start; its recorded error already says how to get
     // the app back, and a restart error must not replace it.
     if !restarts(done.is_ok(), exe.is_file(), closed) {
+        return Some(done);
+    }
+    if process::running_elsewhere(&exe) {
         return Some(done);
     }
     let started = signed_like(app, &me, &exe)
@@ -1024,20 +1096,63 @@ fn hold_verified(file: &Path, sha256: &str) -> Result<std::fs::File, String> {
 /// Waits up to `wait` for `pid` to exit, does `step` once it has, and removes the download either
 /// way. The download must still be the file the app verified (`sha256`), and stays locked while
 /// the step runs; the MSI, and every program in the portable zip, must be signed like `reference`.
-#[cfg(windows)]
-/// Returns the program to start afterwards: `exe`, or the renamed program a portable update put beside it.
+/// Returns the program to start afterwards: `exe`, or the renamed program a portable update put
+/// beside it. The helper itself uses [`run_step_with`], which can be called off.
+#[cfg(all(windows, test))]
 fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, sha256: &str, wait: std::time::Duration) -> Result<PathBuf, String> {
+    run_step_with(app, reference, pid, exe, step, sha256, wait, None)
+}
+
+/// Waits up to `wait` for `pid` to exit, looking each second whether `pending` is still there:
+/// gone, the update was called off ([`cancel_pending`]), and the wait ends with `None`.
+#[cfg(windows)]
+fn wait_while_pending(pid: u32, wait: std::time::Duration, pending: Option<&Path>) -> Option<process::Exit> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if pending.is_some_and(|p| !p.exists()) {
+            return None;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match process::wait_for_exit(pid, left.min(std::time::Duration::from_secs(1))) {
+            process::Exit::Running if !left.is_zero() => {}
+            other => return Some(other),
+        }
+    }
+}
+
+/// [`run_step`] for the helper: the wait stops when the update is called off (`pending` removed:
+/// [`CANCELLED`]), and the step doesn't run while another copy of the app is open (the user
+/// opened it again while the helper waited).
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn run_step_with(
+    app: &App,
+    reference: &Path,
+    pid: u32,
+    exe: &Path,
+    step: &Finish,
+    sha256: &str,
+    wait: std::time::Duration,
+    pending: Option<&Path>,
+) -> Result<PathBuf, String> {
     #[cfg(test)]
     wait_watch::entered(pid);
     // The test hook needs the result, so it is stored rather than consumed by the branch.
-    let exit = process::wait_for_exit(pid, wait);
+    let exit = wait_while_pending(pid, wait, pending);
+    let exit = match exit {
+        Some(process::Exit::Exited) if pending.is_some() && process::running_elsewhere(exe) => {
+            Some(process::Exit::Unknown(format!("{} was opened again before the update could be installed", app.name)))
+        }
+        other => other,
+    };
     #[cfg(test)]
-    wait_watch::returned(pid, exit == process::Exit::Exited);
+    wait_watch::returned(pid, exit == Some(process::Exit::Exited));
     let download = match step {
         Finish::Msi(file) | Finish::Portable { zip: file, .. } => file,
     };
     let result = match exit {
-        process::Exit::Exited => {
+        None => Err(CANCELLED.to_string()),
+        Some(process::Exit::Exited) => {
             // Held until the step is over: the installer reads the very file whose hash was checked.
             hold_verified(download, sha256).and_then(|_held| match step {
                 Finish::Msi(msi) => signed_like(app, reference, msi)
@@ -1068,10 +1183,10 @@ fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, sh
                 },
             })
         }
-        process::Exit::Running => {
+        Some(process::Exit::Running) => {
             Err(format!("{} was still running after {}, so the update wasn't installed. Close it, then update again", app.name, in_words(wait)))
         }
-        process::Exit::Unknown(why) => {
+        Some(process::Exit::Unknown(why)) => {
             Err(format!("couldn't tell whether {} had closed ({why}), so the update wasn't installed. Close it, then update again", app.name))
         }
     };
@@ -1815,7 +1930,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_restarted_launcher_does_not_inherit_a_pretend_version() {
-        let cmd = helper_command(&crate::suite::LAUNCHER, 1, CLOSE_WAIT, &[std::ffi::OsStr::new("/usr/bin/true")]);
+        let cmd = helper_command(&crate::suite::LAUNCHER, 1, CLOSE_WAIT, Path::new("/tmp/pending"), &[std::ffi::OsStr::new("/usr/bin/true")]);
         assert!(cmd.get_envs().any(|(k, v)| k == PRETEND_VAR && v.is_none()), "the helper must remove {PRETEND_VAR}");
     }
 
@@ -1845,7 +1960,7 @@ mod tests {
     #[test]
     fn flatpak_restart_unsets_persistent_pretend_version_overrides() {
         for app in &crate::suite::SUITE {
-            let cmd = flatpak_restart_command(app, "exec \"$@\"", "123");
+            let cmd = flatpak_restart_command(app, "exec \"$@\"", "123", Path::new("/tmp/pending"));
             let args: Vec<_> = cmd.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
             let expected = [
                 "flatpak".to_string(),
@@ -1864,8 +1979,10 @@ mod tests {
     fn the_restart_waits_for_the_old_process_to_exit() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("started");
+        let paths = Paths::under(dir.path());
+        write_pending(&paths, crate::now() + 600).unwrap();
         let mut old = std::process::Command::new("sleep").arg("1").spawn().unwrap();
-        relaunch_after_exit(&crate::suite::LAUNCHER, old.id(), &[std::ffi::OsStr::new("touch"), marker.as_os_str()]).unwrap();
+        relaunch_after_exit(&crate::suite::LAUNCHER, old.id(), &paths, &[std::ffi::OsStr::new("touch"), marker.as_os_str()]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert!(!marker.exists(), "started while the old launcher was still running");
         old.wait().unwrap();
@@ -1882,15 +1999,78 @@ mod tests {
     fn the_restart_starts_nothing_beside_a_copy_that_stays_open() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("started");
+        let paths = Paths::under(dir.path());
+        write_pending(&paths, crate::now() + 600).unwrap();
         let mut old = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let wait = std::time::Duration::from_millis(300);
         let mut helper =
-            helper_command(&crate::suite::LAUNCHER, old.id(), wait, &[std::ffi::OsStr::new("touch"), marker.as_os_str()]).spawn().unwrap();
+            helper_command(&crate::suite::LAUNCHER, old.id(), wait, &pending_file(&paths), &[std::ffi::OsStr::new("touch"), marker.as_os_str()])
+                .spawn()
+                .unwrap();
         let status = helper.wait().unwrap();
         old.kill().unwrap();
         old.wait().unwrap();
         assert!(!status.success(), "the helper should say it gave up");
         assert!(!marker.exists(), "started a second copy beside the one still open");
+    }
+
+    /// The update called off while the helper waits (the pending file removed): nothing starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_called_off_restart_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let paths = Paths::under(dir.path());
+        write_pending(&paths, crate::now() + 600).unwrap();
+        let mut old = std::process::Command::new("sleep").arg("1").spawn().unwrap();
+        let mut helper = helper_command(
+            &crate::suite::LAUNCHER,
+            old.id(),
+            CLOSE_WAIT,
+            &pending_file(&paths),
+            &[std::ffi::OsStr::new("touch"), marker.as_os_str()],
+        )
+        .spawn()
+        .unwrap();
+        cancel_pending(&paths);
+        old.wait().unwrap();
+        assert!(!helper.wait().unwrap().success(), "the helper should stop");
+        assert!(!marker.exists(), "started although the update was called off");
+    }
+
+    /// The user opened the app again while the helper waited: no second copy beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_opened_again_is_not_joined_by_a_second_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // A program whose path needs quoting, running as "the app opened again".
+        let app = dir.path().join("my app (1).bin");
+        std::fs::copy("/bin/sleep", &app).unwrap();
+        let mut reopened = std::process::Command::new(&app).arg("30").spawn().unwrap();
+        let paths = Paths::under(dir.path());
+        write_pending(&paths, crate::now() + 600).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        // Started, `sleep` without an argument would fail; skipped, the helper exits 0.
+        let status = helper_command(&crate::suite::LAUNCHER, gone.id(), CLOSE_WAIT, &pending_file(&paths), &[app.as_os_str()]).status().unwrap();
+        reopened.kill().unwrap();
+        reopened.wait().unwrap();
+        assert!(status.success(), "the helper started a second copy");
+        assert!(!pending_file(&paths).exists(), "the helper leaves no pending update behind");
+    }
+
+    #[test]
+    fn a_pending_update_lasts_until_it_ran_was_called_off_or_its_time_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        assert_eq!(pending_until(&paths), None);
+        let until = crate::now() + 600;
+        write_pending(&paths, until).unwrap();
+        assert_eq!(pending_until(&paths), Some(until));
+        cancel_pending(&paths);
+        assert_eq!(pending_until(&paths), None);
+        write_pending(&paths, crate::now() - 1).unwrap();
+        assert_eq!(pending_until(&paths), None, "past its time");
     }
 
     /// A real disk image: the new `ArtCraft Launcher.app` replaces the old one in place.
