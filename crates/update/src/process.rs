@@ -352,36 +352,6 @@ pub fn is_running(path: &Path) -> bool {
     }
 }
 
-/// Whether a process started from `exe`'s file name runs, other than this one (the restart helper
-/// is a copy of the app under the same name). Windows only; elsewhere `false`. A copy that can't
-/// be listed counts as running: a second copy is never started on a guess.
-#[cfg(windows)]
-pub fn running_elsewhere(exe: &Path) -> bool {
-    let Some(name) = exe.file_name().and_then(OsStr::to_str) else { return false };
-    let mut cmd = command(windows_folder().join(r"System32\tasklist.exe"));
-    cmd.args(["/FI", &format!("IMAGENAME eq {name}"), "/NH", "/FO", "CSV"]);
-    match run_command(cmd, "tasklist", Duration::from_secs(10)) {
-        Ok(out) => pids_in_tasklist(&out, name).into_iter().any(|pid| pid != std::process::id()),
-        Err(e) => {
-            log::warn!("couldn't list the running copies of {name}: {e}");
-            true
-        }
-    }
-}
-
-/// The process ids `tasklist /FO CSV /NH` lists for the image `name` (any case).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn pids_in_tasklist(csv: &str, name: &str) -> Vec<u32> {
-    csv.lines()
-        .filter_map(|line| {
-            let mut fields = line.trim().split("\",\"");
-            let image = fields.next()?.trim_start_matches('"');
-            let pid = fields.next()?.trim_end_matches('"');
-            image.eq_ignore_ascii_case(name).then(|| pid.parse().ok()).flatten()
-        })
-        .collect()
-}
-
 fn windows_system_program(relative: &str) -> Result<PathBuf, String> {
     Ok(windows_folder().join(relative))
 }
@@ -414,7 +384,7 @@ fn windows_folder_from(system32: Option<PathBuf>, system_root: Option<std::ffi::
 }
 
 /// Quote the path's metacharacters for pgrep's extended regular expression.
-pub(crate) fn pgrep_pattern(path: &str) -> String {
+fn pgrep_pattern(path: &str) -> String {
     let mut pattern = String::with_capacity(path.len());
     for c in path.chars() {
         if matches!(c, '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\') {
@@ -572,15 +542,6 @@ mod explorer_tests {
             assert_eq!(windows_folder_from(None, Some(relative.into())), PathBuf::from(r"C:\Windows"), "{relative:?}");
         }
         assert_eq!(windows_folder_from(None, None), PathBuf::from(r"C:\Windows"));
-    }
-
-    #[test]
-    fn tasklist_lines_give_the_copies_of_one_program() {
-        let csv = "\"LocalAgenda.exe\",\"4242\",\"Console\",\"1\",\"80,128 K\"\r\n\"localagenda.exe\",\"77\",\"Console\",\"1\",\"1,024 K\"\r\n";
-        assert_eq!(pids_in_tasklist(csv, "localagenda.exe"), [4242, 77]);
-        assert_eq!(pids_in_tasklist(csv, "localwriter.exe"), Vec::<u32>::new());
-        // What tasklist prints when nothing matches.
-        assert_eq!(pids_in_tasklist("INFO: No tasks are running which match the specified criteria.\r\n", "localagenda.exe"), Vec::<u32>::new());
     }
 
     #[test]

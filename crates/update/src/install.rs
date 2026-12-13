@@ -872,6 +872,8 @@ for a do
   else
     sha=${a%%:*}
     f=${a#*:}
+    # A courtesy (no link, pipe or folder): the barrier is the copy in a folder only root can
+    # read, and its hash.
     { [ -f "$f" ] && [ ! -L "$f" ]; } || exit 120
     c="$d/$i-$(basename -- "$f")"
     head -c "$max" < "$f" > "$c"
@@ -881,6 +883,7 @@ for a do
   fi
   i=$((i+1))
 done
+umask 022
 chmod 755 "$d"
 chmod 644 "$d"/*
 "$@""#;
@@ -2053,6 +2056,22 @@ mod tests {
                 assert!(out.stdout.is_empty(), "{shell}: the installer ran for {}", bad.display());
                 assert!(is_empty_dir(tmp.path()), "{shell}: a copy of {} stayed", bad.display());
             }
+        }
+    }
+
+    /// The installer runs with the usual umask, not the script's private one: what it writes
+    /// (apt's, dnf's, pacman's or flatpak's files) stays readable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_installer_runs_with_the_usual_umask() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("a.deb");
+        std::fs::write(&package, b"first").unwrap();
+        for shell in shells() {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = run_verify(shell, tmp.path(), &["sh", "-c", "umask"], &[(&package, &sha_of(b"first"))]);
+            assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0022", "{shell}");
         }
     }
 

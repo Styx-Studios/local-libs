@@ -66,6 +66,10 @@ pub struct Updater {
     failure: Option<String>,
     /// When the pending update ([`self_update::pending_until`]) was last looked at.
     pending_checked: Option<std::time::Instant>,
+    /// The window lock ([`self_update::hold_window_lock`]), held while this window lives: the
+    /// restart helper tells an open window from a background process of the same program by it.
+    window_lock: Option<std::fs::File>,
+    lock_tried: bool,
 }
 
 /// What the card says while an installed update waits for the app to close. On Windows nothing is
@@ -110,6 +114,8 @@ impl Updater {
             paths: None,
             failure: None,
             pending_checked: None,
+            window_lock: None,
+            lock_tried: false,
         }
     }
 
@@ -244,6 +250,7 @@ impl Updater {
     /// Picks up a finished check or installation. Call once per frame, before [`Self::show`]. It
     /// keeps the UI awake while either is running.
     pub fn tick(&mut self, ctx: &egui::Context) {
+        self.hold_window_lock();
         self.watch_pending(ctx);
         if let Some(rx) = &self.check {
             match rx.try_recv() {
@@ -342,6 +349,16 @@ impl Updater {
         }
     }
 
+    /// Takes the window lock once, on the first frame.
+    fn hold_window_lock(&mut self) {
+        if std::mem::replace(&mut self.lock_tried, true) {
+            return;
+        }
+        if let Some(paths) = self.own_paths() {
+            self.window_lock = self_update::hold_window_lock(&paths);
+        }
+    }
+
     /// Closing the card while an installed update waits for the app to close calls it off: the
     /// helper starts nothing. On Windows the update wasn't installed yet, so it can be tried again.
     fn call_off(&mut self) {
@@ -371,6 +388,8 @@ impl Updater {
         self.pending_checked = Some(std::time::Instant::now());
         let Some(paths) = self.own_paths() else { return };
         if self_update::pending_until(&paths).is_none() {
+            // The app decides: past its time, the helper is told to stop (within a second).
+            self_update::cancel_pending(&paths);
             log::warn!("{}: the update waited for the app to close and didn't run", self.app.name);
             self.installed = false;
             self.restart = false;
@@ -606,6 +625,19 @@ mod tests {
             let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
             assert!(message.contains("wasn't closed"), "{message:?}");
         }
+    }
+
+    /// A window holds the window lock while it lives; the restart helper reads it.
+    #[test]
+    fn a_window_holds_the_window_lock_while_it_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None)).with_paths(paths.clone());
+        u.tick(&ctx);
+        assert_eq!(self_update::window_open(&paths), Some(true));
+        drop(u);
+        assert_eq!(self_update::window_open(&paths), Some(false));
     }
 
     #[test]
