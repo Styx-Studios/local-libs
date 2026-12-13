@@ -133,7 +133,7 @@ fn marker(paths: &Paths) -> PathBuf {
 /// restart helper goes ahead only while it is there, and removes it once it's done; the app shows
 /// the wait, calls it off by removing it ([`cancel_pending`]), and offers the update again once
 /// it's gone or past ([`pending_until`]).
-fn pending_file(paths: &Paths) -> PathBuf {
+pub(crate) fn pending_file(paths: &Paths) -> PathBuf {
     paths.cache.join("update-pending.txt")
 }
 
@@ -210,6 +210,16 @@ fn helper_log(paths: &Paths, line: &str) {
     log::info!("{line}");
 }
 
+/// The helper won't run this update: why goes to its log and to the next start, and the update
+/// no longer waits (no window keeps saying it does).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn refuse(paths: &Paths, error: &str) {
+    helper_log(paths, &format!("refused: {error}"));
+    // Recorded before the pending file goes: a window watching it then finds the reason.
+    record_failure(paths, error);
+    cancel_pending(paths);
+}
+
 /// The update helper's own log.
 fn helper_log_file(paths: &Paths) -> PathBuf {
     paths.logs().join("self-update.log")
@@ -273,7 +283,8 @@ fn package_version(app: &App, kind: PackageKind) -> Option<Version> {
     let t = std::time::Duration::from_secs(10);
     let text = match kind {
         PackageKind::Deb => process::capture("dpkg-query", &["-W", "-f", "${Version}", app.id], t)?,
-        PackageKind::Rpm => process::capture("rpm", &["-q", "--qf", "%{VERSION}", app.id], t)?,
+        // One line per installed version (rpm can hold several): the last one.
+        PackageKind::Rpm => return rpm_version(&process::capture("rpm", &["-q", "--qf", "%{VERSION}\n", app.id], t)?),
         PackageKind::ArchPkg => {
             let mut stems: Vec<String> = app.stems().map(str::to_string).collect();
             stems.push(app.bundle_id());
@@ -285,12 +296,57 @@ fn package_version(app: &App, kind: PackageKind) -> Option<Version> {
     version::parse_package(&text)
 }
 
+/// The last version `rpm -q --qf '%{VERSION}\n'` lists.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn rpm_version(text: &str) -> Option<Version> {
+    text.lines().map(str::trim).rfind(|l| !l.is_empty()).and_then(version::parse_package)
+}
+
+/// The packages that own a file, as `dpkg -S` (`pkg[:arch][, pkg…]: path`), `rpm -qf --qf
+/// '%{NAME}\n'` or `pacman -Qoq` (one name a line) list them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn file_owners(kind: PackageKind, text: &str) -> Vec<String> {
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    match kind {
+        PackageKind::Deb => lines
+            .filter_map(|l| l.split_once(": ").map(|(owners, _)| owners))
+            .flat_map(|owners| owners.split(", "))
+            // `pkg:arch`: the name alone.
+            .map(|owner| owner.split(':').next().unwrap_or(owner).trim().to_string())
+            .collect(),
+        _ => lines.map(str::to_string).collect(),
+    }
+}
+
+/// Whether the app's own package owns `exe`: only then does its installed version say what
+/// `exe` will run (a copy built or unpacked elsewhere has nothing to do with it).
+#[cfg(target_os = "linux")]
+fn owned_by_app(app: &App, kind: PackageKind, exe: &Path) -> bool {
+    let t = std::time::Duration::from_secs(10);
+    let Some(path) = exe.to_str() else { return false };
+    let listed = match kind {
+        PackageKind::Deb => process::capture("dpkg", &["-S", path], t),
+        PackageKind::Rpm => process::capture("rpm", &["-qf", "--qf", "%{NAME}\n", path], t),
+        PackageKind::ArchPkg => process::capture("pacman", &["-Qoq", path], t),
+        _ => None,
+    };
+    let mut names: Vec<String> = app.stems().map(str::to_string).collect();
+    names.push(app.bundle_id());
+    listed.is_some_and(|text| file_owners(kind, &text).iter().any(|owner| names.contains(owner)))
+}
+
+/// Whether the app's package, which owns the running `exe`, holds `offered` already.
+#[cfg(target_os = "linux")]
+fn package_holds(app: &App, kind: PackageKind, exe: &Path, offered: Option<&Version>) -> bool {
+    owned_by_app(app, kind, exe) && already_installed(package_version(app, kind).as_ref(), offered)
+}
+
 /// Whether this copy is a system package that already holds `release` (another window updated
 /// it, or the system's own upgrade did): the app then only has to start again.
 pub fn held_by_system(app: &App, release: &Release) -> bool {
     #[cfg(target_os = "linux")]
-    if let Some(Install::Package(kind, _)) = current(app) {
-        return already_installed(package_version(app, kind).as_ref(), release.version.as_ref());
+    if let Some(Install::Package(kind, exe)) = current(app) {
+        return package_holds(app, kind, &exe, release.version.as_ref());
     }
     let _ = (app, release);
     false
@@ -574,7 +630,7 @@ pub fn update(
     // The system package holds this version already: nothing to download, only a restart.
     #[cfg(target_os = "linux")]
     if let Install::Package(kind, exe) = install
-        && already_installed(package_version(app, *kind).as_ref(), release.version.as_ref())
+        && package_holds(app, *kind, exe, release.version.as_ref())
     {
         log::info!("{}: {} is already installed on this system; it only has to start again", app.name, release.version_label());
         last()?;
@@ -997,8 +1053,7 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     };
     // Nothing runs unless this is the app's own update, signed like this helper.
     if let Err(e) = check_helper(app, &me, &paths, &exe, &step).and_then(|()| signed_like(app, &me, &exe)) {
-        helper_log(&paths, &format!("refused: {e}"));
-        record_failure(&paths, &e);
+        refuse(&paths, &e);
         return Some(Err(e));
     }
     // Read before the step: the update may move or replace the old exe.
@@ -2421,6 +2476,35 @@ mod tests {
         assert!(!already_installed(v("0.2.5").as_ref(), v("0.2.6").as_ref()));
         assert!(!already_installed(None, v("0.2.6").as_ref()));
         assert!(!already_installed(v("0.2.6").as_ref(), None));
+    }
+
+    /// A refused update stops waiting, and the next start says why.
+    #[test]
+    fn a_refused_update_no_longer_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        write_pending(&paths, crate::now() + 600).unwrap();
+        refuse(&paths, "the update helper only finishes X's own update");
+        assert_eq!(pending_until(&paths), None, "the update still waits");
+        assert_eq!(take_failure(&paths).as_deref(), Some("the update helper only finishes X's own update"));
+    }
+
+    /// rpm lists one version a line when it holds several: the last one counts.
+    #[test]
+    fn rpm_versions_are_read_from_the_last_line() {
+        assert_eq!(rpm_version("0.2.5\n0.2.6\n"), crate::version::parse("0.2.6"));
+        assert_eq!(rpm_version("0.2.6"), crate::version::parse("0.2.6"));
+        assert_eq!(rpm_version("\n"), None);
+    }
+
+    /// Who owns the running program, as each package manager says it.
+    #[test]
+    fn the_owners_of_a_file_are_read_from_each_package_manager() {
+        assert_eq!(file_owners(PackageKind::Deb, "localsound: /usr/bin/localsound\n"), ["localsound"]);
+        assert_eq!(file_owners(PackageKind::Deb, "localsound:amd64, other: /usr/bin/localsound\n"), ["localsound", "other"]);
+        assert_eq!(file_owners(PackageKind::Rpm, "localsound\n"), ["localsound"]);
+        assert_eq!(file_owners(PackageKind::ArchPkg, "localsound\n"), ["localsound"]);
+        assert!(file_owners(PackageKind::ArchPkg, "").is_empty());
     }
 
     /// A program that can't be started again leaves a line in the helper's log, not silence.

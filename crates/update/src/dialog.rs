@@ -260,8 +260,13 @@ impl StartupPrompt {
                                     response = StartupPromptResponse::Later;
                                 }
                                 let (rect, close) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
-                                close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+                                close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Call off the update"));
                                 let color = if close.hovered() { pal.text_primary } else { pal.text_muted };
+                                // Keyboard focus: the buttons' 2 px ring, as the card's "What's new" link.
+                                if close.has_focus() {
+                                    let ring = egui::Stroke::new(2.0, pal.text_primary);
+                                    ui.painter().rect_stroke(rect.expand(2.0), egui::CornerRadius::ZERO, ring, egui::StrokeKind::Outside);
+                                }
                                 let (center, reach) = (rect.center(), 4.5);
                                 let stroke = egui::Stroke::new(1.5, color);
                                 ui.painter().line_segment([center + Vec2::new(-reach, -reach), center + Vec2::new(reach, reach)], stroke);
@@ -1121,6 +1126,46 @@ mod tests {
         let fills = rect_fills(&output);
         let alert = fills.iter().any(|(_, fill)| *fill == DARK_STATUS);
         assert!(alert, "status alert frame missing: {fills:?}");
+    }
+
+    fn waiting_prompt() -> StartupPrompt {
+        let mut prompt = prompt_for(true);
+        prompt.waiting = true;
+        prompt.status_message = Some("The update will be installed when you close PhotoCraft.".into());
+        prompt
+    }
+
+    /// The strip appears without taking the keyboard from the app.
+    #[test]
+    fn the_strip_does_not_take_the_focus() {
+        let ctx = dark_context();
+        let mut prompt = waiting_prompt();
+        frame(&ctx, &mut prompt, Vec::new());
+        frame(&ctx, &mut prompt, Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), None, "the strip took the focus");
+    }
+
+    /// The strip's X says what it does to a screen reader, and shows the focus ring when tabbed to.
+    #[test]
+    fn the_strips_x_is_labelled_and_shows_its_focus() {
+        use egui_kittest::kittest::Queryable as _;
+        // Only its accessibility tree is read: the text needs no glyphs.
+        let harness = egui_kittest::Harness::builder().allow_missing_glyphs().build_ui_state(
+            |ui, prompt: &mut StartupPrompt| {
+                prompt.show(ui.ctx());
+            },
+            waiting_prompt(),
+        );
+        assert!(harness.query_by_label("Call off the update").is_some(), "the X has no accessible label");
+        let ctx = dark_context();
+        let mut prompt = waiting_prompt();
+        frame(&ctx, &mut prompt, Vec::new());
+        let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let ringed = (0..8).any(|_| {
+            let (_, out) = frame(&ctx, &mut prompt, vec![tab.clone()]);
+            rect_strokes(&out).iter().any(|(r, s)| (r.width() - 22.0).abs() < 1.0 && (r.height() - 22.0).abs() < 1.0 && s.width == 2.0)
+        });
+        assert!(ringed, "tabbing to the X shows no focus ring");
     }
 
     /// A waiting update and the app's own "Unsaved Changes" dialog (an `egui::Window`, as the apps

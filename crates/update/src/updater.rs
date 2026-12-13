@@ -73,6 +73,8 @@ pub struct Updater {
     lock_tried: bool,
     /// The waiting update's time, as last read: when its file goes, whether its time was up.
     pending_deadline: Option<i64>,
+    /// The waiting update was scheduled by another window of the app: this one only shows it.
+    observing: bool,
 }
 
 /// What the card says while an installed update waits for the app to close. On Windows nothing is
@@ -126,6 +128,7 @@ impl Updater {
             window_lock: None,
             lock_tried: false,
             pending_deadline: None,
+            observing: false,
         }
     }
 
@@ -173,6 +176,8 @@ impl Updater {
     /// The check at start, once. Later calls do nothing.
     pub fn check_at_start(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.started, true) {
+            // First: an orphaned waiting update is called off before the rest reads it.
+            self.hold_window_lock();
             self.failure = self.take_failure();
             if let Some(paths) = self.own_paths() {
                 self_update::clean_helper(&paths);
@@ -258,6 +263,7 @@ impl Updater {
                         Some(format!("An update is waiting for {0} to close. Calling it off here calls it off for every {0} window.", self.app.name));
                     prompt.waiting = true;
                     self.installed = true;
+                    self.observing = true;
                     self.prompt = Some(prompt);
                 } else if self.prompt.is_none() && self.install.is_none() && !self.installed {
                     let mut prompt = StartupPrompt::new(self.app, release, self.version.clone());
@@ -373,7 +379,7 @@ impl Updater {
                     self.stop.cancel();
                 }
                 self.prompt = None;
-                self.call_off();
+                self.call_off_waiting();
                 Action::None
             }
         }
@@ -390,13 +396,30 @@ impl Updater {
             return;
         }
         if let Some(paths) = self.own_paths() {
+            // An update waiting while no window holds the lock waits for nothing (its app crashed
+            // or was killed, or its helper is gone): it's called off before this window counts.
+            if self_update::pending_until(&paths).is_some() && self_update::window_open(&paths) == Some(false) {
+                log::info!("{}: a waiting update with no window open was called off", self.app.name);
+                self_update::cancel_pending(&paths);
+            }
             self.window_lock = self_update::hold_window_lock(&paths);
         }
     }
 
+    /// Calls off the update that waits for the app to close, as the strip's CALL OFF does: for an
+    /// app's own command or menu item (the keyboard's way to it). False when none waits.
+    pub fn call_off(&mut self) -> bool {
+        if !self.installed || self.install.is_some() {
+            return false;
+        }
+        self.prompt = None;
+        self.call_off_waiting();
+        true
+    }
+
     /// Closing the card while an installed update waits for the app to close calls it off: the
     /// helper starts nothing. On Windows the update wasn't installed yet, so it can be tried again.
-    fn call_off(&mut self) {
+    fn call_off_waiting(&mut self) {
         if !self.installed {
             return;
         }
@@ -414,7 +437,8 @@ impl Updater {
     /// While an installed update waits for the app to close: once it's gone (called off, or its
     /// time is up without the app closing), a Windows update can be tried again.
     fn watch_pending(&mut self, ctx: &egui::Context) {
-        if !self.installed || !cfg!(windows) {
+        // Elsewhere an update this window installed is in place: only another window's is watched.
+        if !self.installed || !(cfg!(windows) || self.observing) {
             return;
         }
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -431,6 +455,7 @@ impl Updater {
         self.installed = false;
         self.restart = false;
         self.pending_deadline = None;
+        let observed = std::mem::take(&mut self.observing);
         let timed_out = deadline.is_some_and(|d| d <= crate::now());
         // Why it went: its time was up, or the helper recorded why, or nothing to say (it was
         // installed, or called off).
@@ -449,7 +474,15 @@ impl Updater {
                     prompt.waiting = false;
                 }
             }
-            None => self.prompt = None,
+            None => {
+                self.prompt = None;
+                // Another window's update went ahead: a Linux package may hold it now, which a
+                // new check offers as a restart. (On Windows it would only install with this
+                // window closed: it was called off.)
+                if observed && !cfg!(windows) {
+                    self.begin(ctx, false);
+                }
+            }
         }
     }
 
@@ -680,6 +713,8 @@ mod tests {
             u.prompt = Some(StartupPrompt::new(&PHOTOCRAFT, newer(), "0.1.0"));
             u.pending_checked = None;
         };
+        // The window holds its lock (first frame) before it schedules an update.
+        u.tick(&ctx);
         waiting(&mut u);
         u.tick(&ctx);
         assert!(u.installed, "still waiting");
@@ -745,6 +780,8 @@ mod tests {
     fn a_second_copy_says_the_update_waits_for_the_first() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
+        // The first window, which scheduled it.
+        let _first = self_update::hold_window_lock(&paths).expect("the first window's lock");
         self_update::write_pending(&paths, crate::now() + 600).unwrap();
         let ctx = egui::Context::default();
         let mut u = updater(Ok(Some(newer()))).with_paths(paths);
@@ -757,6 +794,59 @@ mod tests {
             Some("An update is waiting for PhotoCraft to close. Calling it off here calls it off for every PhotoCraft window.")
         );
         assert!(u.installed, "nothing starts a second update");
+    }
+
+    /// An update said to wait while no window of the app is open waits for nothing: it's called
+    /// off at start, and the update is offered as usual.
+    #[test]
+    fn an_orphaned_waiting_update_is_called_off_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        self_update::write_pending(&paths, crate::now() + 600).unwrap();
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        assert_eq!(self_update::pending_until(&paths), None, "the orphan still waits");
+        assert!(!u.installed);
+        assert!(u.prompt.as_ref().is_some_and(|p| !p.waiting), "not offered as usual");
+    }
+
+    /// The window that only shows another window's update drops the strip once it's gone.
+    #[test]
+    fn the_second_copy_drops_the_strip_once_the_update_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let first = self_update::hold_window_lock(&paths).expect("the first window's lock");
+        self_update::write_pending(&paths, crate::now() + 600).unwrap();
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        assert!(u.prompt.as_ref().is_some_and(|p| p.waiting), "no strip");
+        // The first window closed and its helper went ahead.
+        drop(first);
+        let _ = std::fs::remove_file(self_update::pending_file(&paths));
+        u.tick(&ctx);
+        assert!(!u.installed, "still waiting for an update that's gone");
+        assert!(u.prompt.as_ref().is_none_or(|p| !p.waiting), "the strip stayed");
+    }
+
+    /// An app's own command or menu calls the waiting update off, as the strip does.
+    #[test]
+    fn an_app_can_call_the_waiting_update_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let _first = self_update::hold_window_lock(&paths).expect("the first window's lock");
+        self_update::write_pending(&paths, crate::now() + 600).unwrap();
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        assert!(u.call_off(), "nothing to call off");
+        assert_eq!(self_update::pending_until(&paths), None);
+        assert!(u.prompt.is_none(), "the strip stayed");
+        assert!(!u.call_off(), "called off twice");
     }
 
     /// A window holds the window lock while it lives; the restart helper reads it.
