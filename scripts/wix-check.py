@@ -51,6 +51,39 @@ for name in sorted(set(re.findall(r"'([\w.-]+\.wxs)'", ps1)) - {os.path.basename
     open(path, "w", encoding="utf-8").write(text)
     extra_wxs.append(path)
     wxs += text  # its $(var.*) need defines too
+
+
+def charrefs(v):
+    """Numeric XML character references decoded (`&#46;&#46;` is `..` to WiX)."""
+    return re.sub(r"&#(x[0-9a-fA-F]+|[0-9]+);", lambda m: chr(int(m.group(1)[1:], 16) if m.group(1)[0] == "x" else int(m.group(1))), v)
+
+
+def escaping_paths(text):
+    """Paths in the .wxs that would put a file from outside the package into the MSI (or, here, read and write
+    outside the temporary folder): a `..` segment in any attribute or preprocessor instruction, an absolute
+    path or an environment variable ($(env.X)) in a file attribute. Comments do not count."""
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    bad = []
+    values = re.findall(r'=\s*"([^"]*)"', text) + re.findall(r"=\s*'([^']*)'", text) + re.findall(r"<\?(.*?)\?>", text, re.S)
+    for v in values:
+        if ".." in re.split(r"[\\/\s\"'=()]+", charrefs(v)):
+            bad.append(v.strip())
+    files = re.findall(r'\b(Source|SourceFile|Include|SourceDir)\s*=\s*"([^"]*)"', text)
+    files += [("include", v.strip()) for v in re.findall(r"<\?include\s+(.*?)\?>", text, re.S)]
+    for attr, v in files:
+        v = charrefs(v)
+        if re.match(r"^([A-Za-z]:|[\\/])", v) or "$(env." in v:
+            bad.append(f'{attr}="{v}"')
+    return sorted(set(bad))
+
+
+bad = escaping_paths(wxs)
+if bad:
+    print(f"{os.path.basename(repo)}: FALHOU - path leaves the package (no '..', absolute path or $(env.*) in the .wxs):")
+    print("\n".join(f"  {b}" for b in bad))
+    shutil.rmtree(work, ignore_errors=True)
+    sys.exit(1)
+
 # Arquivos que o wxs lê do repo, da mesma ref: os incluídos (wxi), os de `$(sys.SOURCEFILEDIR)` (o modelo do
 # "Novo documento" do Writer, Sheets e Slides) e os de caminho relativo puro (licença rtf, banner…). O que não
 # está no git (gerado pelo package.ps1) fica de fora: aí o wxs usa $(var.*), que vira arquivo falso abaixo.
