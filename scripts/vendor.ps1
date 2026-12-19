@@ -123,6 +123,7 @@ function Compare-Code([string]$a, [string]$b) {
 
 # push from, or pull into, a checkout behind origin/main would spread or overwrite with old code.
 . (Join-Path $PSScriptRoot 'source-current.ps1')
+$Dirs = @(Split-List $Dirs)
 if ($Mode -eq 'push') { Assert-ExplicitTargets $Dirs -MainCheckouts:$MainCheckouts -Script 'vendor.ps1' }
 if ($Mode -ne 'verify') { Assert-SourceCurrent $root -Offline:$Offline }
 
@@ -143,7 +144,7 @@ if ($Mode -eq 'pull') {
 
 if (-not (Test-Path $src)) { throw "source missing: $src" }
 $Apps = @($Apps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-$Dirs = @($Dirs | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object {
+$Dirs = @($Dirs | ForEach-Object {
   if (-not (Test-Path -LiteralPath $_)) { throw "-Dirs: $_ does not exist" }
   Get-FullDir $_
 })

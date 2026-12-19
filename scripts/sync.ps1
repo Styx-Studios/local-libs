@@ -7,10 +7,11 @@
 #   powershell -File scripts/sync.ps1 -Crate x -Mode push -MainCheckouts [-Apps a,b]
 #     # the old default: writes into the main checkouts in C:\Dev\Styx-Studios (every one that has the crate)
 # push with neither -Dirs nor -MainCheckouts refuses: the main checkouts stay clean on main.
+#   powershell -File scripts/sync.ps1 -Crate x -Mode hashes   # only rewrites HASHES.<crate> from the source (no app)
 # push recusa quando este checkout esta atras do origin/main (da um git fetch); -Offline pula a conferencia.
 # Requer: PowerShell 5.1+, git nos repos. Rodar na raiz do repo local-libs.
 param(
-  [ValidateSet('verify', 'push')] [string]$Mode = 'verify',
+  [ValidateSet('verify', 'push', 'hashes')] [string]$Mode = 'verify',
   # A crate da fonte (`crates/<Crate>`) e o manifesto (`HASHES.<Crate>`).
   [string]$Crate = 'update',
   # Um asset (`assets/<Asset>`, manifesto `HASHES.asset-<Asset>`) no lugar de uma crate; vai para
@@ -43,6 +44,7 @@ $appsRoot = 'C:\Dev\Styx-Studios'   # no Arch: ~/Dev/dev-arch/Styx-Studios
 if (-not (Test-Path $src)) { throw "fonte ausente: $src" }
 # push de uma fonte atras do origin/main levaria codigo velho aos apps (PC que nao deu pull).
 . (Join-Path $PSScriptRoot 'source-current.ps1')
+$Dirs = @(Split-List $Dirs)
 if ($Mode -eq 'push') {
   Assert-ExplicitTargets $Dirs -MainCheckouts:$MainCheckouts -Script 'sync.ps1'
   Assert-SourceCurrent $root -Offline:$Offline
@@ -50,7 +52,6 @@ if ($Mode -eq 'push') {
 
 # `powershell -File` entrega "a,b" como um texto so: separa aqui.
 $Apps = @($Apps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-$Dirs = @($Dirs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Dirs.Count -gt 0) {
   $Apps = $Dirs
 } elseif ($Apps.Count -eq 0) {
@@ -75,11 +76,12 @@ Write-Host "fonte ($Crate): $srcCount arquivos"
 
 # 1. manifest no repo (fonte de verdade declarada)
 $manifestPath = Join-Path $root $manifestName
-if ($Mode -eq 'push') {
+if ($Mode -in 'push', 'hashes') {
   [System.IO.File]::WriteAllText($manifestPath, $srcHash, (New-Object System.Text.UTF8Encoding($false)))
+  if ($Mode -eq 'hashes') { Write-Host "$manifestName rewritten from the source; no app touched."; exit 0 }
 } elseif (Test-Path $manifestPath) {
   if ((Get-DirHash $src) -ne [System.IO.File]::ReadAllText($manifestPath)) {
-    throw "DRIFT: $Crate diverge do $manifestName commitado - rode -Mode push para regenerar (e explique no commit por que a fonte mudou)."
+    throw "DRIFT: $Crate diverge do $manifestName commitado - rode -Mode hashes (so o manifesto) ou -Mode push -Dirs <worktrees> para regenerar (e explique no commit por que a fonte mudou)."
   }
 }
 

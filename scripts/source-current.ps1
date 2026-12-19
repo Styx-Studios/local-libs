@@ -2,8 +2,14 @@
 # Assert-ExplicitTargets: a push writes only into the app folders given with -Dirs (worktrees). The main
 # checkouts of the apps stay clean on main (release.sh and sync-home.sh move them); writing there takes an
 # explicit -MainCheckouts.
+# Split-List: `powershell -File` hands "a,b" over as one string, and an empty variable leaves "" or ",":
+# split on commas and drop the blanks BEFORE deciding anything (-Dirs "," is no folder at all).
+function Split-List([string[]]$List) {
+  @($List | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
 function Assert-ExplicitTargets([string[]]$Dirs, [switch]$MainCheckouts, [string]$Script) {
-  if (@($Dirs | Where-Object { $_ }).Count -gt 0 -or $MainCheckouts) { return }
+  if ((Split-List $Dirs).Count -gt 0 -or $MainCheckouts) { return }
   throw ("push without -Dirs would write into the main checkouts of the apps, which stay clean on main. " +
     "Pass the app worktrees: $Script -Mode push -Dirs C:\Dev\worktree-claude\<app>-<topic>[,...] " +
     "(a new app folder gets the copy). To write into the main checkouts anyway (the old default), add -MainCheckouts. Nothing was copied.")
