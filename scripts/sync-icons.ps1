@@ -3,7 +3,7 @@
 #   powershell -File scripts/sync-icons.ps1                    # = -Mode check (nao altera nada; exit 1 se divergir)
 #   powershell -File scripts/sync-icons.ps1 -Mode pull         # copia a fonte de cada app para crates/update/assets/icons
 #   powershell -File scripts/sync-icons.ps1 -AppsRoot ~/Dev/dev-arch/Styx-Studios
-# NAO copia para dentro dos apps: depois do pull, rode `sync.ps1 -Mode push` (replica o crate).
+# Does NOT copy into the apps: after the pull, run `sync.ps1 -Mode push -Dirs <app worktrees>` (replicates the crate).
 # Requer: PowerShell 5.1+. Rodar na raiz do repo local-libs.
 param(
   [ValidateSet('check', 'pull')] [string]$Mode = 'check',
@@ -60,7 +60,7 @@ foreach ($i in $icons) {
 
 if ($Mode -eq 'pull') {
   Write-Host "pull: $pulled atualizado(s), $bad fonte(s) ausente(s)."
-  if ($pulled -gt 0) { Write-Host 'proximo passo: sync.ps1 -Mode push (replica o crate para os apps).' }
+  if ($pulled -gt 0) { Write-Host 'next step: sync.ps1 -Mode push -Dirs <app worktrees> (replicates the crate to the apps).' }
 } else {
   Write-Host "check: $($icons.Count - $bad)/$($icons.Count) ok."
 }

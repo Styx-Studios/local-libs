@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # check-hashes.sh - every HASHES.<crate> and HASHES.asset-<asset> matches the files it describes
-# (crates/<crate>, assets/<asset>). The manifests are written by `sync.ps1 -Mode push`; a source edited
+# (crates/<crate>, assets/<asset>). The manifests are written by `sync.ps1 -Mode hashes` (or a push); a source edited
 # without it would reach the apps unannounced. Lines are compared as a set: the order is PowerShell's.
 set -u
 cd "$(dirname "$0")/.."
@@ -14,8 +14,9 @@ for manifest in HASHES.*; do
   done | LC_ALL=C sort)
   # the manifest has no final newline
   was=$( (cat "$manifest"; echo) | tr -d '\r' | LC_ALL=C sort)
+  case $name in asset-*) how="-Asset ${name#asset-}" ;; *) how="-Crate $name" ;; esac
   if [ "$now" = "$was" ]; then echo "ok: $manifest"; else
-    echo "::error::$manifest does not match $dir: run scripts/sync.ps1 -Mode push for it and commit the manifest"
+    echo "::error::$manifest does not match $dir: run scripts/sync.ps1 $how -Mode hashes and commit the manifest"
     diff <(echo "$was") <(echo "$now") | head -n 10
     fail=1
   fi
