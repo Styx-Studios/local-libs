@@ -8,6 +8,8 @@ ex.: python -I wix-check.py C:/Dev/Styx-Studios/local-pdf HEAD packaging/windows
 
 Precisa do WiX v5 do package.ps1 (`dotnet tool install --global wix`, mais as extensões que ele lista).
 Não substitui o teste do MSI real: só pega o que quebraria o `wix build` do release.
+É proteção contra descuido no gate local (um caminho que sairia do pacote, um arquivo lido de fora), não fronteira
+de segurança: quem edita o .wxs também edita o package.ps1 e este script.
 """
 import os
 import re
@@ -55,49 +57,86 @@ for name in sorted(set(re.findall(r"'([\w.-]+\.wxs)'", ps1)) - {os.path.basename
 
 def charrefs(v):
     """Numeric XML character references decoded (`&#46;&#46;` is `..` to WiX)."""
-    return re.sub(r"&#(x[0-9a-fA-F]+|[0-9]+);", lambda m: chr(int(m.group(1)[1:], 16) if m.group(1)[0] == "x" else int(m.group(1))), v)
+    return re.sub(r"&#([xX][0-9a-fA-F]+|[0-9]+);", lambda m: chr(int(m.group(1)[1:], 16) if m.group(1)[0] in "xX" else int(m.group(1))), v)
+
+
+def no_comments(text):
+    return re.sub(r"<!--.*?-->", "", text, flags=re.S)
+
+
+def attr_values(text):
+    """Every attribute value (either quote) of the text without comments, character references decoded."""
+    text = no_comments(text)
+    return [charrefs(v) for v in re.findall(r'=\s*"([^"]*)"', text) + re.findall(r"=\s*'([^']*)'", text)]
+
+
+ABSOLUTE = re.compile(r"^\s*([A-Za-z]:|[\\/])")
+FORBIDDEN = ("$(env.", "<!DOCTYPE", "<!ENTITY", "<?include", "!(bindpath.")
 
 
 def escaping_paths(text):
-    """Paths in the .wxs that would put a file from outside the package into the MSI (or, here, read and write
-    outside the temporary folder): a `..` segment in any attribute or preprocessor instruction, an absolute
-    path or an environment variable ($(env.X)) in a file attribute. Comments do not count."""
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
-    bad = []
-    values = re.findall(r'=\s*"([^"]*)"', text) + re.findall(r"=\s*'([^']*)'", text) + re.findall(r"<\?(.*?)\?>", text, re.S)
-    for v in values:
-        if ".." in re.split(r"[\\/\s\"'=()]+", charrefs(v)):
-            bad.append(v.strip())
-    files = re.findall(r'\b(Source|SourceFile|Include|SourceDir)\s*=\s*"([^"]*)"', text)
-    files += [("include", v.strip()) for v in re.findall(r"<\?include\s+(.*?)\?>", text, re.S)]
-    for attr, v in files:
-        v = charrefs(v)
-        if re.match(r"^([A-Za-z]:|[\\/])", v) or "$(env." in v:
-            bad.append(f'{attr}="{v}"')
+    r"""What would let the .wxs put a file from outside the package into the MSI (or, here, read and write outside
+    the temporary folder). None of the suite's .wxs needs any of it, so all of it is refused:
+      - anywhere: $(env.*), a DTD or entity (<!DOCTYPE, <!ENTITY), <?include?> (the .wxi is not read) and
+        !(bindpath.*);
+      - in any attribute value (either quote) and any <?define?>: a `..` segment, an absolute path (C:\, \, \\, /,
+        leading spaces too), a variable glued to a dot or to another variable ($(var.D)$(var.D), .$(...), $(...).);
+      - a <?define?> whose value is only dots.
+    Comments do not count; numeric character references are decoded first."""
+    bad = [f"{w} (not allowed in a suite .wxs)" for w in FORBIDDEN if w.lower() in text.lower()]
+    nc = no_comments(text)
+    defines = [charrefs(d).strip().strip("\"'") for d in re.findall(r"<\?define\s+\w+\s*=\s*(.*?)\s*\?>", nc, re.S)]
+    for v in attr_values(text) + defines:
+        if ".." in re.split(r"[\\/\s\"'=()]+", v):
+            bad.append(f"'..' segment: {v.strip()}")
+        if ABSOLUTE.match(v):
+            bad.append(f"absolute path: {v.strip()}")
+        if re.search(r"\)\$\(|\.\$\(|\)\.", v):
+            bad.append(f"variable glued to a dot or to another variable: {v.strip()}")
+    for d in defines:
+        if re.fullmatch(r"\.+", d):
+            bad.append(f"<?define?> that is only dots: {d}")
     return sorted(set(bad))
+
+
+def fail(lines):
+    print(f"{os.path.basename(repo)}: FALHOU - path leaves the package:")
+    print("\n".join(f"  {b}" for b in lines))
+    shutil.rmtree(work, ignore_errors=True)
+    sys.exit(1)
+
+
+def inside(path):
+    """The path, if it stays inside the temporary folder; otherwise the check fails (nothing is written outside)."""
+    real, root = os.path.realpath(path), os.path.realpath(work)
+    if os.path.commonpath([real, root]) != root:
+        fail([f"{path} resolves outside the temporary folder"])
+    return path
 
 
 bad = escaping_paths(wxs)
 if bad:
-    print(f"{os.path.basename(repo)}: FALHOU - path leaves the package (no '..', absolute path or $(env.*) in the .wxs):")
-    print("\n".join(f"  {b}" for b in bad))
-    shutil.rmtree(work, ignore_errors=True)
-    sys.exit(1)
+    fail(bad)
 
-# Arquivos que o wxs lê do repo, da mesma ref: os incluídos (wxi), os de `$(sys.SOURCEFILEDIR)` (o modelo do
-# "Novo documento" do Writer, Sheets e Slides) e os de caminho relativo puro (licença rtf, banner…). O que não
-# está no git (gerado pelo package.ps1) fica de fora: aí o wxs usa $(var.*), que vira arquivo falso abaixo.
-wanted = set(re.findall(r'<\?include\s+([^?]+?)\s*\?>', wxs))
-wanted |= set(re.findall(r'\$\(sys\.SOURCEFILEDIR\)([^"<>$]+)', wxs))
-wanted |= {p for p in re.findall(r'\b(?:Source|SourceFile|Value)="([^"$:<>]+\.\w{2,5})"', wxs) if not os.path.isabs(p)}
+# Arquivos que o wxs lê do repo, da mesma ref: os de `$(sys.SOURCEFILEDIR)` (o modelo do "Novo documento" do
+# Writer, Sheets e Slides) e os de caminho relativo puro (licença rtf, banner…), só de valores de atributo fora de
+# comentário. O que não está no git (gerado pelo package.ps1) fica de fora: aí o wxs usa $(var.*), que vira arquivo
+# falso abaixo.
+values = attr_values(wxs)
+wanted = {m for v in values for m in re.findall(r"\$\(sys\.SOURCEFILEDIR\)([^\"<>$]+)", v)}
+wanted |= {v for _attr, v in re.findall(r'\b(Source|SourceFile|Value)\s*=\s*"([^"$:<>]+\.\w{2,5})"', no_comments(wxs))
+           if not os.path.isabs(v)}
 for rel_inc in sorted(wanted):
     p = os.path.normpath(os.path.join(os.path.dirname(wxs_rel), rel_inc)).replace("\\", "/")
+    if p.startswith("..") or os.path.isabs(p):
+        fail([f"{rel_inc} resolves outside the repository ({p})"])
     try:
         data = show(p)
     except subprocess.CalledProcessError:
         continue
-    os.makedirs(os.path.dirname(os.path.join(work, p)), exist_ok=True)
-    open(os.path.join(work, p), "wb").write(data)
+    target = inside(os.path.join(work, p))
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    open(target, "wb").write(data)
 
 
 def bmp(path):
@@ -118,6 +157,7 @@ def ico(path):
 
 
 def dummy(path):
+    path = inside(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     low = path.lower()
     if low.endswith(".bmp"):
@@ -138,11 +178,11 @@ for name in set(re.findall(r"\$\(var\.(\w+)\)", wxs)):
     if name.lower() in ("version", "productversion", "msiversion"):
         defines[name] = "1.0.0"
         continue
-    if re.search(r"\$\(var\." + name + r"\)[\\/]", wxs):
+    if re.search(r"\$\(var\." + name + r"\)[\\/]", "\n".join(values)):
         d = os.path.join(work, "dir-" + name)
         os.makedirs(d, exist_ok=True)
         defines[name] = d
-        for rel in re.findall(r"\$\(var\." + name + r"\)[\\/]([^\"<>]+)", wxs):
+        for rel in re.findall(r"\$\(var\." + name + r"\)[\\/]([^\"<>\n]+)", "\n".join(values)):
             if "*" in rel:
                 # <Files Include="$(var.X)\**">: one file under the folder is enough.
                 base = rel.split("*")[0].rstrip("\\/")
