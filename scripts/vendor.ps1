@@ -8,8 +8,11 @@
 # The apps' scripts/check-mirror.sh compares the same files (CRLF read as LF) and fails on drift.
 # Usage (at the root of the local-libs):
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode verify               # source x apps, changes nothing
-#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push [-Apps a,b]     # source -> apps and the template
-#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push -Dirs C:\Dev\worktree-claude\local-x-tema
+#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push -Dirs C:\Dev\worktree-claude\local-x-tema,...
+#     # source -> the given app (and template) folders: their worktrees
+#   powershell -File scripts/vendor.ps1 -Lib egui -Mode push -MainCheckouts [-Apps a,b]
+#     # the old default: source -> the main checkouts of every app and the template
+# push with neither -Dirs nor -MainCheckouts refuses: the main checkouts stay clean on main.
 #   powershell -File scripts/vendor.ps1 -Lib egui -Mode pull -From C:\Dev\worktree-claude\local-x-tema
 #     # app -> source: after changing the fork in a pilot app (a new patch, a rebase on the upstream)
 # push and pull refuse to run when this checkout is behind origin/main (they `git fetch` first);
@@ -24,6 +27,8 @@ param(
   [string[]]$Dirs = @(),
   # pull: the app folder whose code becomes the source.
   [string]$From = '',
+  # push without -Dirs: write into the main checkouts of the apps and the template (without this switch, push refuses).
+  [switch]$MainCheckouts,
   # push/pull without checking this checkout against origin/main (no network).
   [switch]$Offline
 )
@@ -118,6 +123,7 @@ function Compare-Code([string]$a, [string]$b) {
 
 # push from, or pull into, a checkout behind origin/main would spread or overwrite with old code.
 . (Join-Path $PSScriptRoot 'source-current.ps1')
+if ($Mode -eq 'push') { Assert-ExplicitTargets $Dirs -MainCheckouts:$MainCheckouts -Script 'vendor.ps1' }
 if ($Mode -ne 'verify') { Assert-SourceCurrent $root -Offline:$Offline }
 
 if ($Mode -eq 'pull') {

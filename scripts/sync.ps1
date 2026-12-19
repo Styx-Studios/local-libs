@@ -1,11 +1,12 @@
 # sync.ps1 - sincroniza uma crate do local-libs para os apps da suite.
 # Uso:
 #   powershell -File scripts/sync.ps1 -Mode verify                       # confere a fonte + os apps (nao altera nada)
-#   powershell -File scripts/sync.ps1 -Mode push [-Apps a,b]             # copia a fonte para os apps e verifica
-#   powershell -File scripts/sync.ps1 -Crate ai-ui -Mode push [-Apps x]  # outra crate (default: update)
-#   powershell -File scripts/sync.ps1 -Crate x -Mode push -Dirs C:\Dev\worktree-claude\local-sheets-tema
-#     # pastas de app explicitas (worktrees); em push cria a copia se o app ainda nao tem a crate
-#   powershell -File scripts/sync.ps1 -Asset craft-fonts -Mode push     # asset: assets/<Asset> -> <app>/assets/<Asset>
+#   powershell -File scripts/sync.ps1 -Crate x -Mode push -Dirs C:\Dev\worktree-claude\local-sheets-tema,...
+#     # copies the source into the given app folders (worktrees) and checks; creates the copy if the app has no such crate yet
+#   powershell -File scripts/sync.ps1 -Asset craft-fonts -Mode push -Dirs ...   # asset: assets/<Asset> -> <app>/assets/<Asset>
+#   powershell -File scripts/sync.ps1 -Crate x -Mode push -MainCheckouts [-Apps a,b]
+#     # the old default: writes into the main checkouts in C:\Dev\Styx-Studios (every one that has the crate)
+# push with neither -Dirs nor -MainCheckouts refuses: the main checkouts stay clean on main.
 # push recusa quando este checkout esta atras do origin/main (da um git fetch); -Offline pula a conferencia.
 # Requer: PowerShell 5.1+, git nos repos. Rodar na raiz do repo local-libs.
 param(
@@ -19,6 +20,8 @@ param(
   [string[]]$Apps = @(),
   # Pastas de app (caminho completo) no lugar de -Apps; para worktrees e crate nova.
   [string[]]$Dirs = @(),
+  # push without -Dirs: write into the apps' main checkouts (without this switch, push refuses).
+  [switch]$MainCheckouts,
   # push sem conferir a fonte contra o origin/main (sem rede).
   [switch]$Offline
 )
@@ -40,7 +43,10 @@ $appsRoot = 'C:\Dev\Styx-Studios'   # no Arch: ~/Dev/dev-arch/Styx-Studios
 if (-not (Test-Path $src)) { throw "fonte ausente: $src" }
 # push de uma fonte atras do origin/main levaria codigo velho aos apps (PC que nao deu pull).
 . (Join-Path $PSScriptRoot 'source-current.ps1')
-if ($Mode -eq 'push') { Assert-SourceCurrent $root -Offline:$Offline }
+if ($Mode -eq 'push') {
+  Assert-ExplicitTargets $Dirs -MainCheckouts:$MainCheckouts -Script 'sync.ps1'
+  Assert-SourceCurrent $root -Offline:$Offline
+}
 
 # `powershell -File` entrega "a,b" como um texto so: separa aqui.
 $Apps = @($Apps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
