@@ -64,36 +64,74 @@ def no_comments(text):
     return re.sub(r"<!--.*?-->", "", text, flags=re.S)
 
 
+TAG = re.compile(r"""<([A-Za-z_][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>""")
+ATTR = re.compile(r"""([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def attributes(text):
+    """(element, attribute, value) of every tag of the text without comments, either quote, one regex (a `'` inside
+    "..." does not open a value), character references decoded."""
+    out = []
+    for tag in TAG.finditer(no_comments(text)):
+        for m in ATTR.finditer(tag.group(2)):
+            out.append((tag.group(1), m.group(1), charrefs(m.group(2) if m.group(2) is not None else m.group(3))))
+    return out
+
+
 def attr_values(text):
-    """Every attribute value (either quote) of the text without comments, character references decoded."""
-    text = no_comments(text)
-    return [charrefs(v) for v in re.findall(r'=\s*"([^"]*)"', text) + re.findall(r"=\s*'([^']*)'", text)]
+    return [v for _e, _a, v in attributes(text)]
 
 
-ABSOLUTE = re.compile(r"^\s*([A-Za-z]:|[\\/])")
-FORBIDDEN = ("$(env.", "<!DOCTYPE", "<!ENTITY", "<?include", "!(bindpath.")
+def defines(text):
+    return [charrefs(d).strip().strip("\"'") for d in re.findall(r"<\?define\s+\w+\s*=\s*(.*?)\s*\?>", no_comments(text), re.S)]
+
+
+# Attributes WiX 4/5 reads a file or a folder from at build time (or that name the installed file or folder), by
+# element: these get the path rules. Any element: Source, SourceFile, SourceDir, src, FileSource, Include/Exclude
+# (<Files>), Files (<Exclude>), Cabinet, Layout. Only on these elements: WixVariable/Value (WixUILicenseRtf and the
+# bitmaps), File/Name, File/ShortName, Directory/Name, Directory/ShortName. Elsewhere (Version, Text, Arguments,
+# Property/Value, RegistryValue...) a value is text: `$(var.Version).0`, `/quiet`, `D:(A;;GA;;;WD)` are fine.
+PATH_ANY = {"Source", "SourceFile", "SourceDir", "src", "FileSource", "Include", "Exclude", "Files", "Cabinet", "Layout"}
+PATH_ON = {("WixVariable", "Value"), ("File", "Name"), ("File", "ShortName"), ("Directory", "Name"), ("Directory", "ShortName")}
+FORBIDDEN = ("$(env.", "<!DOCTYPE", "<!ENTITY", "<?include", "<?foreach", "!(bindpath.")
+
+
+def path_problems(v):
+    """What is wrong with a path value: a `..` segment, an absolute path anywhere once the $(...) and !(...) are taken
+    out ($(var.E)C:\\x, D:x, \\x, \\\\srv), a variable glued to another or used as a drive, a variable that is not
+    $(var.*) or $(sys.SOURCEFILEDIR)."""
+    bad = []
+    s = re.sub(r"[$!]\([^)]*\)", "V", v)
+    if re.search(r"(^|[\\/V\s])\.\.($|[\\/\s])", s):
+        bad.append("'..' segment")
+    if re.search(r"[A-Za-z]:", s) or re.match(r"\s*[\\/]", s) or re.search(r"[\\/]{2}", s):
+        bad.append("absolute path")
+    if re.search(r"\)\s*[$!]\(|\)\s*:|^\s*[A-Za-z]\s*[$!]\(", v):
+        bad.append("variable glued to another variable or used as a drive")
+    for m in re.findall(r"([$!])\(([^)]*)\)", v):
+        if not (m[0] == "$" and (m[1].startswith("var.") or m[1] == "sys.SOURCEFILEDIR")):
+            bad.append(f"{m[0]}({m[1]}) in a path (only $(var.*) and $(sys.SOURCEFILEDIR))")
+    return bad
 
 
 def escaping_paths(text):
     r"""What would let the .wxs put a file from outside the package into the MSI (or, here, read and write outside
     the temporary folder). None of the suite's .wxs needs any of it, so all of it is refused:
-      - anywhere: $(env.*), a DTD or entity (<!DOCTYPE, <!ENTITY), <?include?> (the .wxi is not read) and
-        !(bindpath.*);
-      - in any attribute value (either quote) and any <?define?>: a `..` segment, an absolute path (C:\, \, \\, /,
-        leading spaces too), a variable glued to a dot or to another variable ($(var.D)$(var.D), .$(...), $(...).);
+      - anywhere outside comments: $(env.*), a DTD or entity (<!DOCTYPE, <!ENTITY), <?include?> (the .wxi is not
+        read), <?foreach?> and !(bindpath.*);
+      - in a path attribute (PATH_ANY, PATH_ON) and in any <?define?> value (a define can become a path):
+        path_problems; File/Directory Name with a separator;
       - a <?define?> whose value is only dots.
-    Comments do not count; numeric character references are decoded first."""
-    bad = [f"{w} (not allowed in a suite .wxs)" for w in FORBIDDEN if w.lower() in text.lower()]
+    Numeric character references are decoded first."""
     nc = no_comments(text)
-    defines = [charrefs(d).strip().strip("\"'") for d in re.findall(r"<\?define\s+\w+\s*=\s*(.*?)\s*\?>", nc, re.S)]
-    for v in attr_values(text) + defines:
-        if ".." in re.split(r"[\\/\s\"'=()]+", v):
-            bad.append(f"'..' segment: {v.strip()}")
-        if ABSOLUTE.match(v):
-            bad.append(f"absolute path: {v.strip()}")
-        if re.search(r"\)\$\(|\.\$\(|\)\.", v):
-            bad.append(f"variable glued to a dot or to another variable: {v.strip()}")
-    for d in defines:
+    bad = [f"{w} (not allowed in a suite .wxs)" for w in FORBIDDEN if w.lower() in nc.lower()]
+    for el, at, v in attributes(text):
+        if at in PATH_ANY or (el, at) in PATH_ON:
+            bad += [f"{p}: {el} {at}={v.strip()!r}" for p in path_problems(v)]
+            if at in ("Name", "ShortName") and re.search(r"[\\/]", v):
+                bad.append(f"separator in a name: {el} {at}={v.strip()!r}")
+    for d in defines(text):
+        bad += [f"{p}: <?define?> {d!r}" for p in path_problems(d)]
         if re.fullmatch(r"\.+", d):
             bad.append(f"<?define?> that is only dots: {d}")
     return sorted(set(bad))
@@ -109,7 +147,11 @@ def fail(lines):
 def inside(path):
     """The path, if it stays inside the temporary folder; otherwise the check fails (nothing is written outside)."""
     real, root = os.path.realpath(path), os.path.realpath(work)
-    if os.path.commonpath([real, root]) != root:
+    try:
+        same = os.path.commonpath([real, root]) == root
+    except ValueError:  # another drive or a UNC path: outside
+        same = False
+    if not same:
         fail([f"{path} resolves outside the temporary folder"])
     return path
 
@@ -123,9 +165,9 @@ if bad:
 # comentário. O que não está no git (gerado pelo package.ps1) fica de fora: aí o wxs usa $(var.*), que vira arquivo
 # falso abaixo.
 values = attr_values(wxs)
-wanted = {m for v in values for m in re.findall(r"\$\(sys\.SOURCEFILEDIR\)([^\"<>$]+)", v)}
-wanted |= {v for _attr, v in re.findall(r'\b(Source|SourceFile|Value)\s*=\s*"([^"$:<>]+\.\w{2,5})"', no_comments(wxs))
-           if not os.path.isabs(v)}
+paths = [v for el, at, v in attributes(wxs) if at in PATH_ANY or (el, at) in PATH_ON]
+wanted = {m for v in paths for m in re.findall(r"\$\(sys\.SOURCEFILEDIR\)([^\"<>$]+)", v)}
+wanted |= {v for v in paths if re.fullmatch(r"[^$:<>\"']+\.\w{2,5}", v) and not os.path.isabs(v)}
 for rel_inc in sorted(wanted):
     p = os.path.normpath(os.path.join(os.path.dirname(wxs_rel), rel_inc)).replace("\\", "/")
     if p.startswith("..") or os.path.isabs(p):
