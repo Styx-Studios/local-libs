@@ -10,10 +10,10 @@ for manifest in HASHES.*; do
   case $name in asset-*) dir=assets/${name#asset-} ;; *) dir=crates/$name ;; esac
   if [ ! -d "$dir" ]; then echo "::error::$manifest describes $dir, which is not here"; fail=1; continue; fi
   now=$(cd "$dir" && find . -type f | sed 's#^\./##' | while IFS= read -r f; do
-    printf '%s %s %s\n' "$f" "$(wc -c <"$f" | tr -d ' ')" "$(sha256sum "$f" | cut -c1-64 | tr a-f A-F)"
+    printf '%s %s %s\n' "$f" "$(wc -c <"$f" | tr -d ' ')" "$(sha256sum -- "$f" | cut -c1-64 | tr a-f A-F)"
   done | LC_ALL=C sort)
-  # the manifest has no final newline
-  was=$( (cat "$manifest"; echo) | tr -d '\r' | LC_ALL=C sort)
+  # the manifest has no final newline (an empty line, a final newline included, does not count)
+  was=$( (cat "$manifest"; echo) | tr -d '\r' | grep -v '^$' | LC_ALL=C sort)
   case $name in asset-*) how="-Asset ${name#asset-}" ;; *) how="-Crate $name" ;; esac
   if [ "$now" = "$was" ]; then echo "ok: $manifest"; else
     echo "::error::$manifest does not match $dir: run scripts/sync.ps1 $how -Mode hashes and commit the manifest"

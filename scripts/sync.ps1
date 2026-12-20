@@ -9,8 +9,9 @@
 # push with neither -Dirs nor -MainCheckouts refuses: the main checkouts stay clean on main.
 #   powershell -File scripts/sync.ps1 -Crate x -Mode hashes   # only rewrites HASHES.<crate> from the source (no app;
 #     # -Dirs, -Apps and -MainCheckouts refuse)
-# HASHES.<crate>: one line per file, "path size SHA256", in ordinal order (LC_ALL=C sort, as check-hashes.sh); verify
-# compares the lines as a set, so a manifest from either PowerShell (5.1 or 7) reads the same.
+# HASHES.<crate>: one line per file, "path size SHA256", in ordinal order of the UTF-16 text (the same as
+# LC_ALL=C sort for names inside the BMP). Both checkers (verify here, check-hashes.sh in the CI) compare the lines
+# as a set, so the order never fails a check, and a manifest from either PowerShell (5.1 or 7) reads the same.
 # push recusa quando este checkout esta atras do origin/main (da um git fetch); -Offline pula a conferencia.
 # Requer: PowerShell 5.1+, git nos repos. Rodar na raiz do repo local-libs.
 param(
