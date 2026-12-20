@@ -9,6 +9,8 @@
 # push with neither -Dirs nor -MainCheckouts refuses: the main checkouts stay clean on main.
 #   powershell -File scripts/sync.ps1 -Crate x -Mode hashes   # only rewrites HASHES.<crate> from the source (no app;
 #     # -Dirs, -Apps and -MainCheckouts refuse)
+# HASHES.<crate>: one line per file, "path size SHA256", in ordinal order (LC_ALL=C sort, as check-hashes.sh); verify
+# compares the lines as a set, so a manifest from either PowerShell (5.1 or 7) reads the same.
 # push recusa quando este checkout esta atras do origin/main (da um git fetch); -Offline pula a conferencia.
 # Requer: PowerShell 5.1+, git nos repos. Rodar na raiz do repo local-libs.
 param(
@@ -76,13 +78,21 @@ if ($Dirs.Count -gt 0) {
 }
 
 function Get-DirHash([string]$dir) {
-  $files = Get-ChildItem $dir -Recurse -File | Sort-Object FullName
-  $lines = foreach ($f in $files) {
+  # Ordinal sort of the lines (byte order, as LC_ALL=C sort): Sort-Object follows the culture, and PowerShell 5.1
+  # and 7 order the same files differently.
+  [string[]]$lines = @(foreach ($f in (Get-ChildItem $dir -Recurse -File)) {
     $rel = $f.FullName.Substring($dir.Length + 1).Replace('\', '/')
     $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
     "$rel $($f.Length) $h"
-  }
+  })
+  [Array]::Sort($lines, [System.StringComparer]::Ordinal)
   ($lines -join "`n")
+}
+function Test-SameLines([string]$a, [string]$b) {
+  # The same set of lines, whatever the order (a manifest written by an older sync.ps1 is in culture order).
+  $x = @($a -split "`r?`n" | Where-Object { $_ }); $y = @($b -split "`r?`n" | Where-Object { $_ })
+  [Array]::Sort($x, [System.StringComparer]::Ordinal); [Array]::Sort($y, [System.StringComparer]::Ordinal)
+  ($x -join "`n") -ceq ($y -join "`n")
 }
 
 $srcHash = Get-DirHash $src
@@ -96,7 +106,7 @@ if ($Mode -in 'push', 'hashes') {
   [System.IO.File]::WriteAllText($manifestPath, $srcHash, (New-Object System.Text.UTF8Encoding($false)))
   if ($Mode -eq 'hashes') { Write-Host "$manifestName rewritten from the source; no app touched."; exit 0 }
 } elseif (Test-Path $manifestPath) {
-  if ((Get-DirHash $src) -ne [System.IO.File]::ReadAllText($manifestPath)) {
+  if (-not (Test-SameLines $srcHash ([System.IO.File]::ReadAllText($manifestPath)))) {
     throw "DRIFT: $Crate diverge do $manifestName commitado - rode -Mode hashes (so o manifesto) ou -Mode push -Dirs <worktrees> para regenerar (e explique no commit por que a fonte mudou)."
   }
 }
