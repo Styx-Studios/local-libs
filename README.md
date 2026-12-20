@@ -9,13 +9,15 @@ and this repository is the **source of truth** that the sync script replicates a
 - **Source:** `crates/<crate>` here.
 - **Copies:** `libs/craft-libs/crates/<crate>` in each app.
 - **Sync:** `powershell -File scripts/sync.ps1 -Mode verify` compares the source with the apps by directory
-  hash; `-Mode push` copies and compares. The committed `HASHES.<crate>` declares the canonical state: a
-  source that differs from its manifest without an explicit push fails the verify. A worktree, or a crate
-  new to an app: `-Dirs <app folder>` (the push creates the copy).
+  hash; `-Mode push -Dirs <app worktree>[,...]` copies into those folders and compares (a crate new to an
+  app: the push creates the copy). Without `-Dirs` a push refuses: the apps' main checkouts stay clean on
+  `main`, and `-MainCheckouts` writes there anyway (the old default). The committed `HASHES.<crate>`
+  declares the canonical state: a source that differs from its manifest fails the verify;
+  `-Mode hashes` rewrites only the manifest (no app is touched).
 - **Icons of the update dialog:** `crates/update/assets/icons/*.png` (128 px) mirror each app's
   `hicolor/128x128`. An app's icon changed → `powershell -File scripts/sync-icons.ps1 -Mode pull` (copies
   only the ones that differ; `-Mode check`, the default, only compares and exits 1 on a difference;
-  `-AppsRoot` for the Arch) → `sync.ps1 -Mode push` to replicate the crate to the apps. The PNG → app →
+  `-AppsRoot` for the Arch) → `sync.ps1 -Mode push -Dirs <app worktrees>` to replicate the crate to the apps. The PNG → app →
   source table is at the top of the script.
 - **MSI installer:** `python -I scripts/wix-check.py <app> <ref> <wxs> <package.ps1>` compiles the `.wxs`
   with fake binaries (seconds, no release build). Run it before merging any change to `packaging/windows`.
@@ -78,8 +80,9 @@ README and licenses, which a push carries along (the guard does not compare them
   An app that has one of those `libs/<lib>` and a source without `vendor/<lib>` is an error too.
 - **Which source the guard reads:** on the app's `main`, this repository's `main`. On any other branch,
   this repository's branch **of the same name** when it exists, else `main`.
-- **Push to the apps:** `powershell -ExecutionPolicy Bypass -File scripts/vendor.ps1 -Lib egui -Mode push`
-  (every app and the template; `-Dirs <app folder>` for a worktree). `-Mode verify` only compares.
+- **Push to the apps:** `powershell -ExecutionPolicy Bypass -File scripts/vendor.ps1 -Lib egui -Mode push -Dirs <app and template worktrees>`
+  (without `-Dirs` it refuses; `-MainCheckouts` pushes to the main checkout of every app and of the
+  template, the old default). `-Mode verify` only compares.
 - **Changing the fork** (new patch, rebase on the upstream): give the change one branch name, say
   `claude/egui-next`, here and in the pilot app. Do it in the pilot app, then
   `vendor.ps1 -Lib egui -Mode pull -From <pilot app folder>` and commit `vendor/egui` on that branch here:
@@ -89,7 +92,7 @@ README and licenses, which a push carries along (the guard does not compare them
 
 ## Change flow
 
-1. Edit **here** and run `sync.ps1 -Mode push`. Push modes of `sync.ps1` and `vendor.ps1` (and the pull of
+1. Edit **here** and run `sync.ps1 -Mode push -Dirs <app worktrees>`. Push modes of `sync.ps1` and `vendor.ps1` (and the pull of
    `vendor.ps1`) refuse a checkout that is behind `origin/main`, so a machine that has not pulled cannot
    spread old code; `-Offline` skips the check.
 2. Commit this repository (`crates/` + `HASHES.<crate>` together) and push.
