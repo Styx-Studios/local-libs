@@ -88,10 +88,11 @@ def defines(text):
 
 # Attributes WiX 4/5 reads a file or a folder from at build time (or that name the installed file or folder), by
 # element: these get the path rules. Any element: Source, SourceFile, SourceDir, src, FileSource, Include/Exclude
-# (<Files>), Files (<Exclude>), Cabinet, Layout. Only on these elements: WixVariable/Value (WixUILicenseRtf and the
+# (<Files>), Files (<Exclude>), Cabinet, Layout, ScriptSourceFile. Only on these elements: WixVariable/Value (WixUILicenseRtf and the
 # bitmaps), File/Name, File/ShortName, Directory/Name, Directory/ShortName. Elsewhere (Version, Text, Arguments,
 # Property/Value, RegistryValue...) a value is text: `$(var.Version).0`, `/quiet`, `D:(A;;GA;;;WD)` are fine.
-PATH_ANY = {"Source", "SourceFile", "SourceDir", "src", "FileSource", "Include", "Exclude", "Files", "Cabinet", "Layout"}
+PATH_ANY = {"Source", "SourceFile", "SourceDir", "src", "FileSource", "Include", "Exclude", "Files", "Cabinet", "Layout",
+            "ScriptSourceFile"}
 PATH_ON = {("WixVariable", "Value"), ("File", "Name"), ("File", "ShortName"), ("Directory", "Name"), ("Directory", "ShortName")}
 FORBIDDEN = ("$(env.", "<!DOCTYPE", "<!ENTITY", "<?include", "<?foreach", "!(bindpath.")
 
@@ -123,8 +124,11 @@ def escaping_paths(text):
         path_problems; File/Directory Name with a separator;
       - a <?define?> whose value is only dots.
     Numeric character references are decoded first."""
+    # A comment opened inside <?...?> or CDATA would make no_comments swallow real elements: refused, not parsed.
+    bad = [f"'<!--' inside {what}: {m.group(0)[:60]!r}" for what, rx in (("<?...?>", r"<\?.*?\?>"), ("CDATA", r"<!\[CDATA\[.*?\]\]>"))
+           for m in re.finditer(rx, text, re.S) if "<!--" in m.group(0)]
     nc = no_comments(text)
-    bad = [f"{w} (not allowed in a suite .wxs)" for w in FORBIDDEN if w.lower() in nc.lower()]
+    bad += [f"{w} (not allowed in a suite .wxs)" for w in FORBIDDEN if w.lower() in nc.lower()]
     for el, at, v in attributes(text):
         if at in PATH_ANY or (el, at) in PATH_ON:
             bad += [f"{p}: {el} {at}={v.strip()!r}" for p in path_problems(v)]
