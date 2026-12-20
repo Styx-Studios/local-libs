@@ -7,7 +7,8 @@
 #   powershell -File scripts/sync.ps1 -Crate x -Mode push -MainCheckouts [-Apps a,b]
 #     # the old default: writes into the main checkouts in C:\Dev\Styx-Studios (every one that has the crate)
 # push with neither -Dirs nor -MainCheckouts refuses: the main checkouts stay clean on main.
-#   powershell -File scripts/sync.ps1 -Crate x -Mode hashes   # only rewrites HASHES.<crate> from the source (no app)
+#   powershell -File scripts/sync.ps1 -Crate x -Mode hashes   # only rewrites HASHES.<crate> from the source (no app;
+#     # -Dirs, -Apps and -MainCheckouts refuse)
 # push recusa quando este checkout esta atras do origin/main (da um git fetch); -Offline pula a conferencia.
 # Requer: PowerShell 5.1+, git nos repos. Rodar na raiz do repo local-libs.
 param(
@@ -29,6 +30,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+# The name becomes a path (crates\<Crate>, HASHES.<Crate>, the apps' copy): a plain folder name of the source only.
+foreach ($n in @(@('-Crate', $Crate, 'crates'), @('-Asset', $Asset, 'assets'))) {
+  if ($n[0] -eq '-Asset' -and -not $Asset) { continue }
+  if ($n[0] -eq '-Crate' -and $Asset) { continue }
+  if ($n[1] -cnotmatch '^[a-z0-9][a-z0-9-]*$' -or -not (Test-Path -PathType Container (Join-Path $root "$($n[2])\$($n[1])"))) {
+    throw "$($n[0]) '$($n[1])': not a folder of $($n[2])\ (a name like ai-ui). Nothing was written."
+  }
+}
+if ($Mode -eq 'hashes' -and ($Dirs.Count -gt 0 -or $Apps.Count -gt 0 -or $MainCheckouts)) {
+  throw '-Mode hashes rewrites only the manifest of the source: -Dirs, -Apps and -MainCheckouts do not go with it. Nothing was written.'
+}
 if ($Asset) {
   $src = Join-Path $root "assets\$Asset"
   $appRel = "assets\$Asset"
@@ -45,6 +57,9 @@ if (-not (Test-Path $src)) { throw "fonte ausente: $src" }
 # push de uma fonte atras do origin/main levaria codigo velho aos apps (PC que nao deu pull).
 . (Join-Path $PSScriptRoot 'source-current.ps1')
 $Dirs = @(Split-List $Dirs)
+foreach ($d in $Dirs) {
+  if (-not (Test-Path -PathType Container $d)) { throw "-Dirs: $d is not a folder. Nothing was copied." }
+}
 if ($Mode -eq 'push') {
   Assert-ExplicitTargets $Dirs -MainCheckouts:$MainCheckouts -Script 'sync.ps1'
   Assert-SourceCurrent $root -Offline:$Offline
@@ -72,6 +87,7 @@ function Get-DirHash([string]$dir) {
 
 $srcHash = Get-DirHash $src
 $srcCount = (Get-ChildItem $src -Recurse -File).Count
+if ($srcCount -eq 0) { throw "$src has no file: nothing to mirror (wrong -Crate/-Asset?). Nothing was written." }
 Write-Host "fonte ($Crate): $srcCount arquivos"
 
 # 1. manifest no repo (fonte de verdade declarada)
