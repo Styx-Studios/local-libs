@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check-hashes.sh - every HASHES.<crate> and HASHES.asset-<asset> matches the files it describes
 # (crates/<crate>, assets/<asset>). The manifests are written by `sync.ps1 -Mode hashes` (or a push); a source edited
-# without it would reach the apps unannounced. Lines are compared as a set: the order is PowerShell's.
+# without it would reach the apps unannounced. Lines are compared as a set (sync.ps1 writes them in this same ordinal order).
 set -u
 cd "$(dirname "$0")/.."
 fail=0
