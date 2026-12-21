@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::super::connect::filter_candidates;
-use super::super::{AuthLimits, TokenSource, authenticate_first, connect_first, loopback_candidates};
+use super::super::connect::{Dial, authenticate_first, authenticated_connection, filter_candidates};
+use super::super::{AuthLimits, TokenSource, connect_first, loopback_candidates};
 use super::gate::serve_on;
 use super::test_token;
 use crate::remote::Remote;
@@ -38,7 +38,8 @@ fn a_host_name_is_only_tried_on_its_ipv4_loopback_addresses() {
     assert_eq!(filter_candidates(true, [addr("[::1]:7")]), vec![addr("[::1]:7")], "the IPv6 literal the user wrote");
     assert_eq!(loopback_candidates("[::1]:7").unwrap(), vec![addr("[::1]:7")]);
     assert_eq!(loopback_candidates("127.0.0.1:7").unwrap(), vec![addr("127.0.0.1:7")]);
-    assert!(loopback_candidates("localhost:7").unwrap().iter().all(SocketAddr::is_ipv4));
+    let named = loopback_candidates("localhost:7").expect("this test needs `localhost` to resolve to 127.0.0.1");
+    assert!(named.iter().all(SocketAddr::is_ipv4), "{named:?}");
 }
 
 #[test]
@@ -100,7 +101,31 @@ fn localhost_never_hands_the_token_to_a_listener_on_ipv6_loopback_where_one_can_
     }
     let (_at, _gate, outcomes) = serve_on(app, token.clone(), AuthLimits::default());
     let mut remote = Remote::lazy_authenticated(&format!("localhost:{port}"), TokenSource::Fixed(token));
-    assert_eq!(remote.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
+    let reply = remote.call("doc.inspect", json!({}));
+    assert_eq!(reply, Ok(json!("doc.inspect")), "this test needs `localhost` to resolve to 127.0.0.1");
     assert_eq!(outcomes.recv_timeout(Duration::from_secs(5)).unwrap(), "ok");
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the listener on [::1] got a connection");
+}
+
+/// The invariant of the client's connection, on real sockets: the handshake is not part of the
+/// connection attempt, so a refused token never moves on to the next address.
+#[test]
+fn a_refused_token_on_the_first_address_never_reaches_the_second() {
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    second.set_nonblocking(true).unwrap();
+    let addrs = vec![first.local_addr().unwrap(), second.local_addr().unwrap()];
+    std::thread::spawn(move || {
+        let (s, _) = first.accept().unwrap();
+        let mut line = String::new();
+        let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+        let mut s = s;
+        let _ = std::io::Write::write_all(&mut s, b"{\"ok\":false,\"error\":\"authentication required\"}\n");
+    });
+    let dial = Dial { connect_timeout: Duration::from_secs(1), handshake_timeout: Duration::from_secs(5), reply_timeout: Duration::from_secs(5) };
+
+    let e = authenticated_connection("two", addrs, &test_token(), dial).unwrap_err();
+
+    assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+    assert_eq!(second.accept().map(|_| ()).unwrap_err().kind(), ErrorKind::WouldBlock, "the second address got a connection");
 }

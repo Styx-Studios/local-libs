@@ -122,3 +122,34 @@ fn a_client_with_no_token_to_find_sends_nothing() {
     assert!(e.contains("no control token") && e.contains("nothing was sent"), "{e}");
     assert!(outcomes.try_recv().is_err(), "never connected");
 }
+
+/// Set by the test below for the copy of itself it starts with the variable set.
+const CHILD: &str = "CRAFT_MCP_CONTROL_AUTH_TEST_CHILD";
+
+/// The process's own environment can only be changed with `unsafe`, so the test runs itself again
+/// with `LOCALTEST_CONTROL_TOKEN` set, and the copy checks that `files_only` ignores it.
+#[test]
+fn files_only_never_reads_the_variable() {
+    let from_env = std::env::var("LOCALTEST_CONTROL_TOKEN").ok();
+    if std::env::var_os(CHILD).is_some() {
+        let tmp = TempDir::new("files-only");
+        let dir = TokenDir::at(tmp.path());
+        let by_port = test_token();
+        std::fs::write(dir.file_for_port(9), by_port.as_str()).unwrap();
+        let env_token = from_env.expect("the parent set the variable");
+        let read_env = TokenSource::Lookup(Lookup::for_app(&name()).with_dir(Some(dir.clone()))).token_for_port(9).unwrap();
+        assert_eq!(read_env.as_str(), env_token, "for_app reads the variable (the copy is set up right)");
+        let files_only = TokenSource::Lookup(Lookup::files_only(&name(), Some(dir))).token_for_port(9).unwrap();
+        assert_eq!(files_only, by_port);
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args(["--exact", "control_auth::tests::client::files_only_never_reads_the_variable", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env("LOCALTEST_CONTROL_TOKEN", test_token().as_str())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}

@@ -54,8 +54,13 @@ impl TokenDir {
     /// readable by the user only (0600), never reused. A folder or leftover that is a link is
     /// refused, and nothing is written.
     pub fn write_for(&self, listener: &TcpListener, token: &Token) -> std::io::Result<PathBuf> {
+        self.write_at(listener.local_addr()?, token)
+    }
+
+    /// [`TokenDir::write_for`] for a listener bound at `at` (tests: an address no listener has).
+    pub(crate) fn write_at(&self, at: SocketAddr, token: &Token) -> std::io::Result<PathBuf> {
         use std::io::Write;
-        let port = loopback_port(listener.local_addr()?)?;
+        let port = loopback_port(at)?;
         refuse_link(&self.0)?;
         std::fs::create_dir_all(&self.0)?;
         refuse_link(&self.0)?;
@@ -121,11 +126,14 @@ pub(crate) fn read_token_file(path: &Path) -> std::io::Result<Token> {
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
     }
-    let mut text = String::new();
-    std::fs::File::open(path)?.take(MAX_TOKEN_FILE + 1).read_to_string(&mut text)?;
-    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_TOKEN_FILE {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_TOKEN_FILE + 1).read_to_end(&mut bytes)?;
+    // The size first: a large file cut in the middle of a character is too large, not bad text.
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_TOKEN_FILE {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is too large for a control token", path.display())));
     }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is not valid UTF-8", path.display())))?;
     Token::parse(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
 }
 

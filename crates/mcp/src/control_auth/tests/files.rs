@@ -208,6 +208,9 @@ fn a_token_file_that_is_too_large_or_not_a_file_is_refused() {
     let dir = TokenDir::at(tmp.path());
     std::fs::write(dir.file_for_port(1), format!("{}{}", test_token().as_str(), " ".repeat(600))).unwrap();
     assert!(dir.read_port(1).is_err(), "too large");
+    std::fs::write(dir.file_for_port(3), "é".repeat(400)).unwrap();
+    let e = dir.read_port(3).unwrap_err();
+    assert!(e.to_string().contains("too large"), "{e}");
     std::fs::create_dir_all(dir.file_for_port(2)).unwrap();
     assert!(dir.read_port(2).is_err(), "a folder");
 }

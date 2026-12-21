@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::super::{AuthLimits, Gate, REFUSED, auth_line};
+use super::super::{AuthLimits, Gate, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE, REFUSED, auth_line};
 use super::gate::serve;
 use super::test_token;
 
@@ -64,6 +64,10 @@ fn a_request_sent_with_a_wrong_token_still_lets_the_peer_read_the_refusal() {
     // Enough after the token that a close without draining resets the connection.
     let both = format!("{}\n{}\n", auth_line(1, &test_token()), json!({"id": 2, "method": "file.save", "params": {"pad": "x".repeat(32 << 10)}}));
     s.write_all(both.as_bytes()).unwrap();
+    // Read only once the server has closed: a close that skipped the drain has reset the
+    // connection by then, and the refusal waiting here is discarded with it (seen on Windows; on
+    // Linux a reset may leave received bytes readable, so there the test can't tell the two).
+    std::thread::sleep(Duration::from_millis(400));
     let mut all = Vec::new();
     let read = s.read_to_end(&mut all);
     let text = String::from_utf8_lossy(&all);
@@ -114,4 +118,13 @@ fn the_defaults_are_those_of_the_apps() {
     let d = AuthLimits::default();
     assert_eq!((d.timeout, d.max_pending, d.refused_grace), (Duration::from_secs(10), 16, Duration::from_millis(250)));
     assert_eq!((d.idle_timeout, d.write_timeout), (Some(Duration::from_secs(600)), Some(Duration::from_secs(30))));
+}
+
+#[test]
+fn a_huge_deadline_or_grace_is_lowered_to_the_maximum_and_the_right_token_still_gets_in() {
+    let limits = AuthLimits { timeout: Duration::MAX, refused_grace: Duration::MAX, ..AuthLimits::default() };
+    let gate = Gate::with_limits(test_token(), limits);
+    assert_eq!((gate.limits().timeout, gate.limits().refused_grace), (MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE));
+    let (reader, _writer) = handshake_with(limits);
+    assert_eq!(reader.get_ref().read_timeout().unwrap(), Some(Duration::from_secs(600)));
 }

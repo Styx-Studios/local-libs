@@ -85,26 +85,34 @@ before anything it sent runs. This is the wire format Local Sheets and Local Sli
   (0700, file 0600), file `control-<port>.token`. The port is the one the listener really has, so
   `--control 0` writes a file the client finds; a listener that is not on loopback is refused. A
   folder or file that is a link (a junction too) is refused for writing and reading; a leftover
-  file is replaced, never reused. A chosen token writes no file. Keep the `ServerToken` as long as
-  the listener: dropping it removes its file, unless another instance has since rewritten it.
+  file is replaced, never reused. A chosen token writes no file.
+- **The file's life**: the app keeps the `ServerToken` in its own state, which the main thread
+  drops on the way out, and gives the `Gate` a clone of the token. Dropping it removes the file,
+  unless another instance has since rewritten it. A destructor never runs in a thread that never
+  ends (the accept loop), nor when the process is killed or leaves by `std::process::exit`: there
+  the file stays until the next server on the same port replaces it, and an exit path that skips
+  destructors calls `ServerToken::remove_file` first.
 - **Waiting connections** have a pool of their own (`AuthLimits::max_pending`, 16): past it a new
   connection is answered `{"ok":false,"error":"busy: too many connections waiting to authenticate"}`
   and closed. They never take a place of the app's own connection limit, and none holds a thread
-  past `AuthLimits::timeout` (a total, not per read). An authenticated connection is handed over
+  past `AuthLimits::timeout` (a total, not per read; at most `MAX_AUTH_TIMEOUT`, one hour). An authenticated connection is handed over
   with `idle_timeout` (600 s) as its read timeout, set on `reader.get_ref()` (on Windows a timeout
   set on the other handle of a `try_clone` pair does not apply to the reader), and
   `write_timeout` (30 s).
 - **The app still owns** its line limit after the token, its limit of authenticated connections,
   and its request loop.
-- **The client** (`TokenSource::for_app`) reads the file the user named, else the variable, else
-  the file for the port, again at every reconnection. The token is only sent to loopback, and a
+- **The client** (`TokenSource::for_app`) reads the file the user named, else the variable (read
+  once, when the source is made), else the file for the port (read again at every reconnection,
+  so a restarted app's new token is found). The token is only sent to loopback, and a
   host name (`localhost`) only to its IPv4 loopback addresses: the apps listen on `127.0.0.1`,
   and anything on the machine may listen on `[::1]` at the same port (`[::1]` is tried when
   written as such). A failed connection moves on to the next address; the token is written on the
   first connection made and nowhere else.
-- **Tests of an app** use `ServerToken::establish_with` and `TokenSource::Lookup(...with_dir(...))`
-  with `TokenDir::at` on a temporary folder: `TokenDir::for_user` reads `USERPROFILE`/`HOME`, the
-  user's real ones (the suite's window-test script does not change `USERPROFILE`).
+- **Tests of an app** use `ServerToken::establish_with` and
+  `TokenSource::Lookup(Lookup::files_only(&name, Some(dir)))` with `TokenDir::at` on a temporary
+  folder: `TokenDir::for_user` reads `USERPROFILE`/`HOME`, the user's real ones (the suite's
+  window-test script does not change `USERPROFILE`), and `Lookup::for_app` reads the machine's
+  `<APP>_CONTROL_TOKEN`.
 
 The server, in the app (one thread per admitted connection; the app keeps its own limit for
 authenticated ones):
@@ -115,13 +123,14 @@ use craft_mcp::control_auth::{ChannelName, Gate, ServerToken, take_token_flag};
 let (flag, args) = take_token_flag(std::env::args().skip(1).collect())?;
 let name = ChannelName::new("localsheets")?;
 let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
-let token = ServerToken::establish(&name, &listener, flag)?; // keep it while the listener lives
+// Kept in the app's state (here: `main`'s), dropped by the main thread on the way out, which
+// removes the file. Not moved into the accept thread: that thread never ends.
+let token = ServerToken::establish(&name, &listener, flag)?;
 if let Some(file) = token.file() {
     eprintln!("localsheets: control token in {}", file.display()); // never the token itself
 }
 let gate = Gate::new(token.token().clone());
 std::thread::spawn(move || {
-    let _token = token; // its file goes when this thread does
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             // Out of sockets or handles: wait instead of spinning on the error.
@@ -136,6 +145,8 @@ std::thread::spawn(move || {
         });
     }
 });
+run_the_app(); // returns when the window closes; then `token` is dropped and its file goes
+// An exit path that skips destructors (`std::process::exit`) calls `token.remove_file()` first.
 ```
 
 The client (`mcp --connect PORT`, a CLI):

@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::net::TcpListener;
 
+use super::super::token_file::loopback_port;
 use super::super::{ChannelName, ServerToken, TokenDir};
 use super::{TempDir, test_token};
 
@@ -79,4 +80,44 @@ fn with_nothing_chosen_the_token_is_generated_into_the_user_folder_it_is_given()
     assert!(dir.path().starts_with(tmp.path()));
     assert_eq!(server.file(), Some(dir.file_for_port(port).as_path()));
     assert_eq!(&dir.read_port(port).unwrap(), server.token());
+}
+
+#[test]
+fn remove_file_takes_the_file_away_on_an_exit_path_without_a_drop() {
+    let tmp = TempDir::new("remove-file");
+    let dir = TokenDir::at(tmp.path().join("localtest"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = ServerToken::establish_with(&listener, None, Some(&dir)).unwrap();
+    let file = server.file().unwrap().to_path_buf();
+    server.remove_file();
+    assert!(!file.exists());
+    std::mem::forget(server); // as `std::process::exit` would: no destructor
+}
+
+#[test]
+fn remove_file_leaves_a_file_another_instance_rewrote() {
+    let tmp = TempDir::new("remove-file-other");
+    let dir = TokenDir::at(tmp.path().join("localtest"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = ServerToken::establish_with(&listener, None, Some(&dir)).unwrap();
+    let newer = test_token();
+    dir.write_for(&listener, &newer).unwrap();
+    server.remove_file();
+    assert_eq!(dir.read_port(listener.local_addr().unwrap().port()).unwrap(), newer);
+}
+
+/// A listener on every interface is not opened here (it may ask the firewall); the address alone
+/// goes through the same path.
+#[test]
+fn a_listener_off_loopback_gets_no_token_chosen_or_generated() {
+    let tmp = TempDir::new("off-loopback");
+    let dir = TokenDir::at(tmp.path().join("localtest"));
+    for at in ["0.0.0.0:7979", "192.0.2.1:7979", "[::]:7979"] {
+        let at = at.parse().unwrap();
+        assert!(loopback_port(at).is_err());
+        assert!(ServerToken::establish_at(at, Some(test_token()), Some(&dir)).is_err(), "chosen, {at}");
+        assert!(ServerToken::establish_at(at, None, Some(&dir)).is_err(), "generated, {at}");
+        assert!(dir.write_at(at, &test_token()).is_err(), "write_at, {at}");
+    }
+    assert!(!dir.path().exists(), "nothing written");
 }

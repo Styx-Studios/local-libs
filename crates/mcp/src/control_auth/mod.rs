@@ -36,10 +36,10 @@ use serde_json::{Value, json};
 
 pub(crate) use client::ClientAuth;
 pub use client::{Lookup, TokenSource};
-pub(crate) use connect::{authenticate_first, client_handshake};
+pub(crate) use connect::{Dial, authenticated_connection};
 pub use connect::{connect_first, loopback_candidates};
 pub use flag::{TOKEN_FLAG, take_token_flag};
-pub use gate::{Admitted, AuthLimits, Authenticated, Gate, HandshakeError};
+pub use gate::{Admitted, AuthLimits, Authenticated, Gate, HandshakeError, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
 pub use server_token::ServerToken;
 pub use token_file::TokenDir;
 
