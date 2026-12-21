@@ -74,25 +74,37 @@ line that is not JSON, another method, more than 4096 bytes before the newline, 
 within 10 s) gets `{"ok":false,"error":"authentication required"}` and the connection is closed
 before anything it sent runs. This is the wire format Local Sheets and Local Slides already speak.
 
-- **The token** (`Token`) has at least 16 characters and no control characters; a generated one is
+- **The token** (`Token`) has at least 16 bytes and no control characters; a generated one is
   256 random bits from the operating system (`getrandom`), as 64 hex characters. `Debug` never
-  shows it. Comparison is constant-time.
+  shows it (nor does that of `TokenSource`), and `==` compares in constant time.
 - **Where it comes from** (`ServerToken::establish`): `--control-token VALUE` (`take_token_flag`:
-  a missing value, a value starting with `--`, a short one or the flag twice is an error), else
-  the app's variable (`<APP>_CONTROL_TOKEN`, from `ChannelName`), else a generated one written to
-  the user's folder: `%USERPROFILE%\.<app>` on Windows, `$XDG_RUNTIME_DIR/<app>` or
-  `~/.cache/<app>` elsewhere (0700, file 0600), file `control-<port>.token`. The port is the one
-  the listener really has, so `--control 0` writes a file the client finds. A folder or leftover
-  file that is a link is refused; a leftover file is replaced, never reused. A chosen token
-  writes no file.
+  a missing value, a value starting with `--`, a short one or the flag twice is an error, and
+  the message never repeats the value), else the app's variable (`<APP>_CONTROL_TOKEN`, from
+  `ChannelName`; an invalid one is an error), else a generated one written to the user's folder:
+  `%USERPROFILE%\.<app>` on Windows, `$XDG_RUNTIME_DIR/<app>` or `~/.cache/<app>` elsewhere
+  (0700, file 0600), file `control-<port>.token`. The port is the one the listener really has, so
+  `--control 0` writes a file the client finds; a listener that is not on loopback is refused. A
+  folder or file that is a link (a junction too) is refused for writing and reading; a leftover
+  file is replaced, never reused. A chosen token writes no file. Keep the `ServerToken` as long as
+  the listener: dropping it removes its file, unless another instance has since rewritten it.
 - **Waiting connections** have a pool of their own (`AuthLimits::max_pending`, 16): past it a new
   connection is answered `{"ok":false,"error":"busy: too many connections waiting to authenticate"}`
   and closed. They never take a place of the app's own connection limit, and none holds a thread
-  past `AuthLimits::timeout`.
+  past `AuthLimits::timeout` (a total, not per read). An authenticated connection is handed over
+  with `idle_timeout` (600 s) as its read timeout, set on `reader.get_ref()` (on Windows a timeout
+  set on the other handle of a `try_clone` pair does not apply to the reader), and
+  `write_timeout` (30 s).
+- **The app still owns** its line limit after the token, its limit of authenticated connections,
+  and its request loop.
 - **The client** (`TokenSource::for_app`) reads the file the user named, else the variable, else
-  the file for the port, again at every reconnection. The token is only sent to loopback
-  addresses (checked on each resolved address); when a name resolves to several, a failed
-  connection or handshake moves on to the next.
+  the file for the port, again at every reconnection. The token is only sent to loopback, and a
+  host name (`localhost`) only to its IPv4 loopback addresses: the apps listen on `127.0.0.1`,
+  and anything on the machine may listen on `[::1]` at the same port (`[::1]` is tried when
+  written as such). A failed connection moves on to the next address; the token is written on the
+  first connection made and nowhere else.
+- **Tests of an app** use `ServerToken::establish_with` and `TokenSource::Lookup(...with_dir(...))`
+  with `TokenDir::at` on a temporary folder: `TokenDir::for_user` reads `USERPROFILE`/`HOME`, the
+  user's real ones (the suite's window-test script does not change `USERPROFILE`).
 
 The server, in the app (one thread per admitted connection; the app keeps its own limit for
 authenticated ones):
@@ -103,18 +115,24 @@ use craft_mcp::control_auth::{ChannelName, Gate, ServerToken, take_token_flag};
 let (flag, args) = take_token_flag(std::env::args().skip(1).collect())?;
 let name = ChannelName::new("localsheets")?;
 let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
-let token = ServerToken::establish(&name, &listener, flag)?;
+let token = ServerToken::establish(&name, &listener, flag)?; // keep it while the listener lives
 if let Some(file) = token.file() {
     eprintln!("localsheets: control token in {}", file.display()); // never the token itself
 }
-let gate = Gate::new(token.into_token());
+let gate = Gate::new(token.token().clone());
 std::thread::spawn(move || {
-    for stream in listener.incoming().flatten() {
+    let _token = token; // its file goes when this thread does
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            // Out of sockets or handles: wait instead of spinning on the error.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        };
         let Some(admitted) = gate.admit(stream) else { continue }; // answered `busy`
         std::thread::spawn(move || {
             let Ok(conn) = admitted.handshake() else { return }; // refused and closed
             let (reader, writer) = conn.into_parts();
-            serve_requests(reader, writer); // the app's own loop
+            serve_requests(reader, writer); // the app's own loop and limits
         });
     }
 });

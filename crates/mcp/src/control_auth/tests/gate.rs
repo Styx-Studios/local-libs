@@ -96,10 +96,11 @@ fn the_right_token_opens_the_channel_even_with_a_request_in_the_same_write() {
 
 #[test]
 fn a_wrong_token_is_refused_and_closed() {
-    let (addr, _gate, outcomes) = serve(test_token(), AuthLimits::default());
+    let (addr, gate, outcomes) = serve(test_token(), AuthLimits::default());
     let answer = refused_by(addr, format!("{}\n", auth_line(1, &test_token())).as_bytes());
     assert_eq!(answer, json!({"ok": false, "error": REFUSED}));
     assert_eq!(outcomes.recv_timeout(PATIENCE).unwrap(), "refused");
+    assert_eq!(gate.pending(), 0, "the place is given back");
 }
 
 #[test]
@@ -121,11 +122,12 @@ fn a_first_line_that_is_not_json_is_refused_and_closed() {
 #[test]
 fn a_first_line_too_long_is_refused_without_waiting_for_the_timeout() {
     let limits = AuthLimits { timeout: Duration::from_secs(60), ..AuthLimits::default() };
-    let (addr, _gate, outcomes) = serve(test_token(), limits);
+    let (addr, gate, outcomes) = serve(test_token(), limits);
     let started = Instant::now();
     let answer = refused_by(addr, &vec![b'a'; MAX_AUTH_LINE + 10]);
     assert_eq!(answer, json!({"ok": false, "error": REFUSED}));
     assert_eq!(outcomes.recv_timeout(PATIENCE).unwrap(), "too long");
+    assert_eq!(gate.pending(), 0, "the place is given back");
     assert!(started.elapsed() < PATIENCE);
 }
 

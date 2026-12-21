@@ -1,7 +1,8 @@
 //! The server's token and the per-port file clients read it from.
 
 use std::ffi::OsString;
-use std::net::TcpListener;
+use std::io::Read;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use super::{ChannelName, Token};
@@ -54,15 +55,15 @@ impl TokenDir {
     /// refused, and nothing is written.
     pub fn write_for(&self, listener: &TcpListener, token: &Token) -> std::io::Result<PathBuf> {
         use std::io::Write;
-        let port = listener.local_addr()?.port();
-        if port == 0 {
-            return Err(std::io::Error::other("the control listener has no port"));
-        }
+        let port = loopback_port(listener.local_addr()?)?;
         refuse_link(&self.0)?;
         std::fs::create_dir_all(&self.0)?;
+        refuse_link(&self.0)?;
         if !std::fs::symlink_metadata(&self.0)?.is_dir() {
             return Err(std::io::Error::other(format!("{} is not a folder", self.0.display())));
         }
+        // Only the folder's owner (or root) may change its mode, so this also refuses a folder
+        // that someone else made first.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -91,80 +92,45 @@ impl TokenDir {
         Ok(path)
     }
 
-    /// The token the app wrote for `port`. A file that is a link is refused.
+    /// The token the app wrote for `port`. A folder or file that is a link, or a file that is
+    /// not a regular one, is refused.
     pub fn read_port(&self, port: u16) -> std::io::Result<Token> {
+        refuse_link(&self.0)?;
         read_token_file(&self.file_for_port(port))
     }
 }
 
-/// The token a control server requires, and the file it was written to, if any.
-#[derive(Debug)]
-pub struct ServerToken {
-    token: Token,
-    file: Option<PathBuf>,
+/// Longest token file read, in bytes: a token is a line, and nothing larger is buffered.
+const MAX_TOKEN_FILE: u64 = 512;
+
+/// The port of a listener the control token may be written for: a loopback one, with a port.
+pub(crate) fn loopback_port(at: SocketAddr) -> std::io::Result<u16> {
+    if !at.ip().is_loopback() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the control channel listens on loopback only, not {}", at.ip())));
+    }
+    if at.port() == 0 {
+        return Err(std::io::Error::other("the control listener has no port"));
+    }
+    Ok(at.port())
 }
 
-impl ServerToken {
-    /// The token for the server on `listener`: `flag` (from [`super::take_token_flag`]) if given,
-    /// else the app's environment variable ([`ChannelName::env_var`]), else a generated one written
-    /// to the user's [`TokenDir`] under the listener's real port. A chosen token writes no file.
-    /// An environment variable that holds an invalid token is an error, not a fallback.
-    pub fn establish(name: &ChannelName, listener: &TcpListener, flag: Option<Token>) -> std::io::Result<Self> {
-        let chosen = match flag {
-            Some(token) => Some(token),
-            None => env_token(name)?,
-        };
-        Self::establish_with(listener, chosen, TokenDir::for_user(name).as_ref())
-    }
-
-    /// [`ServerToken::establish`] with the chosen token and the folder given: `chosen` is used as
-    /// is; with none, a generated token goes to `dir` (no `dir` is an error, so the app never runs
-    /// with a token nobody can read).
-    pub fn establish_with(listener: &TcpListener, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
-        if let Some(token) = chosen {
-            return Ok(Self { token, file: None });
-        }
-        let dir = dir.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no user folder for the control token"))?;
-        let token = Token::generate()?;
-        let file = dir.write_for(listener, &token)?;
-        Ok(Self { token, file: Some(file) })
-    }
-
-    pub fn token(&self) -> &Token {
-        &self.token
-    }
-
-    /// The file the generated token was written to; `None` for a chosen token.
-    pub fn file(&self) -> Option<&Path> {
-        self.file.as_deref()
-    }
-
-    pub fn into_token(self) -> Token {
-        self.token
-    }
-}
-
-/// The token in the app's environment variable: `None` when unset or blank, an error when it is
-/// set to something that is not a [`Token`].
-fn env_token(name: &ChannelName) -> std::io::Result<Option<Token>> {
-    let var = name.env_var();
-    let Some(raw) = std::env::var_os(&var) else { return Ok(None) };
-    let raw = raw.into_string().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{var} is not valid text")))?;
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    Token::parse(&raw).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{var}: {e}")))
-}
-
-/// The token in the file at `path`; a link or a file without a valid token is an error.
+/// The token in the file at `path`: a link, something that is not a regular file, a file over
+/// [`MAX_TOKEN_FILE`] bytes or one without a valid token is an error.
 pub(crate) fn read_token_file(path: &Path) -> std::io::Result<Token> {
     refuse_link(path)?;
-    let text = std::fs::read_to_string(path)?;
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(MAX_TOKEN_FILE + 1).read_to_string(&mut text)?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_TOKEN_FILE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is too large for a control token", path.display())));
+    }
     Token::parse(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
 }
 
 /// An error when `path` is a link (a junction on Windows counts); nothing there is fine.
-fn refuse_link(path: &Path) -> std::io::Result<()> {
+pub(crate) fn refuse_link(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

@@ -70,3 +70,30 @@ fn the_app_name_gives_the_environment_variable() {
         assert!(ChannelName::new(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn a_token_with_the_right_start_and_a_wrong_end_is_refused() {
+    let token = test_token();
+    let mut wrong_end = token.as_str().to_string();
+    let last = if wrong_end.ends_with('0') { "1" } else { "0" };
+    wrong_end.replace_range(63.., last);
+    let line = format!(r#"{{"id":1,"method":"auth","params":{{"token":"{wrong_end}"}}}}"#);
+    assert!(check_first_line(&line, &token).is_err());
+}
+
+#[test]
+fn a_prefix_of_the_token_is_refused() {
+    let token = test_token();
+    for len in [1, 16, 63] {
+        let prefix = &token.as_str()[..len];
+        let line = format!(r#"{{"id":1,"method":"auth","params":{{"token":"{prefix}"}}}}"#);
+        assert!(check_first_line(&line, &token).is_err(), "prefix of {len}");
+    }
+}
+
+#[test]
+fn the_minimum_is_counted_in_bytes() {
+    // "é" is two bytes: eight of them are 16 bytes but 8 characters.
+    assert!(Token::parse(&"é".repeat(8)).is_ok());
+    assert_eq!(Token::parse(&format!("{}a", "é".repeat(7))), Err(TokenError::TooShort));
+}

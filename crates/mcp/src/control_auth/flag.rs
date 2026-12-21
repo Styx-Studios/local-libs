@@ -27,7 +27,7 @@ pub fn take_token_flag(args: Vec<String>) -> Result<(Option<Token>, Vec<String>)
             continue;
         };
         if value.starts_with("--") {
-            return Err(format!("{TOKEN_FLAG} needs a value, not the flag {value}"));
+            return Err(format!("{TOKEN_FLAG} needs a value, not another flag (a value starting with `--`)"));
         }
         if token.is_some() {
             return Err(format!("{TOKEN_FLAG} given twice"));

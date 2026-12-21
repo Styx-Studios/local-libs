@@ -18,18 +18,38 @@ use serde_json::json;
 
 use super::{BUSY, MAX_AUTH_LINE, Token, check_first_line, refused};
 
-/// How the gate treats connections that have not authenticated yet.
+/// How the gate treats connections that have not authenticated yet, and the timeouts an
+/// authenticated one is handed over with. [`Gate::with_limits`] reads zeros as documented on each
+/// field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthLimits {
-    /// How long a new connection may take to send its first line, in all.
+    /// How long a new connection may take to send its first line, in all (not per read). Zero is
+    /// raised to 1 ms.
     pub timeout: Duration,
-    /// Connections waiting to authenticate at once; past this a new one is answered `busy`.
+    /// Connections waiting to authenticate at once; past this a new one is answered `busy`. Zero
+    /// is raised to 1.
     pub max_pending: usize,
     /// How long a refused connection is drained, so the peer can read the refusal before the
-    /// close.
+    /// close. Zero: no drain.
     pub refused_grace: Duration,
-    /// The read timeout an authenticated connection is left with (`None`: no timeout).
+    /// The read timeout an authenticated connection is left with. `None` or `Some(ZERO)`: none.
     pub idle_timeout: Option<Duration>,
+    /// The write timeout an authenticated connection is left with. `None` or `Some(ZERO)`: none.
+    pub write_timeout: Option<Duration>,
+}
+
+impl AuthLimits {
+    /// These limits with the zeros read as each field documents.
+    fn normalized(self) -> Self {
+        let nonzero = |d: Option<Duration>| d.filter(|d| !d.is_zero());
+        Self {
+            timeout: self.timeout.max(Duration::from_millis(1)),
+            max_pending: self.max_pending.max(1),
+            refused_grace: self.refused_grace,
+            idle_timeout: nonzero(self.idle_timeout),
+            write_timeout: nonzero(self.write_timeout),
+        }
+    }
 }
 
 impl Default for AuthLimits {
@@ -39,6 +59,7 @@ impl Default for AuthLimits {
             max_pending: 16,
             refused_grace: Duration::from_millis(250),
             idle_timeout: Some(Duration::from_secs(600)),
+            write_timeout: Some(Duration::from_secs(30)),
         }
     }
 }
@@ -75,7 +96,12 @@ impl Gate {
     }
 
     pub fn with_limits(token: Token, limits: AuthLimits) -> Self {
-        Self { token: Arc::new(token), pending: Arc::new(AtomicUsize::new(0)), limits }
+        Self { token: Arc::new(token), pending: Arc::new(AtomicUsize::new(0)), limits: limits.normalized() }
+    }
+
+    /// The limits in force (zeros already read as [`AuthLimits`] documents).
+    pub fn limits(&self) -> AuthLimits {
+        self.limits
     }
 
     /// Connections waiting to authenticate now.
@@ -138,6 +164,7 @@ impl Admitted {
             Ok(reply) => reader
                 .get_ref()
                 .set_read_timeout(limits.idle_timeout)
+                .and_then(|()| writer.set_write_timeout(limits.write_timeout))
                 .and_then(|()| writeln!(writer, "{reply}"))
                 .map(|()| Authenticated { reader, writer })
                 .map_err(HandshakeError::Io),

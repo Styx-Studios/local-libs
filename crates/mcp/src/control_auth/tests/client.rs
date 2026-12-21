@@ -1,62 +1,29 @@
-//! The client: where the token comes from, where it may go, and the whole round trip.
+//! The client: where the token comes from and the whole round trip.
 
-use std::cell::Cell;
-use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpListener};
+use std::ffi::OsString;
+use std::net::TcpListener;
 use std::path::PathBuf;
 
 use serde_json::json;
 
-use super::super::{AuthLimits, Lookup, ServerToken, TokenDir, TokenSource, connect_first};
+use super::super::client::ClientAuth;
+use super::super::{AuthLimits, ChannelName, Lookup, ServerToken, TokenDir, TokenSource};
 use super::gate::{serve, serve_on};
 use super::{TempDir, test_token};
 use crate::remote::Remote;
 
-fn addr(s: &str) -> SocketAddr {
-    s.parse().unwrap()
+fn env(pairs: Vec<(&'static str, OsString)>) -> impl Fn(&str) -> Option<OsString> {
+    move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
 }
 
-#[test]
-fn the_token_is_never_sent_to_an_address_that_is_not_loopback() {
-    let tries = Cell::new(0);
-    let e = connect_first("example:7979", [addr("192.0.2.1:7979"), addr("[2001:db8::1]:7979")], |_| {
-        tries.set(tries.get() + 1);
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(tries.get(), 0, "no connection attempted");
-    assert_eq!(e.kind(), ErrorKind::PermissionDenied);
-    assert!(e.to_string().contains("loopback only"), "{e}");
+fn name() -> ChannelName {
+    ChannelName::new("localtest").unwrap()
 }
 
-#[test]
-fn a_failed_handshake_moves_on_to_the_next_address() {
-    let tried = std::cell::RefCell::new(Vec::new());
-    let got = connect_first("localhost:7979", [addr("[::1]:7979"), addr("127.0.0.1:7979")], |sa| {
-        tried.borrow_mut().push(*sa);
-        if sa.is_ipv6() { Err(std::io::Error::new(ErrorKind::PermissionDenied, "the app refused the control token")) } else { Ok(sa.port()) }
-    })
-    .unwrap();
-    assert_eq!(got, 7979);
-    assert_eq!(tried.borrow().len(), 2);
-}
-
-#[test]
-fn the_error_of_the_attempt_that_got_furthest_is_kept() {
-    let refused = |sa: &SocketAddr| -> std::io::Result<()> {
-        if sa.is_ipv6() {
-            Err(std::io::Error::new(ErrorKind::ConnectionRefused, "nothing listening"))
-        } else {
-            Err(std::io::Error::new(ErrorKind::PermissionDenied, "the app refused the control token"))
-        }
-    };
-    for order in [[addr("[::1]:1"), addr("127.0.0.1:1")], [addr("127.0.0.1:1"), addr("[::1]:1")]] {
-        assert_eq!(connect_first("localhost:1", order, refused).unwrap_err().kind(), ErrorKind::PermissionDenied);
-    }
-}
-
-fn lookup(env: Option<&str>, file: Option<PathBuf>, dir: Option<TokenDir>) -> TokenSource {
-    TokenSource::Lookup(Lookup { env_var: "LOCALTEST_CONTROL_TOKEN".into(), env: env.map(str::to_string), file, dir })
+/// A lookup for `localtest` with the variable set to `value` (or unset), never the process's own.
+fn lookup(value: Option<&str>, file: Option<PathBuf>, dir: Option<TokenDir>) -> TokenSource {
+    let vars = value.map(|v| vec![("LOCALTEST_CONTROL_TOKEN", OsString::from(v))]).unwrap_or_default();
+    TokenSource::Lookup(Lookup::for_app_in(&name(), env(vars)).with_file(file).with_dir(dir))
 }
 
 #[test]
@@ -80,7 +47,47 @@ fn a_bad_token_in_the_variable_is_an_error_not_a_fallback() {
     let tmp = TempDir::new("bad-env");
     let dir = TokenDir::at(tmp.path());
     std::fs::write(dir.file_for_port(41), test_token().as_str()).unwrap();
-    assert!(lookup(Some("short"), None, Some(dir)).token_for_port(41).is_err());
+    let e = lookup(Some("short-secret"), None, Some(dir)).token_for_port(41).unwrap_err();
+    assert!(e.contains("LOCALTEST_CONTROL_TOKEN") && !e.contains("short-secret"), "{e}");
+}
+
+#[test]
+fn a_variable_that_is_not_text_is_an_error() {
+    #[cfg(windows)]
+    let raw = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xD800, 0x41]);
+    #[cfg(unix)]
+    let raw = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff, 0x41]);
+    let source = TokenSource::Lookup(Lookup::for_app_in(&name(), env(vec![("LOCALTEST_CONTROL_TOKEN", raw)])).with_dir(None));
+    assert!(source.token_for_port(41).unwrap_err().contains("not valid text"));
+}
+
+#[test]
+fn debug_never_shows_the_token_of_the_variable() {
+    let secret = test_token();
+    let source = lookup(Some(secret.as_str()), None, None);
+    let auth = ClientAuth { source: source.clone(), handshake_timeout: std::time::Duration::from_secs(1) };
+    for shown in [format!("{source:?}"), format!("{auth:?}"), format!("{:?}", TokenSource::Fixed(secret.clone()))] {
+        assert!(!shown.contains(secret.as_str()), "{shown}");
+    }
+}
+
+#[test]
+fn for_app_reads_the_variable_and_the_user_folder_it_is_given() {
+    let tmp = TempDir::new("for-app");
+    let (from_env, by_port) = (test_token(), test_token());
+    let profile = tmp.path().to_path_buf();
+    let with_env = Lookup::for_app_in(
+        &name(),
+        env(vec![("LOCALTEST_CONTROL_TOKEN", from_env.as_str().into()), ("USERPROFILE", profile.clone().into()), ("HOME", profile.clone().into())]),
+    );
+    assert_eq!(TokenSource::Lookup(with_env).token_for_port(5).unwrap(), from_env);
+
+    let user_dir =
+        TokenDir::for_user_in(&name(), cfg!(windows), env(vec![("USERPROFILE", profile.clone().into()), ("HOME", profile.clone().into())])).unwrap();
+    std::fs::create_dir_all(user_dir.path()).unwrap();
+    std::fs::write(user_dir.file_for_port(5), by_port.as_str()).unwrap();
+    let without_env = Lookup::for_app_in(&name(), env(vec![("USERPROFILE", profile.clone().into()), ("HOME", profile.into())]));
+    assert_eq!(TokenSource::Lookup(without_env).token_for_port(5).unwrap(), by_port);
 }
 
 #[test]
@@ -89,12 +96,13 @@ fn a_client_finds_the_token_by_the_real_port_and_calls_the_app() {
     let dir = TokenDir::at(tmp.path().join("localtest"));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = ServerToken::establish_with(&listener, None, Some(&dir)).unwrap();
-    let (at, _gate, outcomes) = serve_on(listener, server.into_token(), AuthLimits::default());
+    let (at, _gate, outcomes) = serve_on(listener, server.token().clone(), AuthLimits::default());
 
     let mut remote = Remote::lazy_authenticated(&at.to_string(), lookup(None, None, Some(dir)));
     assert_eq!(remote.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
     assert_eq!(remote.call("doc.save", json!({})).unwrap(), json!("doc.save"));
     assert_eq!(outcomes.try_iter().collect::<Vec<_>>(), vec!["ok"], "one connection, authenticated once");
+    drop(server);
 }
 
 #[test]

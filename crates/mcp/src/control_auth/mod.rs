@@ -6,8 +6,8 @@
 //! given) at start. The wire format is the one Local Sheets and Local Slides speak, so either can
 //! move to this module without touching its clients.
 //!
-//! - [`Token`]: the secret, parsed once (at least [`MIN_TOKEN_LEN`] characters, no control
-//!   characters) and never printed by `Debug`.
+//! - [`Token`]: the secret, parsed once (at least [`MIN_TOKEN_LEN`] bytes, no control
+//!   characters), compared in constant time and never printed by `Debug`.
 //! - [`ChannelName`]: the app's name, which picks its token folder and its environment variable
 //!   (`localsheets` → `LOCALSHEETS_CONTROL_TOKEN`). The crate keeps no list of apps.
 //! - [`ServerToken`] and [`TokenDir`]: the server's token and the per-port file it is written to,
@@ -15,30 +15,37 @@
 //! - [`Gate`]: the server side of the handshake, run once per connection, with its own small pool
 //!   of places for connections that have not authenticated yet.
 //! - [`TokenSource`] and [`crate::remote::Remote::lazy_authenticated`]: the client side, which
-//!   finds the token and sends it only to loopback addresses.
+//!   finds the token and sends it to one loopback address per connection (a host name only to
+//!   its IPv4 loopback addresses).
 //! - [`take_token_flag`]: the `--control-token VALUE` argument, strictly.
 
 mod client;
+mod connect;
 mod flag;
 mod gate;
+mod server_token;
 mod token_file;
 
 #[cfg(test)]
 mod tests;
 
+use std::ffi::OsString;
 use std::fmt;
 
 use serde_json::{Value, json};
 
-pub(crate) use client::{ClientAuth, client_handshake};
-pub use client::{Lookup, TokenSource, connect_first};
+pub(crate) use client::ClientAuth;
+pub use client::{Lookup, TokenSource};
+pub(crate) use connect::{authenticate_first, client_handshake};
+pub use connect::{connect_first, loopback_candidates};
 pub use flag::{TOKEN_FLAG, take_token_flag};
 pub use gate::{Admitted, AuthLimits, Authenticated, Gate, HandshakeError};
-pub use token_file::{ServerToken, TokenDir};
+pub use server_token::ServerToken;
+pub use token_file::TokenDir;
 
 /// The method of the handshake line.
 pub const AUTH_METHOD: &str = "auth";
-/// Shortest token accepted (a generated one has 64 hex characters, 256 bits).
+/// Shortest token accepted, in bytes of UTF-8 (a generated one has 64 hex characters, 256 bits).
 pub const MIN_TOKEN_LEN: usize = 16;
 /// Longest first line read from a peer that has not authenticated yet, newline included. The
 /// handshake line is well under 200 bytes; nothing longer is buffered for a stranger.
@@ -50,16 +57,24 @@ pub const REFUSED: &str = "authentication required";
 /// authenticate is taken.
 pub const BUSY: &str = "busy: too many connections waiting to authenticate";
 
-/// The control channel's secret. `Debug` never shows it.
-#[derive(Clone, PartialEq, Eq)]
+/// The control channel's secret. `Debug` never shows it, and `==` compares in constant time.
+#[derive(Clone)]
 pub struct Token(String);
+
+impl PartialEq for Token {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
+    }
+}
+
+impl Eq for Token {}
 
 /// Why a text is not a [`Token`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenError {
     /// Nothing, or only spaces.
     Empty,
-    /// Fewer than [`MIN_TOKEN_LEN`] characters.
+    /// Fewer than [`MIN_TOKEN_LEN`] bytes.
     TooShort,
     /// A control character (a newline would break the token file and the handshake line).
     ControlCharacter,
@@ -69,7 +84,7 @@ impl fmt::Display for TokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "the control token is empty"),
-            Self::TooShort => write!(f, "the control token must have at least {MIN_TOKEN_LEN} characters"),
+            Self::TooShort => write!(f, "the control token must have at least {MIN_TOKEN_LEN} bytes"),
             Self::ControlCharacter => write!(f, "the control token must not contain control characters"),
         }
     }
@@ -185,4 +200,15 @@ pub fn check_first_line(line: &str, token: &Token) -> Result<Value, Value> {
 /// The refusal line ([`REFUSED`]), without an id.
 fn refused() -> Value {
     json!({"ok": false, "error": REFUSED})
+}
+
+/// The token in an environment variable `var` whose value is `raw`: `Ok(None)` when unset or
+/// blank, `Err` (naming the variable, never its value) when it is not valid text or not a token.
+pub(crate) fn parse_env_value(var: &str, raw: Option<OsString>) -> Result<Option<Token>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let raw = raw.into_string().map_err(|_| format!("{var} is not valid text"))?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    Token::parse(&raw).map(Some).map_err(|e| format!("{var}: {e}"))
 }
