@@ -69,3 +69,13 @@ pub(super) fn block_on<F: Future>(future: F) -> F::Output {
         }
     }
 }
+
+/// Skeleton (round 2): the probe's instance descriptor.
+pub fn probe_descriptor(_options: &NativeOptions, _enabled_backends: Backends) -> Option<eframe::wgpu::InstanceDescriptor> {
+    None
+}
+
+/// Skeleton (round 2): the limits check.
+pub fn meets_limits(_required: &eframe::wgpu::Limits, _offered: &eframe::wgpu::Limits) -> bool {
+    true
+}
