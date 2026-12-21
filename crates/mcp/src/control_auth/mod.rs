@@ -80,13 +80,30 @@ impl std::error::Error for TokenError {}
 impl Token {
     /// A token the user chose (flag, environment, file). Surrounding spaces are dropped.
     pub fn parse(raw: &str) -> Result<Self, TokenError> {
-        let _ = raw;
-        unimplemented!("red")
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(TokenError::Empty);
+        }
+        if token.chars().any(char::is_control) {
+            return Err(TokenError::ControlCharacter);
+        }
+        if token.len() < MIN_TOKEN_LEN {
+            return Err(TokenError::TooShort);
+        }
+        Ok(Self(token.to_string()))
     }
 
     /// A fresh token: 256 random bits from the operating system, as lowercase hex.
     pub fn generate() -> std::io::Result<Self> {
-        unimplemented!("red")
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(format!("no random numbers for the control token: {e}")))?;
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            hex.push(char::from(DIGITS[usize::from(b >> 4)]));
+            hex.push(char::from(DIGITS[usize::from(b & 15)]));
+        }
+        Ok(Self(hex))
     }
 
     /// The secret itself, for the handshake line and the token file only.
@@ -109,8 +126,14 @@ pub struct ChannelName(String);
 impl ChannelName {
     /// `app` as a channel name, or why it can't be one.
     pub fn new(app: &str) -> Result<Self, String> {
-        let _ = app;
-        unimplemented!("red")
+        let valid = app.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && app.len() <= 64
+            && app.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        if valid {
+            Ok(Self(app.to_string()))
+        } else {
+            Err(format!("{app:?} is not a control channel name (lowercase letters and digits, starting with a letter)"))
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -119,7 +142,7 @@ impl ChannelName {
 
     /// The environment variable holding a token the user chose: `LOCALSHEETS_CONTROL_TOKEN`.
     pub fn env_var(&self) -> String {
-        unimplemented!("red")
+        format!("{}_CONTROL_TOKEN", self.0.to_ascii_uppercase())
     }
 }
 
@@ -146,8 +169,17 @@ pub fn auth_line(id: u64, token: &Token) -> String {
 /// `Err` is the reply for a refused connection, which the caller sends and then closes. The
 /// refusal is the same whatever was wrong.
 pub fn check_first_line(line: &str, token: &Token) -> Result<Value, Value> {
-    let _ = (line, token);
-    unimplemented!("red")
+    let msg: Value = serde_json::from_str(line.trim()).map_err(|_| refused())?;
+    if msg.get("method").and_then(Value::as_str) != Some(AUTH_METHOD) {
+        return Err(refused());
+    }
+    let given = msg.get("params").and_then(|p| p.get("token")).and_then(Value::as_str).unwrap_or("");
+    // Always compare, so a missing token costs the same as a wrong one. A `Token` is never empty.
+    if constant_time_eq(given.as_bytes(), token.as_str().as_bytes()) {
+        Ok(json!({"id": msg.get("id").cloned().unwrap_or(Value::Null), "ok": true, "result": {"authenticated": true}}))
+    } else {
+        Err(refused())
+    }
 }
 
 /// The refusal line ([`REFUSED`]), without an id.

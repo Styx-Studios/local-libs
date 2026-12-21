@@ -8,13 +8,15 @@
 //! app, so a stranger never takes a place of the app's own connection limit, nor holds a thread
 //! past the timeout.
 
-use std::io::BufReader;
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::Token;
+use serde_json::json;
+
+use super::{BUSY, MAX_AUTH_LINE, Token, check_first_line, refused};
 
 /// How the gate treats connections that have not authenticated yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +87,17 @@ impl Gate {
     /// taken the peer is answered [`super::BUSY`] (no id) and the connection closed: `None`.
     /// Call it on the accepting thread; it never reads and never waits on the peer.
     pub fn admit(&self, stream: TcpStream) -> Option<Admitted> {
-        let _ = stream;
-        unimplemented!("red")
+        let max = self.limits.max_pending;
+        if self.pending.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).is_err() {
+            // A fresh socket's send buffer is empty, so this short line never waits on the peer.
+            let mut stream = stream;
+            let _ = stream.set_write_timeout(Some(self.limits.refused_grace.max(Duration::from_millis(1))));
+            let _ = writeln!(stream, "{}", json!({"ok": false, "error": BUSY}));
+            let _ = stream.shutdown(Shutdown::Write);
+            return None;
+        }
+        let place = Place(Arc::clone(&self.pending));
+        Some(Admitted { stream, place, token: Arc::clone(&self.token), limits: self.limits })
     }
 }
 
@@ -114,8 +125,88 @@ impl Admitted {
     /// `{"id":…,"ok":true,"result":{"authenticated":true}}`); `Err` after the refusal was sent and
     /// the connection closed. The waiting place is given back either way.
     pub fn handshake(self) -> Result<Authenticated, HandshakeError> {
-        let _ = (&self.stream, &self.place, &self.token, &self.limits);
-        unimplemented!("red")
+        let Self { stream: mut writer, place, token, limits } = self;
+        let read = writer.try_clone().map_err(HandshakeError::Io)?;
+        let mut reader = BufReader::new(read);
+        let deadline = Instant::now().checked_add(limits.timeout).unwrap_or_else(Instant::now);
+        let verdict = match read_first_line(&mut reader, deadline) {
+            Ok(line) => check_first_line(&line, &token).map_err(|_| HandshakeError::Refused),
+            Err(e) => Err(e),
+        };
+        let result = match verdict {
+            Ok(reply) => reader
+                .get_ref()
+                .set_read_timeout(limits.idle_timeout)
+                .and_then(|()| writeln!(writer, "{reply}"))
+                .map(|()| Authenticated { reader, writer })
+                .map_err(HandshakeError::Io),
+            Err(e) => {
+                // The connection closes either way; a peer that can't read the reason loses nothing.
+                let _ = writer.set_write_timeout(Some(limits.refused_grace.max(Duration::from_millis(1))));
+                let _ = writeln!(writer, "{}", refused());
+                close_politely(&writer, &mut reader, limits.refused_grace);
+                Err(e)
+            }
+        };
+        drop(place);
+        result
+    }
+}
+
+/// Read the first line, newline included, within `deadline` and [`MAX_AUTH_LINE`] bytes.
+///
+/// The timeout goes on the handle the reader reads (on Windows one set on the other handle of a
+/// `try_clone` pair did not apply), and is shortened before every read, so a peer sending one byte
+/// at a time can't stretch it.
+fn read_first_line(reader: &mut BufReader<TcpStream>, deadline: Instant) -> Result<String, HandshakeError> {
+    let mut line = Vec::new();
+    while line.last() != Some(&b'\n') {
+        if line.len() >= MAX_AUTH_LINE {
+            return Err(HandshakeError::TooLong);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(HandshakeError::TimedOut);
+        }
+        reader.get_ref().set_read_timeout(Some(left)).map_err(HandshakeError::Io)?;
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err(HandshakeError::TimedOut),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(HandshakeError::Io(e)),
+        };
+        if buf.is_empty() {
+            return Err(HandshakeError::Closed);
+        }
+        let room = MAX_AUTH_LINE - line.len();
+        let take = buf.iter().take(room).position(|b| *b == b'\n').map_or(buf.len().min(room), |i| i + 1);
+        line.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+    }
+    // Not UTF-8 is not JSON: the same refusal as any other wrong line.
+    String::from_utf8(line).map_err(|_| HandshakeError::Refused)
+}
+
+/// Close after the refusal so the peer can still read it: send the FIN, then drain what the peer
+/// had already sent (a request pipelined after the token) for up to `grace`, at most 64 KiB.
+/// Closing with unread input would reset the connection and discard the refusal.
+fn close_politely(out: &TcpStream, reader: &mut BufReader<TcpStream>, grace: Duration) {
+    const MAX_DRAIN: usize = 64 << 10;
+    if out.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let until = Instant::now().checked_add(grace).unwrap_or_else(Instant::now);
+    let mut sink = [0u8; 4 << 10];
+    let mut drained = 0;
+    while drained < MAX_DRAIN {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || reader.get_ref().set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match reader.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
     }
 }
 

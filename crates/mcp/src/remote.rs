@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::control_auth::{ClientAuth, TokenSource};
+use crate::control_auth::{ClientAuth, TokenSource, client_handshake, connect_first};
 use crate::jsonrpc::read_line_capped;
 
 /// The control port the apps use when given none.
@@ -62,6 +62,24 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
         "" => Err(format!("--connect {raw}: give PORT or HOST:PORT")),
         other => Err(format!("--connect {raw}: the control channel is loopback only, not {other}")),
     }
+}
+
+/// A fresh connection to `addr` that has sent the token `auth` finds and had it accepted. Only
+/// loopback addresses are tried; a failed connection or handshake moves on to the next address.
+fn connect_with_token(addr: &str, auth: &ClientAuth) -> std::io::Result<(BufReader<TcpStream>, TcpStream)> {
+    let port = addr
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr}: no port")))?;
+    let token = auth.source.token_for_port(port).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    connect_first(addr, addr.to_socket_addrs()?, |sa| {
+        let stream = TcpStream::connect_timeout(sa, CONNECT_TIMEOUT)?;
+        stream.set_nodelay(true)?;
+        let mut conn = (BufReader::new(stream.try_clone()?), stream);
+        client_handshake(&mut conn, &token, auth.handshake_timeout)?;
+        conn.0.get_ref().set_read_timeout(Some(REPLY_TIMEOUT))?;
+        Ok(conn)
+    })
 }
 
 /// A running app, reached through its loopback control port.
@@ -110,6 +128,11 @@ impl Remote {
 
     fn reconnect(&mut self) -> std::io::Result<()> {
         self.conn = None;
+        if let Some(auth) = &self.auth {
+            let conn = connect_with_token(&self.addr, auth)?;
+            self.conn = Some(conn);
+            return Ok(());
+        }
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
         for sa in self.addr.to_socket_addrs()? {
             match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
