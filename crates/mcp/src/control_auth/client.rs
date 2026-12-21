@@ -42,6 +42,13 @@ impl Lookup {
         Self { env, file: None, dir: TokenDir::for_user_in(name, cfg!(windows), &var), env_var }
     }
 
+    /// Only the folder (and the file, with [`Lookup::with_file`]) given: never the environment
+    /// nor the user's own folder. For an app's tests, which must not read the machine's
+    /// `<APP>_CONTROL_TOKEN` nor its real token files.
+    pub fn files_only(name: &ChannelName, dir: Option<TokenDir>) -> Self {
+        Self { env_var: name.env_var(), env: Ok(None), file: None, dir }
+    }
+
     /// A token file the user named (`--control-token-file`); it wins over the rest.
     pub fn with_file(mut self, file: Option<PathBuf>) -> Self {
         self.file = file;

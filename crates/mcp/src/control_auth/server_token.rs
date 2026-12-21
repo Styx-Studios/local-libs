@@ -1,7 +1,7 @@
 //! The server's token, and the life of the file it was written to.
 
 use std::ffi::OsString;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use super::token_file::{loopback_port, read_token_file};
@@ -9,9 +9,14 @@ use super::{ChannelName, Token, TokenDir, parse_env_value};
 
 /// The token a control server requires, and the file it was written to, if any.
 ///
-/// Keep it as long as the listener: dropping it removes the file it wrote (best effort, and only
-/// while the file still holds this token and is not a link, so a newer instance that took the
-/// same port keeps its own). Give the [`super::Gate`] a copy: `Gate::new(server.token().clone())`.
+/// Keep it in the app's own state as long as the listener lives, and give the [`super::Gate`] a
+/// copy (`Gate::new(server.token().clone())`). Dropping it removes the file it wrote, as does
+/// [`ServerToken::remove_file`]: best effort, and only while the file still holds this token and is
+/// not a link, so a newer instance that took the same port keeps its own.
+///
+/// A destructor only runs where the value is dropped: not in a thread that never ends, nor when
+/// the process is killed or leaves by `std::process::exit`. Then the file stays until the next
+/// server on the same port replaces it; call [`ServerToken::remove_file`] on such an exit path.
 #[derive(Debug)]
 pub struct ServerToken {
     token: Token,
@@ -51,13 +56,19 @@ impl ServerToken {
     /// with a token nobody can read). An app's own tests use this with [`TokenDir::at`] on a
     /// temporary folder: [`TokenDir::for_user`] reads `USERPROFILE`/`HOME`, the user's real ones.
     pub fn establish_with(listener: &TcpListener, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
-        loopback_port(listener.local_addr()?)?;
+        Self::establish_at(listener.local_addr()?, chosen, dir)
+    }
+
+    /// [`ServerToken::establish_with`] for a listener bound at `at` (tests: an address no listener
+    /// has).
+    pub(crate) fn establish_at(at: SocketAddr, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
+        loopback_port(at)?;
         if let Some(token) = chosen {
             return Ok(Self { token, file: None });
         }
         let dir = dir.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no user folder for the control token"))?;
         let token = Token::generate()?;
-        let file = dir.write_for(listener, &token)?;
+        let file = dir.write_at(at, &token)?;
         Ok(Self { token, file: Some(file) })
     }
 
@@ -71,12 +82,21 @@ impl ServerToken {
     }
 }
 
-impl Drop for ServerToken {
-    fn drop(&mut self) {
+impl ServerToken {
+    /// Remove the file this token was written to, for an exit path that runs no destructor. Best
+    /// effort: a file that is gone, a link, or holds another instance's token stays. The drop does
+    /// the same; calling both is harmless.
+    pub fn remove_file(&self) {
         let Some(path) = &self.file else { return };
-        // Best effort: a file that is gone, a link, or holds another instance's token stays.
         if read_token_file(path).is_ok_and(|on_disk| on_disk == self.token) {
+            // Best effort: nothing to do about a file that cannot be removed on the way out.
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+impl Drop for ServerToken {
+    fn drop(&mut self) {
+        self.remove_file();
     }
 }

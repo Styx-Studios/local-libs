@@ -24,13 +24,13 @@ use super::{BUSY, MAX_AUTH_LINE, Token, check_first_line, refused};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthLimits {
     /// How long a new connection may take to send its first line, in all (not per read). Zero is
-    /// raised to 1 ms.
+    /// raised to 1 ms, and more than [`MAX_AUTH_TIMEOUT`] lowered to it.
     pub timeout: Duration,
     /// Connections waiting to authenticate at once; past this a new one is answered `busy`. Zero
     /// is raised to 1.
     pub max_pending: usize,
     /// How long a refused connection is drained, so the peer can read the refusal before the
-    /// close. Zero: no drain.
+    /// close. Zero: no drain; more than [`MAX_REFUSED_GRACE`] is lowered to it.
     pub refused_grace: Duration,
     /// The read timeout an authenticated connection is left with. `None` or `Some(ZERO)`: none.
     pub idle_timeout: Option<Duration>,
@@ -38,14 +38,19 @@ pub struct AuthLimits {
     pub write_timeout: Option<Duration>,
 }
 
+/// The longest [`AuthLimits::timeout`]: a stranger never holds a waiting place longer.
+pub const MAX_AUTH_TIMEOUT: Duration = Duration::from_secs(3600);
+/// The longest [`AuthLimits::refused_grace`].
+pub const MAX_REFUSED_GRACE: Duration = Duration::from_secs(10);
+
 impl AuthLimits {
     /// These limits with the zeros read as each field documents.
     fn normalized(self) -> Self {
         let nonzero = |d: Option<Duration>| d.filter(|d| !d.is_zero());
         Self {
-            timeout: self.timeout.max(Duration::from_millis(1)),
+            timeout: self.timeout.clamp(Duration::from_millis(1), MAX_AUTH_TIMEOUT),
             max_pending: self.max_pending.max(1),
-            refused_grace: self.refused_grace,
+            refused_grace: self.refused_grace.min(MAX_REFUSED_GRACE),
             idle_timeout: nonzero(self.idle_timeout),
             write_timeout: nonzero(self.write_timeout),
         }

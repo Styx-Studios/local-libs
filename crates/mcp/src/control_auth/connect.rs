@@ -26,7 +26,7 @@ pub fn loopback_candidates(addr: &str) -> std::io::Result<Vec<SocketAddr>> {
     let why = match resolved.iter().find(|sa| !sa.ip().is_loopback()) {
         Some(sa) => format!("{addr}: the control channel is loopback only, not {}", sa.ip()),
         None if resolved.is_empty() => format!("cannot resolve {addr}"),
-        None => format!("{addr}: a host name is only tried on IPv4 loopback; write the IPv6 address itself ([::1]) to use it"),
+        None => format!("{addr}: a host name is only tried on IPv4 loopback, where the apps listen; use 127.0.0.1"),
     };
     Err(std::io::Error::new(ErrorKind::PermissionDenied, why))
 }
@@ -74,6 +74,39 @@ pub(crate) fn authenticate_first<C>(
     let mut conn = connect_first(label, addrs, connect)?;
     handshake(&mut conn)?;
     Ok(conn)
+}
+
+/// The timeouts of one authenticated connection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Dial {
+    pub(crate) connect_timeout: Duration,
+    pub(crate) handshake_timeout: Duration,
+    /// The read timeout the connection is left with once authenticated.
+    pub(crate) reply_timeout: Duration,
+}
+
+/// A connection to the first of `addrs` that answers, which has sent `token` and had it accepted.
+/// The handshake runs outside the connection attempt ([`authenticate_first`]): a refused token is
+/// never sent on to the next address.
+pub(crate) fn authenticated_connection(
+    label: &str,
+    addrs: Vec<SocketAddr>,
+    token: &Token,
+    dial: Dial,
+) -> std::io::Result<(BufReader<TcpStream>, TcpStream)> {
+    authenticate_first(
+        label,
+        addrs,
+        |sa| {
+            let stream = TcpStream::connect_timeout(sa, dial.connect_timeout)?;
+            stream.set_nodelay(true)?;
+            Ok((BufReader::new(stream.try_clone()?), stream))
+        },
+        |conn| {
+            client_handshake(conn, token, dial.handshake_timeout)?;
+            conn.0.get_ref().set_read_timeout(Some(dial.reply_timeout))
+        },
+    )
 }
 
 /// Send the `auth` line on a fresh connection and read the app's answer within `timeout`.

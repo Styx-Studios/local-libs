@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::control_auth::{ClientAuth, TokenSource, authenticate_first, client_handshake, loopback_candidates};
+use crate::control_auth::{ClientAuth, Dial, TokenSource, authenticated_connection, loopback_candidates};
 use crate::jsonrpc::read_line_capped;
 
 /// The control port the apps use when given none.
@@ -74,19 +74,8 @@ fn connect_with_token(addr: &str, auth: &ClientAuth) -> std::io::Result<(BufRead
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr}: no port")))?;
     let token = auth.source.token_for_port(port).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-    authenticate_first(
-        addr,
-        loopback_candidates(addr)?,
-        |sa| {
-            let stream = TcpStream::connect_timeout(sa, CONNECT_TIMEOUT)?;
-            stream.set_nodelay(true)?;
-            Ok((BufReader::new(stream.try_clone()?), stream))
-        },
-        |conn| {
-            client_handshake(conn, &token, auth.handshake_timeout)?;
-            conn.0.get_ref().set_read_timeout(Some(REPLY_TIMEOUT))
-        },
-    )
+    let dial = Dial { connect_timeout: CONNECT_TIMEOUT, handshake_timeout: auth.handshake_timeout, reply_timeout: REPLY_TIMEOUT };
+    authenticated_connection(addr, loopback_candidates(addr)?, &token, dial)
 }
 
 /// A running app, reached through its loopback control port.
