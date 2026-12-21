@@ -110,14 +110,15 @@ mod unix {
         let dir = TokenDir::at(tmp.path().join("localtest"));
         std::fs::create_dir_all(dir.path()).unwrap();
         let target = tmp.path().join("victim");
-        std::fs::write(&target, "keep me").unwrap();
+        let valid = test_token();
+        std::fs::write(&target, valid.as_str()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::os::unix::fs::symlink(&target, dir.file_for_port(port)).unwrap();
 
         assert!(dir.write_for(&listener, &test_token()).is_err());
-        assert!(dir.read_port(port).is_err());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(dir.read_port(port).is_err(), "read followed a link to a valid token");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), valid.as_str());
         assert!(std::fs::symlink_metadata(dir.file_for_port(port)).unwrap().file_type().is_symlink());
     }
 
@@ -133,6 +134,9 @@ mod unix {
 
         assert!(TokenDir::at(&linked).write_for(&listener, &test_token()).is_err());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(elsewhere.join(format!("control-{port}.token")), test_token().as_str()).unwrap();
+        assert!(TokenDir::at(&linked).read_port(port).is_err(), "read through a linked folder");
         assert_eq!(mode(&elsewhere), 0o755, "the link's target keeps its mode");
     }
 }
@@ -143,4 +147,77 @@ fn the_token_in_a_file_is_parsed_like_any_other() {
     let dir = TokenDir::at(tmp.path());
     std::fs::write(dir.file_for_port(9), "  0123456789abcdef \r\n").unwrap();
     assert_eq!(dir.read_port(9).unwrap(), Token::parse("0123456789abcdef").unwrap());
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    /// A junction needs no privilege (`mklink /J`).
+    fn junction(link: &std::path::Path, target: &std::path::Path) {
+        let out = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target).output().unwrap();
+        assert!(out.status.success(), "mklink /J: {out:?}");
+    }
+
+    #[test]
+    fn a_folder_that_is_a_junction_is_refused_for_writing_and_reading() {
+        let tmp = TempDir::new("junction");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let linked = tmp.path().join("localtest");
+        junction(&linked, &elsewhere);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let written = TokenDir::at(&linked).write_for(&listener, &test_token());
+        let leaked = std::fs::read_dir(&elsewhere).unwrap().count();
+        std::fs::write(elsewhere.join(format!("control-{port}.token")), test_token().as_str()).unwrap();
+        let read = TokenDir::at(&linked).read_port(port);
+        std::fs::remove_dir(&linked).unwrap();
+
+        assert!(written.is_err(), "junction followed on write");
+        assert_eq!(leaked, 0);
+        assert!(read.is_err(), "junction followed on read");
+    }
+
+    /// A file symlink needs Developer Mode or the privilege: where it cannot be made, the test
+    /// says so and checks nothing more.
+    #[test]
+    fn a_leftover_that_is_a_file_symlink_is_refused_where_one_can_be_made() {
+        let tmp = TempDir::new("symlink-file");
+        let dir = TokenDir::at(tmp.path().join("localtest"));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let victim = tmp.path().join("victim");
+        let valid = test_token();
+        std::fs::write(&victim, valid.as_str()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if let Err(e) = std::os::windows::fs::symlink_file(&victim, dir.file_for_port(port)) {
+            eprintln!("no file symlink here ({e}): not checked");
+            return;
+        }
+        assert!(dir.write_for(&listener, &test_token()).is_err());
+        assert!(dir.read_port(port).is_err(), "read followed a link to a valid token");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), valid.as_str());
+    }
+}
+
+#[test]
+fn a_token_file_that_is_too_large_or_not_a_file_is_refused() {
+    let tmp = TempDir::new("odd-files");
+    let dir = TokenDir::at(tmp.path());
+    std::fs::write(dir.file_for_port(1), format!("{}{}", test_token().as_str(), " ".repeat(600))).unwrap();
+    assert!(dir.read_port(1).is_err(), "too large");
+    std::fs::create_dir_all(dir.file_for_port(2)).unwrap();
+    assert!(dir.read_port(2).is_err(), "a folder");
+}
+
+#[test]
+fn only_a_loopback_listener_gets_a_token_file() {
+    use super::super::token_file::loopback_port;
+    assert_eq!(loopback_port("127.0.0.1:7979".parse().unwrap()).unwrap(), 7979);
+    assert_eq!(loopback_port("[::1]:7979".parse().unwrap()).unwrap(), 7979);
+    for bad in ["0.0.0.0:7979", "192.0.2.1:7979", "[::]:7979", "127.0.0.1:0"] {
+        assert!(loopback_port(bad.parse().unwrap()).is_err(), "{bad}");
+    }
 }

@@ -2,10 +2,13 @@
 //! that the test removes; none reads or writes the user's own token folder or environment.
 
 mod client;
+mod connect;
 mod files;
 mod flag;
 mod gate;
+mod gate_limits;
 mod protocol;
+mod server_token;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

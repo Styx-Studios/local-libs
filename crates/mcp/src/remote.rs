@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::control_auth::{ClientAuth, TokenSource, client_handshake, connect_first};
+use crate::control_auth::{ClientAuth, TokenSource, authenticate_first, client_handshake, loopback_candidates};
 use crate::jsonrpc::read_line_capped;
 
 /// The control port the apps use when given none.
@@ -65,21 +65,28 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 }
 
 /// A fresh connection to `addr` that has sent the token `auth` finds and had it accepted. Only
-/// loopback addresses are tried; a failed connection or handshake moves on to the next address.
+/// loopback addresses are tried (for a host name, its IPv4 ones); a failed connection moves on to
+/// the next address, and the token is written on one connection only: a refused or failed
+/// handshake ends the attempt.
 fn connect_with_token(addr: &str, auth: &ClientAuth) -> std::io::Result<(BufReader<TcpStream>, TcpStream)> {
     let port = addr
         .rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr}: no port")))?;
     let token = auth.source.token_for_port(port).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-    connect_first(addr, addr.to_socket_addrs()?, |sa| {
-        let stream = TcpStream::connect_timeout(sa, CONNECT_TIMEOUT)?;
-        stream.set_nodelay(true)?;
-        let mut conn = (BufReader::new(stream.try_clone()?), stream);
-        client_handshake(&mut conn, &token, auth.handshake_timeout)?;
-        conn.0.get_ref().set_read_timeout(Some(REPLY_TIMEOUT))?;
-        Ok(conn)
-    })
+    authenticate_first(
+        addr,
+        loopback_candidates(addr)?,
+        |sa| {
+            let stream = TcpStream::connect_timeout(sa, CONNECT_TIMEOUT)?;
+            stream.set_nodelay(true)?;
+            Ok((BufReader::new(stream.try_clone()?), stream))
+        },
+        |conn| {
+            client_handshake(conn, &token, auth.handshake_timeout)?;
+            conn.0.get_ref().set_read_timeout(Some(REPLY_TIMEOUT))
+        },
+    )
 }
 
 /// A running app, reached through its loopback control port.
@@ -109,8 +116,9 @@ impl Remote {
     /// An app whose control channel requires a token ([`crate::control_auth`]): like
     /// [`Remote::lazy`], and every connection first sends the token `source` finds (looked up
     /// again on each reconnection, so a restarted app's new token is picked up). The token only
-    /// goes to loopback addresses; when `addr` resolves to several, a connection or a handshake
-    /// that fails moves on to the next.
+    /// goes to loopback addresses, and a host name (`localhost`) only to its IPv4 ones (`[::1]`
+    /// only when written as such). When `addr` resolves to several, a connection that fails moves
+    /// on to the next; the token is sent on the first connection made and nowhere else.
     pub fn lazy_authenticated(addr: &str, source: TokenSource) -> Self {
         Self { auth: Some(ClientAuth { source, handshake_timeout: HANDSHAKE_TIMEOUT }), ..Self::lazy(addr) }
     }

@@ -51,3 +51,11 @@ fn arguments_after_a_bare_double_dash_are_left_alone() {
     assert!(token.is_none());
     assert_eq!(rest, args(&["--", "--control-token", "x"]));
 }
+
+#[test]
+fn an_error_never_repeats_the_value() {
+    for raw in [&["--control-token=--my-secret-token-0123456789"][..], &["--control-token", "--my-secret-token-0123456789"][..]] {
+        let e = take_token_flag(args(raw)).unwrap_err();
+        assert!(!e.contains("my-secret-token"), "{e}");
+    }
+}
