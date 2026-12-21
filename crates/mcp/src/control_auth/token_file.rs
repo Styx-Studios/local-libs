@@ -20,8 +20,16 @@ impl TokenDir {
 
     /// [`TokenDir::for_user`] with the environment read through `var`, as on Windows when `windows`.
     pub(crate) fn for_user_in(name: &ChannelName, windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<Self> {
-        let _ = (name, windows, var);
-        unimplemented!("red")
+        let set = |v: &str| var(v).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let app = name.as_str();
+        let dir = if windows {
+            set("USERPROFILE")?.join(format!(".{app}"))
+        } else if let Some(run) = set("XDG_RUNTIME_DIR") {
+            run.join(app)
+        } else {
+            set("HOME")?.join(".cache").join(app)
+        };
+        Some(Self(dir))
     }
 
     /// A folder of the caller's choosing (a test's temporary folder, an app's own data folder).
@@ -45,14 +53,47 @@ impl TokenDir {
     /// readable by the user only (0600), never reused. A folder or leftover that is a link is
     /// refused, and nothing is written.
     pub fn write_for(&self, listener: &TcpListener, token: &Token) -> std::io::Result<PathBuf> {
-        let _ = (listener, token);
-        unimplemented!("red")
+        use std::io::Write;
+        let port = listener.local_addr()?.port();
+        if port == 0 {
+            return Err(std::io::Error::other("the control listener has no port"));
+        }
+        refuse_link(&self.0)?;
+        std::fs::create_dir_all(&self.0)?;
+        if !std::fs::symlink_metadata(&self.0)?.is_dir() {
+            return Err(std::io::Error::other(format!("{} is not a folder", self.0.display())));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = self.file_for_port(port);
+        // Replace rather than open: a leftover may have looser permissions. A link is refused
+        // (removing it would hide a plant; following it would write elsewhere).
+        refuse_link(&path)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        // `create_new` fails on anything that appeared at the path since, a link included.
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        file.write_all(token.as_str().as_bytes())?;
+        file.write_all(b"\n")?;
+        Ok(path)
     }
 
     /// The token the app wrote for `port`. A file that is a link is refused.
     pub fn read_port(&self, port: u16) -> std::io::Result<Token> {
-        let _ = port;
-        unimplemented!("red")
+        read_token_file(&self.file_for_port(port))
     }
 }
 
@@ -69,16 +110,24 @@ impl ServerToken {
     /// to the user's [`TokenDir`] under the listener's real port. A chosen token writes no file.
     /// An environment variable that holds an invalid token is an error, not a fallback.
     pub fn establish(name: &ChannelName, listener: &TcpListener, flag: Option<Token>) -> std::io::Result<Self> {
-        let _ = (name, listener, flag);
-        unimplemented!("red")
+        let chosen = match flag {
+            Some(token) => Some(token),
+            None => env_token(name)?,
+        };
+        Self::establish_with(listener, chosen, TokenDir::for_user(name).as_ref())
     }
 
     /// [`ServerToken::establish`] with the chosen token and the folder given: `chosen` is used as
     /// is; with none, a generated token goes to `dir` (no `dir` is an error, so the app never runs
     /// with a token nobody can read).
     pub fn establish_with(listener: &TcpListener, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
-        let _ = (listener, chosen, dir);
-        unimplemented!("red")
+        if let Some(token) = chosen {
+            return Ok(Self { token, file: None });
+        }
+        let dir = dir.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no user folder for the control token"))?;
+        let token = Token::generate()?;
+        let file = dir.write_for(listener, &token)?;
+        Ok(Self { token, file: Some(file) })
     }
 
     pub fn token(&self) -> &Token {
@@ -92,5 +141,37 @@ impl ServerToken {
 
     pub fn into_token(self) -> Token {
         self.token
+    }
+}
+
+/// The token in the app's environment variable: `None` when unset or blank, an error when it is
+/// set to something that is not a [`Token`].
+fn env_token(name: &ChannelName) -> std::io::Result<Option<Token>> {
+    let var = name.env_var();
+    let Some(raw) = std::env::var_os(&var) else { return Ok(None) };
+    let raw = raw.into_string().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{var} is not valid text")))?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    Token::parse(&raw).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{var}: {e}")))
+}
+
+/// The token in the file at `path`; a link or a file without a valid token is an error.
+pub(crate) fn read_token_file(path: &Path) -> std::io::Result<Token> {
+    refuse_link(path)?;
+    let text = std::fs::read_to_string(path)?;
+    Token::parse(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+}
+
+/// An error when `path` is a link (a junction on Windows counts); nothing there is fine.
+fn refuse_link(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is a link; the control token is never written or read through one", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
