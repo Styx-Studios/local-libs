@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::control_auth::{ClientAuth, TokenSource};
 use crate::jsonrpc::read_line_capped;
 
 /// The control port the apps use when given none.
@@ -32,6 +33,8 @@ const MAX_REPLY_BYTES: usize = 256 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 /// How long a reply may take. The apps answer within 60 s (their own timeout); leave headroom.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long an app has to answer the token.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The address `--connect` names: `PORT` (loopback), `HOST:PORT`, or `localhost:PORT`. Anything
 /// that isn't a loopback host is refused: this channel is a local one.
@@ -64,6 +67,8 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 /// A running app, reached through its loopback control port.
 pub struct Remote {
     addr: String,
+    /// The token sent first on every connection, for an app whose channel requires one.
+    auth: Option<ClientAuth>,
     conn: Option<(BufReader<TcpStream>, TcpStream)>,
     next_id: u64,
 }
@@ -80,7 +85,23 @@ impl Remote {
     /// An app that may not be running yet: the first call tries, and every call tries again, so an
     /// MCP client that starts before the app works once the app opens its port.
     pub fn lazy(addr: &str) -> Self {
-        Self { addr: addr.to_string(), conn: None, next_id: 1 }
+        Self { addr: addr.to_string(), auth: None, conn: None, next_id: 1 }
+    }
+
+    /// An app whose control channel requires a token ([`crate::control_auth`]): like
+    /// [`Remote::lazy`], and every connection first sends the token `source` finds (looked up
+    /// again on each reconnection, so a restarted app's new token is picked up). The token only
+    /// goes to loopback addresses; when `addr` resolves to several, a connection or a handshake
+    /// that fails moves on to the next.
+    pub fn lazy_authenticated(addr: &str, source: TokenSource) -> Self {
+        Self { auth: Some(ClientAuth { source, handshake_timeout: HANDSHAKE_TIMEOUT }), ..Self::lazy(addr) }
+    }
+
+    /// [`Remote::lazy_authenticated`], connecting (and authenticating) now.
+    pub fn connect_authenticated(addr: &str, source: TokenSource) -> std::io::Result<Self> {
+        let mut r = Self::lazy_authenticated(addr, source);
+        r.reconnect()?;
+        Ok(r)
     }
 
     pub fn addr(&self) -> &str {

@@ -9,6 +9,8 @@ description = "MCP plumbing for the Craft apps: stdio server skeleton, job/batch
 
 [dependencies]
 serde_json = { workspace = true }
+# The control channel's generated token: 256 random bits from the operating system.
+getrandom = "0.4"
 
 [lints]
 workspace = true
