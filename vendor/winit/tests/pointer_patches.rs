@@ -65,3 +65,25 @@ fn wayland_pixel_wheels_report_moved() {
         "axis events don't take their phase from the scroll source"
     );
 }
+
+// Which `WM_MOUSEMOVE` becomes `CursorMoved` is plain Rust, so its tests run here on every system.
+#[path = "../src/platform_impl/windows/pointer_move.rs"]
+mod pointer_move;
+
+#[test]
+fn windows_entering_moves_report_the_position() {
+    // winit drops a `WM_MOUSEMOVE` to the position it already has (spurious moves). When a file
+    // dialog covered a still pointer, `WM_MOUSELEAVE` sent `CursorLeft` (egui-winit forgets the
+    // position) and the move back to the same point was dropped: the app got `CursorEntered`, which
+    // carries no position, and egui dropped the next click (Local Mindmap, "Don't save" after a
+    // failed open). A move that enters the window always reports `CursorMoved`.
+    assert!(pointer_move::reports_moved(true, Some(&(4, 2)), &(4, 2)));
+    let event_loop = source("windows/event_loop.rs");
+    let mouse_move = section(&event_loop, "WM_MOUSEMOVE => {", "WM_MOUSELEAVE => {");
+    assert!(
+        mouse_move.contains("let entered = matches!(kind, PointerMoveKind::Enter);")
+            && mouse_move
+                .contains("super::pointer_move::reports_moved(\n                    entered,"),
+        "WM_MOUSEMOVE doesn't ask `pointer_move::reports_moved` with the entry"
+    );
+}
