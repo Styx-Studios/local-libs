@@ -35,6 +35,8 @@
 
 mod probe;
 #[cfg(test)]
+mod probe_tests;
+#[cfg(test)]
 mod tests;
 
 use eframe::{
@@ -42,7 +44,7 @@ use eframe::{
     egui_wgpu::WgpuSetup,
     wgpu::{Backends, DeviceType, Dx12Compiler},
 };
-pub use probe::probe_dx12;
+pub use probe::{meets_limits, probe_descriptor, probe_dx12};
 
 /// What the probe learned about one DirectX 12 adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,3 +171,6 @@ pub fn configure_for(
     }
     Some(Choice { backends, basis })
 }
+
+/// Skeleton (round 2): puts `backends` in the instance eframe will create.
+pub fn set_backends(_options: &mut NativeOptions, _backends: Backends) {}

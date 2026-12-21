@@ -62,7 +62,9 @@ fn no_dx12_adapter_uses_opengl() {
 
 #[test]
 fn warp_alone_adds_opengl_and_keeps_dx12_as_last_resort() {
-    // wgpu prefers any GPU over WARP, so DirectX 12 is only picked when OpenGL has nothing.
+    // With a power preference (eframe's default is `HighPerformance`) wgpu picks any GPU over WARP,
+    // so DirectX 12 is only picked when OpenGL has nothing. `WGPU_POWER_PREF=none` takes the first
+    // adapter listed, and DirectX 12 is listed before OpenGL: WARP then.
     assert_eq!(choose_backends(None, &[WARP], true), Backends::DX12 | Backends::GL);
 }
 
@@ -232,73 +234,4 @@ fn eframe_default_would_load_vulkan_and_gl() {
     let (backends, _) = instance(&NativeOptions::default()).unwrap_or((Backends::empty(), Dx12Compiler::Fxc));
     assert!(backends.contains(Backends::VULKAN), "eframe's default no longer includes Vulkan: {backends:?}");
     assert!(backends.contains(Backends::GL), "eframe's default no longer includes GL: {backends:?}");
-}
-
-/// Pending until another thread sets `done` and wakes the waker it left; counts its polls.
-struct WakeLater {
-    polls: usize,
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
-}
-
-impl std::future::Future for WakeLater {
-    type Output = usize;
-
-    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.polls += 1;
-        if self.done.load(SeqCst) {
-            return std::task::Poll::Ready(self.polls);
-        }
-        *self.waker.lock().unwrap() = Some(cx.waker().clone());
-        if self.done.load(SeqCst) { std::task::Poll::Ready(self.polls) } else { std::task::Poll::Pending }
-    }
-}
-
-#[test]
-fn block_on_waits_for_a_wake_from_another_thread() {
-    use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering::SeqCst};
-    assert_eq!(probe::block_on(std::future::ready(7)), 7);
-    let pending = WakeLater { polls: 0, done: Arc::new(AtomicBool::new(false)), waker: Arc::new(Mutex::new(None)) };
-    let (done, slot) = (pending.done.clone(), pending.waker.clone());
-    let waker_thread = std::thread::spawn(move || {
-        // Wait for the first poll to leave its waker, then finish and wake it.
-        let waker = loop {
-            if let Some(waker) = slot.lock().unwrap().take() {
-                break waker;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        // Long enough for an executor that polls without waiting for the wake to show it.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        done.store(true, SeqCst);
-        waker.wake();
-    });
-    // Once to start, once after the wake (a spurious unpark may add one): no busy polling.
-    let polls = probe::block_on(pending);
-    assert!((2..=4).contains(&polls), "polled {polls} times");
-    assert!(waker_thread.join().is_ok());
-}
-
-#[cfg(not(windows))]
-#[test]
-fn the_probe_finds_nothing_where_wgpu_has_no_dx12() {
-    assert_eq!(probe_dx12(&NativeOptions::default()), Vec::new());
-}
-
-/// The real probe on this machine: the adapters it finds and how long it takes. It loads the
-/// DirectX 12 driver and depends on the GPU, so it only runs when asked:
-/// `cargo test -p craft-platform --all-features probe_on_this_machine -- --ignored --nocapture`.
-#[test]
-#[ignore = "loads this machine's DirectX 12 driver; run by hand to measure the probe"]
-fn probe_on_this_machine() {
-    let mut options = NativeOptions::default();
-    configure_for(&mut options, WINDOWS, Some(Backends::DX12), None, |_| Vec::new());
-    for round in 0..3 {
-        let start = std::time::Instant::now();
-        let adapters = probe_dx12(&options);
-        let elapsed = start.elapsed();
-        println!("probe {round}: {elapsed:?}, {adapters:?}, backends {:?}", choose_backends(None, &adapters, true));
-        assert!(!choose_backends(None, &adapters, true).contains(Backends::VULKAN));
-    }
 }
