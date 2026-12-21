@@ -7,9 +7,9 @@
 //! app opens its port instead of losing the server for its whole session.
 //!
 //! [`normalize_addr`] is what `mcp --connect PORT` takes: a bare port becomes loopback, and a host
-//! that isn't loopback is refused. A loopback port is not authentication, and this crate does not
-//! pretend it is: an app that wants a key adds one to its own protocol, and the bridge carries what
-//! the app's control channel asks for.
+//! that isn't loopback is refused. A loopback port is not authentication: an app whose channel
+//! requires a token ([`crate::control_auth`]) is reached with [`Remote::lazy_authenticated`], which
+//! sends the token first on every connection and only to loopback addresses.
 
 use std::io::{BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
