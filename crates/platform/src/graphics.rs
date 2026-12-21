@@ -18,10 +18,17 @@
 //! | 32-bit build (not probed)                 | `GL`          |
 //!
 //! A GPU too old for a DirectX 12 driver (Intel's 4th generation on Windows 11) still has an
-//! OpenGL one, so it is drawn on the GPU rather than by WARP on the CPU; an AMD GPU with a driver
-//! shows up as a DirectX 12 adapter and stays on DirectX 12, away from `atio6axx.dll`. The probe
-//! ([`probe_dx12`]) is a short-lived DirectX 12-only instance, dropped before eframe creates the
-//! window's.
+//! OpenGL one, so it is drawn on the GPU rather than by WARP on the CPU. An AMD GPU with a DirectX
+//! 12 driver shows up as a DirectX 12 adapter and stays on DirectX 12, away from `atio6axx.dll`.
+//! The risk that stays: a machine with no DirectX 12 GPU (a Radeon older than GCN, whose OpenGL
+//! driver is `atio6axx.dll`; a hypervisor's display adapter) whose OpenGL driver faults while
+//! loading used to open on WARP and now falls before the window; `WGPU_BACKEND=dx12` brings WARP
+//! back. The probe ([`probe_dx12`]) is a short-lived DirectX 12-only instance, dropped before
+//! eframe creates the window's.
+//!
+//! `configure` logs each adapter the probe finds (name, type, driver, limits) and its decision, at
+//! `info`; at `warn` when DirectX 12 lists no adapter at all, not even WARP (an instance that did not
+//! initialize, such as `WGPU_DX12_COMPILER=dxc` with no `dxcompiler.dll`, which turns into OpenGL).
 //!
 //! DirectX 12 shaders compile with FXC, the compiler that is part of Windows: wgpu's `Auto` loads
 //! whichever `dxcompiler.dll` the DLL search path finds, another program's included, and without
@@ -30,8 +37,8 @@
 //! keep eframe's default.
 //!
 //! Use: `craft_platform::graphics::configure(&mut options)` on the `eframe::NativeOptions`, once,
-//! before `eframe::run_native`. It returns what it chose ([`Choice`]), for the app's log and for a
-//! second start with [`fallback_backends`].
+//! before `eframe::run_native`. It returns what it chose ([`Choice`]), for a second start with
+//! [`fallback_backends`] and [`set_backends`].
 
 mod probe;
 #[cfg(test)]
@@ -96,8 +103,9 @@ pub struct Choice {
 /// An explicit `backend_override` (`WGPU_BACKEND`) always wins. Otherwise DirectX 12 alone, as long
 /// as `dx12_graphics` and `dx12_adapters` (what [`probe_dx12`] found) has a hardware GPU with
 /// eframe's limits. With WARP alone, OpenGL is added and DirectX 12 stays as the last resort of a
-/// machine with no OpenGL driver either (a virtual machine): wgpu prefers any GPU over a software
-/// adapter. With no adapter, or only GPUs short of the limits, OpenGL alone, so a DirectX 12 GPU
+/// machine with no OpenGL driver either (a virtual machine): with a power preference (eframe's
+/// default is `HighPerformance`) wgpu picks any GPU over a software adapter. `WGPU_POWER_PREF=none`
+/// takes the first adapter listed instead, and DirectX 12 is listed before OpenGL: WARP then. With no adapter, or only GPUs short of the limits, OpenGL alone, so a DirectX 12 GPU
 /// that would fail device creation isn't picked over the OpenGL one. Never Vulkan unless asked.
 pub fn choose_backends(backend_override: Option<Backends>, dx12_adapters: &[Dx12Adapter], dx12_graphics: bool) -> Backends {
     if let Some(backends) = backend_override {
@@ -155,7 +163,8 @@ pub fn configure_for(
         return None;
     };
     // First, so the probe's instance doesn't load a stray `dxcompiler.dll` either.
-    create.instance_descriptor.backend_options.dx12.shader_compiler = compiler_override.unwrap_or(Dx12Compiler::Fxc);
+    let compiler = compiler_override.unwrap_or(Dx12Compiler::Fxc);
+    create.instance_descriptor.backend_options.dx12.shader_compiler = compiler.clone();
     let basis = match backend_override {
         Some(_) => Basis::Override,
         None if !dx12_graphics => Basis::NoDx12Graphics,
@@ -166,11 +175,22 @@ pub fn configure_for(
         Basis::Override | Basis::NoDx12Graphics => &[],
     };
     let backends = choose_backends(backend_override, adapters, dx12_graphics);
-    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-        create.instance_descriptor.backends = backends;
+    set_backends(options, backends);
+    match &basis {
+        Basis::Probed(found) if found.is_empty() => log::warn!(
+            "graphics: DirectX 12 listed no adapter, not even WARP (did its instance fail to initialize? a \
+             WGPU_DX12_COMPILER whose DLL is missing, for one); backends {backends:?}, DirectX 12 compiler {compiler:?}"
+        ),
+        _ => log::info!("graphics: backends {backends:?} from {basis:?}, DirectX 12 compiler {compiler:?}"),
     }
     Some(Choice { backends, basis })
 }
 
-/// Skeleton (round 2): puts `backends` in the instance eframe will create.
-pub fn set_backends(_options: &mut NativeOptions, _backends: Backends) {}
+/// Puts `backends` in the instance eframe will create from `options`, and nothing else: for a
+/// second start with [`fallback_backends`]. A setup the app supplies itself (`WgpuSetup::Existing`)
+/// is left alone.
+pub fn set_backends(options: &mut NativeOptions, backends: Backends) {
+    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+        create.instance_descriptor.backends = backends;
+    }
+}
