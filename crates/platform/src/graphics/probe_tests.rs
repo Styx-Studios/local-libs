@@ -71,9 +71,11 @@ fn the_limits_check_compares_what_is_required_with_what_is_offered() {
 fn an_existing_setup_is_left_alone() {
     use eframe::{
         egui_wgpu::WgpuSetupExisting,
-        wgpu::{DeviceDescriptor, Instance, InstanceDescriptor, RequestAdapterOptions},
+        wgpu::{DeviceDescriptor, Instance, RequestAdapterOptions},
     };
-    let instance = Instance::new(InstanceDescriptor { backends: Backends::DX12, ..InstanceDescriptor::new_without_display_handle() });
+    // The probe's own instance: DirectX 12 with FXC, never a `dxcompiler.dll` from the DLL path.
+    let descriptor = probe_descriptor(&windows_options(), Backends::all()).expect("a DirectX 12 build");
+    let instance = Instance::new(descriptor);
     let warp = RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() };
     let adapter = probe::block_on(instance.request_adapter(&warp)).expect("WARP, the DirectX 12 software adapter");
     let (device, queue) = probe::block_on(adapter.request_device(&DeviceDescriptor::default())).expect("a WARP device");
@@ -208,14 +210,32 @@ fn configure_reads_the_environment_and_probes() {
 
 // --- `set_backends` ---
 
+/// Options that never went through `configure` (eframe's default compiler is `Auto`), as a
+/// second start may build them: the backends, and the compiler rule of `configure` with them.
 #[test]
-fn set_backends_writes_the_instance_backends_and_nothing_else() {
+fn set_backends_writes_the_backends_and_the_compiler_rule() {
     for backends in [Backends::GL, Backends::DX12, Backends::DX12 | Backends::GL] {
-        let mut options = windows_options();
-        set_backends(&mut options, backends);
-        let WgpuSetup::CreateNew(create) = &options.wgpu_options.wgpu_setup else { panic!("CreateNew") };
-        assert_eq!(create.instance_descriptor.backends, backends);
-        assert!(matches!(create.instance_descriptor.backend_options.dx12.shader_compiler, Dx12Compiler::Fxc));
+        let mut options = NativeOptions::default();
+        set_backends_for(&mut options, backends, None);
+        assert!(matches!(instance_of(&options), Some((b, Dx12Compiler::Fxc)) if b == backends), "{backends:?}: {:?}", instance_of(&options));
+        let mut options = NativeOptions::default();
+        set_backends_for(&mut options, backends, Some(Dx12Compiler::Auto));
+        assert!(matches!(instance_of(&options), Some((b, Dx12Compiler::Auto)) if b == backends));
+    }
+    // The public one reads `WGPU_DX12_COMPILER`: without it, FXC.
+    if Dx12Compiler::from_env().is_none() {
+        let mut options = NativeOptions::default();
+        set_backends(&mut options, Backends::DX12);
+        assert!(matches!(instance_of(&options), Some((Backends::DX12, Dx12Compiler::Fxc))), "{:?}", instance_of(&options));
+    }
+}
+
+fn instance_of(options: &NativeOptions) -> Option<(Backends, Dx12Compiler)> {
+    match &options.wgpu_options.wgpu_setup {
+        WgpuSetup::CreateNew(create) => {
+            Some((create.instance_descriptor.backends, create.instance_descriptor.backend_options.dx12.shader_compiler.clone()))
+        }
+        WgpuSetup::Existing(_) => None,
     }
 }
 
@@ -248,8 +268,10 @@ impl Future for WakeLater {
         if self.done.load(SeqCst) {
             return Poll::Ready(self.polls);
         }
+        // `done` is not read again here: the wake that follows it is what brings the next poll, so
+        // the count is exactly 2 whatever the threads' timing.
         *self.waker.lock().unwrap() = Some(cx.waker().clone());
-        if self.done.load(SeqCst) { Poll::Ready(self.polls) } else { Poll::Pending }
+        Poll::Pending
     }
 }
 
@@ -271,9 +293,9 @@ fn block_on_waits_for_a_wake_from_another_thread() {
         done.store(true, SeqCst);
         waker.wake();
     });
-    // Once to start, once after the wake (a spurious unpark may add one): no busy polling.
+    // Once to start, once after the wake: no busy polling, and a spurious unpark is not a wake.
     let polls = within_five_seconds("a wake from another thread", move || probe::block_on(pending));
-    assert!((2..=4).contains(&polls), "polled {polls} times");
+    assert_eq!(polls, 2, "polled {polls} times");
     assert!(waker_thread.join().is_ok());
 }
 

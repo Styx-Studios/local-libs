@@ -194,3 +194,8 @@ pub fn set_backends(options: &mut NativeOptions, backends: Backends) {
         create.instance_descriptor.backends = backends;
     }
 }
+
+/// Skeleton (round 3): [`set_backends`] with the compiler choice passed in.
+pub(crate) fn set_backends_for(options: &mut NativeOptions, backends: Backends, _compiler_override: Option<Dx12Compiler>) {
+    set_backends(options, backends);
+}
