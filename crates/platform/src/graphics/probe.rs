@@ -22,7 +22,7 @@ use std::{
 /// has no DirectX 12 backend (every platform but Windows) or `options` brings an instance of its
 /// own (`WgpuSetup::Existing`).
 ///
-/// The probe's instance is [`probe_descriptor`]'s: DirectX 12 alone, so it loads no Vulkan or
+/// The probe's instance is `probe_descriptor`'s: DirectX 12 alone, so it loads no Vulkan or
 /// OpenGL driver, with the shader compiler the window will use. It does load the DirectX 12 driver
 /// of each GPU, the one the window would use. The instance and its adapters are dropped before this
 /// returns.
@@ -39,13 +39,7 @@ pub fn probe_dx12(options: &NativeOptions) -> Vec<Dx12Adapter> {
         .map(|adapter| {
             let info = adapter.get_info();
             let meets = meets_limits(&(create.device_descriptor)(adapter).required_limits, &adapter.limits());
-            log::info!(
-                "graphics: DirectX 12 adapter {:?} ({:?}, driver {:?} {:?}), limits ok: {meets}",
-                info.name,
-                info.device_type,
-                info.driver,
-                info.driver_info
-            );
+            log::info!("graphics: DirectX 12 adapter {:?} ({:?}, driver {:?}), limits ok: {meets}", info.name, info.device_type, info.driver);
             Dx12Adapter { device_type: info.device_type, meets_limits: meets }
         })
         .collect()
@@ -57,7 +51,7 @@ pub fn probe_dx12(options: &NativeOptions) -> Vec<Dx12Adapter> {
 /// `None` when `enabled_backends` (`Instance::enabled_backend_features()`, the backends this build
 /// has) lacks DirectX 12, since `Instance::new` panics with no backend for the platform, or when
 /// `options` brings an instance of its own.
-pub fn probe_descriptor(options: &NativeOptions, enabled_backends: Backends) -> Option<InstanceDescriptor> {
+pub(super) fn probe_descriptor(options: &NativeOptions, enabled_backends: Backends) -> Option<InstanceDescriptor> {
     if !enabled_backends.contains(Backends::DX12) {
         return None;
     }
@@ -73,7 +67,7 @@ pub fn probe_descriptor(options: &NativeOptions, enabled_backends: Backends) -> 
 }
 
 /// Whether an adapter that `offered` these limits can create a device that `required` those.
-pub fn meets_limits(required: &Limits, offered: &Limits) -> bool {
+pub(super) fn meets_limits(required: &Limits, offered: &Limits) -> bool {
     required.check_limits(offered)
 }
 
