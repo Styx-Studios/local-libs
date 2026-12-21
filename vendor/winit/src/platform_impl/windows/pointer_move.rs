@@ -10,7 +10,9 @@
 /// gone, and `CursorEntered` carries no position, so without a `CursorMoved` the app has none until
 /// the pointer moves again. That happens when the pointer comes back to the point it left from: a
 /// file dialog opened over a still pointer and closed, or a synthetic click with no motion; egui
-/// then drops the click.
+/// then drops the click. The other half of the rule is in `WM_MOUSELEAVE`, which forgets `last`
+/// (`None` here), so the move after any `CursorLeft` counts, also when it is no entry because the
+/// leave could not clear the window's `IN_WINDOW` flag.
 pub(crate) fn reports_moved<P: PartialEq>(entered: bool, last: Option<&P>, position: &P) -> bool {
     entered || last != Some(position)
 }

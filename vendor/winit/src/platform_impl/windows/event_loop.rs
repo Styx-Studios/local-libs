@@ -1739,6 +1739,9 @@ unsafe fn public_window_callback_inner(
             use crate::event::WindowEvent::CursorLeft;
             {
                 let mut w = userdata.window_state_lock();
+                // Craft patch W44: `CursorLeft` makes the app forget the position, so the next move
+                // reports one, even at the same point and even if the flag change below fails.
+                w.mouse.last_position = None;
                 w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false)).ok();
             }
 
