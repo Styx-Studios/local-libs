@@ -1,6 +1,7 @@
 //! The probe's instance, the real probe, `configure` reading the environment, `set_backends` and
 //! the probe's executor.
 
+use super::probe::{meets_limits, probe_descriptor};
 use super::*;
 use eframe::wgpu::{InstanceFlags, Limits};
 use std::{

@@ -51,7 +51,7 @@ use eframe::{
     egui_wgpu::WgpuSetup,
     wgpu::{Backends, DeviceType, Dx12Compiler},
 };
-pub use probe::{meets_limits, probe_descriptor, probe_dx12};
+pub use probe::probe_dx12;
 
 /// What the probe learned about one DirectX 12 adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,8 +105,9 @@ pub struct Choice {
 /// eframe's limits. With WARP alone, OpenGL is added and DirectX 12 stays as the last resort of a
 /// machine with no OpenGL driver either (a virtual machine): with a power preference (eframe's
 /// default is `HighPerformance`) wgpu picks any GPU over a software adapter. `WGPU_POWER_PREF=none`
-/// takes the first adapter listed instead, and DirectX 12 is listed before OpenGL: WARP then. With no adapter, or only GPUs short of the limits, OpenGL alone, so a DirectX 12 GPU
-/// that would fail device creation isn't picked over the OpenGL one. Never Vulkan unless asked.
+/// takes the first adapter listed instead, and DirectX 12 is listed before OpenGL: WARP then.
+/// With no adapter, or only GPUs short of the limits, OpenGL alone, so a DirectX 12 GPU that would
+/// fail device creation isn't picked over the OpenGL one. Never Vulkan unless asked.
 pub fn choose_backends(backend_override: Option<Backends>, dx12_adapters: &[Dx12Adapter], dx12_graphics: bool) -> Backends {
     if let Some(backends) = backend_override {
         return backends;
@@ -175,7 +176,7 @@ pub fn configure_for(
         Basis::Override | Basis::NoDx12Graphics => &[],
     };
     let backends = choose_backends(backend_override, adapters, dx12_graphics);
-    set_backends(options, backends);
+    set_backends_for(options, backends, Some(compiler.clone()));
     match &basis {
         Basis::Probed(found) if found.is_empty() => log::warn!(
             "graphics: DirectX 12 listed no adapter, not even WARP (did its instance fail to initialize? a \
@@ -186,16 +187,19 @@ pub fn configure_for(
     Some(Choice { backends, basis })
 }
 
-/// Puts `backends` in the instance eframe will create from `options`, and nothing else: for a
-/// second start with [`fallback_backends`]. A setup the app supplies itself (`WgpuSetup::Existing`)
-/// is left alone.
+/// Puts `backends` in the instance eframe will create from `options`, with the DirectX 12 shader
+/// compiler rule of [`configure`]: `WGPU_DX12_COMPILER`, else FXC. For a second start with
+/// [`fallback_backends`], so options that never went through `configure` are safe too (eframe's
+/// own default compiler is `Auto`). A setup the app supplies itself (`WgpuSetup::Existing`) is
+/// left alone.
 pub fn set_backends(options: &mut NativeOptions, backends: Backends) {
-    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-        create.instance_descriptor.backends = backends;
-    }
+    set_backends_for(options, backends, Dx12Compiler::from_env());
 }
 
-/// Skeleton (round 3): [`set_backends`] with the compiler choice passed in.
-pub(crate) fn set_backends_for(options: &mut NativeOptions, backends: Backends, _compiler_override: Option<Dx12Compiler>) {
-    set_backends(options, backends);
+/// [`set_backends`] with the compiler choice passed in (`compiler_override`, else FXC).
+pub(crate) fn set_backends_for(options: &mut NativeOptions, backends: Backends, compiler_override: Option<Dx12Compiler>) {
+    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+        create.instance_descriptor.backends = backends;
+        create.instance_descriptor.backend_options.dx12.shader_compiler = compiler_override.unwrap_or(Dx12Compiler::Fxc);
+    }
 }
