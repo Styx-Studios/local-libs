@@ -14,9 +14,11 @@ is the same in every app:
 | `server` | `Server<H>` over stdio in front of a `Handler` the app implements (its tools, resources, prompts and the calls that run them). |
 | `script` | `run --script job.json`: a JSON array or JSON Lines of steps, and the `"$N.path"` references between them. |
 | `automation` | The `--automation-read-root` / `--automation-write-root` flags and the containment check they promise. |
-| `remote` | The bridge to a running app over its loopback JSON control channel (`mcp --connect PORT`). |
+| `control_auth` | The token every connection to an app's control channel sends first: the server's handshake (`Gate`), the per-port token file (`ServerToken`, `TokenDir`), the client's lookup (`TokenSource`) and the `--control-token` flag. |
+| `remote` | The bridge to a running app over its loopback JSON control channel (`mcp --connect PORT`), with or without the token. |
 
-The app still owns its commands, document model, renders and control channel. This crate never
+The app still owns its commands, document model, renders and control channel (this crate gives
+it the channel's authentication). This crate never
 draws anything and keeps no state beyond one server's connection.
 
 ## Adopting it in an app
@@ -59,8 +61,76 @@ same ideas. Its engine already enforces the automation roots process-wide, so it
   alternate data stream (`x.svg:evil`) is refused.
 - `mcp --connect PORT` takes a bare port (loopback), `HOST:PORT`, or `localhost:PORT`; a host that
   isn't loopback is refused.
-- A loopback port is **not authentication**. An app that needs a key adds one to its own control
-  protocol; this crate doesn't pretend a local port is private.
+- A loopback port is **not authentication**: anything on the machine, and a web page posting to
+  `127.0.0.1`, reaches it. A control channel that can write files or run commands requires a token
+  (below).
+
+## Authenticated control channel (`control_auth`)
+
+The first line of every connection is
+`{"id":…,"method":"auth","params":{"token":"…"}}`. The right token is answered
+`{"id":…,"ok":true,"result":{"authenticated":true}}`; anything else (a wrong or missing token, a
+line that is not JSON, another method, more than 4096 bytes before the newline, no complete line
+within 10 s) gets `{"ok":false,"error":"authentication required"}` and the connection is closed
+before anything it sent runs. This is the wire format Local Sheets and Local Slides already speak.
+
+- **The token** (`Token`) has at least 16 characters and no control characters; a generated one is
+  256 random bits from the operating system (`getrandom`), as 64 hex characters. `Debug` never
+  shows it. Comparison is constant-time.
+- **Where it comes from** (`ServerToken::establish`): `--control-token VALUE` (`take_token_flag`:
+  a missing value, a value starting with `--`, a short one or the flag twice is an error), else
+  the app's variable (`<APP>_CONTROL_TOKEN`, from `ChannelName`), else a generated one written to
+  the user's folder: `%USERPROFILE%\.<app>` on Windows, `$XDG_RUNTIME_DIR/<app>` or
+  `~/.cache/<app>` elsewhere (0700, file 0600), file `control-<port>.token`. The port is the one
+  the listener really has, so `--control 0` writes a file the client finds. A folder or leftover
+  file that is a link is refused; a leftover file is replaced, never reused. A chosen token
+  writes no file.
+- **Waiting connections** have a pool of their own (`AuthLimits::max_pending`, 16): past it a new
+  connection is answered `{"ok":false,"error":"busy: too many connections waiting to authenticate"}`
+  and closed. They never take a place of the app's own connection limit, and none holds a thread
+  past `AuthLimits::timeout`.
+- **The client** (`TokenSource::for_app`) reads the file the user named, else the variable, else
+  the file for the port, again at every reconnection. The token is only sent to loopback
+  addresses (checked on each resolved address); when a name resolves to several, a failed
+  connection or handshake moves on to the next.
+
+The server, in the app (one thread per admitted connection; the app keeps its own limit for
+authenticated ones):
+
+```rust
+use craft_mcp::control_auth::{ChannelName, Gate, ServerToken, take_token_flag};
+
+let (flag, args) = take_token_flag(std::env::args().skip(1).collect())?;
+let name = ChannelName::new("localsheets")?;
+let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+let token = ServerToken::establish(&name, &listener, flag)?;
+if let Some(file) = token.file() {
+    eprintln!("localsheets: control token in {}", file.display()); // never the token itself
+}
+let gate = Gate::new(token.into_token());
+std::thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+        let Some(admitted) = gate.admit(stream) else { continue }; // answered `busy`
+        std::thread::spawn(move || {
+            let Ok(conn) = admitted.handshake() else { return }; // refused and closed
+            let (reader, writer) = conn.into_parts();
+            serve_requests(reader, writer); // the app's own loop
+        });
+    }
+});
+```
+
+The client (`mcp --connect PORT`, a CLI):
+
+```rust
+use craft_mcp::control_auth::{ChannelName, TokenSource};
+use craft_mcp::remote::{Remote, normalize_addr};
+
+let name = ChannelName::new("localsheets")?;
+let addr = normalize_addr(&connect)?;
+let mut app = Remote::lazy_authenticated(&addr, TokenSource::for_app(&name, token_file));
+let state = app.call("document.inspect", serde_json::json!({}))?;
+```
 
 ## Deliberate limits
 

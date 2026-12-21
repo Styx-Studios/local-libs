@@ -90,6 +90,7 @@ impl Gate {
         let max = self.limits.max_pending;
         if self.pending.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).is_err() {
             // A fresh socket's send buffer is empty, so this short line never waits on the peer.
+            // Best effort: the connection closes either way, and a peer gone already loses nothing.
             let mut stream = stream;
             let _ = stream.set_write_timeout(Some(self.limits.refused_grace.max(Duration::from_millis(1))));
             let _ = writeln!(stream, "{}", json!({"ok": false, "error": BUSY}));
