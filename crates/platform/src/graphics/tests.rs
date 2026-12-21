@@ -182,13 +182,12 @@ fn other_platforms_keep_eframes_default_and_never_probe() {
 
 #[test]
 fn the_current_platform_is_the_one_this_was_built_for() {
-    match Platform::CURRENT {
-        Platform::Windows { dx12_graphics } => {
-            assert!(cfg!(windows));
-            assert_eq!(dx12_graphics, cfg!(not(target_arch = "x86")));
-        }
-        Platform::Other => assert!(!cfg!(windows)),
-    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    assert_eq!(Platform::CURRENT, WINDOWS);
+    #[cfg(all(windows, target_arch = "x86"))]
+    assert_eq!(Platform::CURRENT, WINDOWS_X86);
+    #[cfg(not(windows))]
+    assert_eq!(Platform::CURRENT, Platform::Other);
 }
 
 // --- The DirectX 12 shader compiler ---
