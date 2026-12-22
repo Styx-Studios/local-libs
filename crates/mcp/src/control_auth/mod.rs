@@ -15,7 +15,8 @@
 //! - [`Gate`]: the server side: [`Gate::accept_loop`] runs the handshake of every connection,
 //!   with a small pool of places for connections that have not authenticated yet (the oldest
 //!   gives way to a new one) and a limit of authenticated ones, and hands each authenticated
-//!   connection to the app's request loop. [`refuse_and_close`] is the app's refusal of a line.
+//!   connection to the app's request loop. [`Gate::refuse_and_close`] is the app's refusal of a line;
+//!   [`Gate::on_event`] tells the app what happened.
 //! - [`TokenSource`] and [`crate::remote::Remote::lazy_authenticated`]: the client side, which
 //!   finds the token and sends it to one loopback address per connection (a host name only to
 //!   its IPv4 loopback addresses); [`ConnectError`] says why it could not.
@@ -25,9 +26,11 @@
 //! - `testing` (feature `testing`): temporary token folders and isolated child processes for an
 //!   app's own tests.
 
+mod accept;
 mod client;
 mod connect;
 mod error;
+mod events;
 mod flag;
 mod gate;
 mod handshake;
@@ -47,12 +50,14 @@ use serde_json::{Value, json};
 
 pub(crate) use client::ClientAuth;
 pub use client::{Lookup, TokenSource};
-pub(crate) use connect::{Dial, authenticated_connection};
+pub(crate) use connect::{Dial, authenticated_connection, connect_failure};
 pub use connect::{connect_first, loopback_candidates};
 pub use error::ConnectError;
 pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
+pub use accept::AcceptLoop;
+pub use events::{GateEvent, HandshakeOutcome};
 pub use gate::Gate;
-pub use handshake::{Admitted, Authenticated, AuthenticatedPlace, HandshakeError, refuse_and_close};
+pub use handshake::{Admitted, Authenticated, AuthenticatedPlace, HandshakeError};
 pub use limits::{AuthLimits, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
 pub use server_token::ServerToken;
 pub use token_file::TokenDir;

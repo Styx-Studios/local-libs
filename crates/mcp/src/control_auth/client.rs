@@ -2,12 +2,14 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use super::token_file::read_token_file;
+use super::token_file::{read_token_file, refuse_link};
 use super::{ChannelName, ConnectError, Token, TokenDir, parse_env_value};
 
-/// Where a client finds the token of the app it connects to. `Debug` never shows a token.
+/// Where a client finds the token of the app it connects to. `Debug` never shows a token. Not
+/// `#[non_exhaustive]`: apps build it and may match it, and a new source must stop their build
+/// until each decides.
 #[derive(Debug, Clone)]
 pub enum TokenSource {
     /// A token the caller already has.
@@ -109,22 +111,48 @@ impl TokenSource {
             Ok(None) => {}
             Err(e) => return Err(ConnectError::BadToken(e.clone())),
         }
-        for dir in &lookup.dirs {
-            match dir.read_port(port) {
-                Ok(token) => return Ok(token),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(ConnectError::BadToken(format!("the control token file for port {port}: {e}"))),
+        match lookup.locate(port)? {
+            Some((token, _)) => Ok(token),
+            None if lookup.dirs.is_empty() => Err(ConnectError::NoToken(format!("no control token: set {}", lookup.env_var))),
+            None => Err(ConnectError::NoToken(format!(
+                "no control token: set {}, or start the app on this machine and user (it writes {})",
+                lookup.env_var,
+                lookup.port_files_for(port).join(" or ")
+            ))),
+        }
+    }
+}
+
+impl Lookup {
+    /// Where the files for `port` would be, in the folders' order.
+    pub(crate) fn port_files_for(&self, port: u16) -> Vec<String> {
+        self.dirs.iter().map(|dir| dir.file_for_port(port).display().to_string()).collect()
+    }
+
+    /// The token in the app's file for `port` and the file it came from: of the files there are
+    /// (one per folder), the one modified last, since an earlier run killed in one folder leaves
+    /// an orphan beside the live server's file in the other. `None` when there is no file; a file
+    /// that cannot be read, or a folder or file that is a link, is [`ConnectError::BadToken`].
+    pub(crate) fn locate(&self, port: u16) -> Result<Option<(Token, PathBuf)>, ConnectError> {
+        let bad = |e: std::io::Error| ConnectError::BadToken(format!("the control token file for port {port}: {e}"));
+        let mut newest: Option<(SystemTime, PathBuf)> = None;
+        for dir in &self.dirs {
+            refuse_link(dir.path()).map_err(bad)?;
+            let path = dir.file_for_port(port);
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(bad(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))),
+            };
+            // A time the system cannot give counts as the oldest; the file is still read.
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(when, _)| modified > *when) {
+                newest = Some((modified, path));
             }
         }
-        let var = &lookup.env_var;
-        if lookup.dirs.is_empty() {
-            return Err(ConnectError::NoToken(format!("no control token: set {var}")));
-        }
-        let looked: Vec<String> = lookup.dirs.iter().map(|dir| dir.file_for_port(port).display().to_string()).collect();
-        Err(ConnectError::NoToken(format!(
-            "no control token: set {var}, or start the app on this machine and user (it writes {})",
-            looked.join(" or ")
-        )))
+        let Some((_, path)) = newest else { return Ok(None) };
+        let token = read_token_file(&path).map_err(bad)?;
+        Ok(Some((token, path)))
     }
 }
 

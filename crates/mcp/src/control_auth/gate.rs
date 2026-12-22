@@ -1,4 +1,4 @@
-//! The server side: the gate every connection goes through, and the accept loop around it.
+//! The server side: the gate every connection goes through.
 //!
 //! The accepting thread hands every new connection to [`Gate::admit`], which takes one of the
 //! gate's own places for connections still waiting to authenticate. With every place taken, the
@@ -8,26 +8,43 @@
 //! The connection's thread then calls [`Admitted::handshake`] (see `handshake.rs`). Only an
 //! [`super::Authenticated`] connection reaches the app, within [`AuthLimits::max_authenticated`].
 //!
-//! [`Gate::accept_loop`] is that whole loop; the app gives it its own request loop.
+//! [`Gate::accept_loop`] and [`Gate::spawn`] (see `accept.rs`) are that whole loop; the app gives
+//! them its own request loop.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::BufReader;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
-use super::handshake::Admitted;
+use super::events::{Events, GateEvent, emit};
+use super::handshake::{Admitted, refuse_then_close};
 use super::{AuthLimits, Token};
 
-/// The server's half of the handshake, shared by the accepting thread and the connections.
-#[derive(Debug, Clone)]
+/// The server's half of the handshake, shared by the accepting thread and the connections: the
+/// token, the queue of connections waiting to authenticate, the counts of live handshakes and of
+/// authenticated connections, the limits and the app's event callback.
+#[derive(Clone)]
 pub struct Gate {
-    token: Arc<Token>,
+    pub(crate) token: Arc<Token>,
     waiting: Arc<Mutex<Waiting>>,
-    authenticated: Arc<AtomicUsize>,
-    handshakes: Arc<AtomicUsize>,
-    limits: AuthLimits,
+    pub(crate) authenticated: Arc<AtomicUsize>,
+    pub(crate) handshakes: Arc<AtomicUsize>,
+    pub(crate) limits: AuthLimits,
+    pub(crate) events: Events,
+}
+
+impl fmt::Debug for Gate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gate")
+            .field("pending", &self.pending())
+            .field("handshakes", &self.handshakes())
+            .field("authenticated", &self.authenticated())
+            .field("limits", &self.limits)
+            .field("events", &self.events)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The connections waiting to authenticate, oldest first.
@@ -50,7 +67,16 @@ impl Gate {
             authenticated: Arc::new(AtomicUsize::new(0)),
             handshakes: Arc::new(AtomicUsize::new(0)),
             limits: limits.normalized(),
+            events: Events::default(),
         }
+    }
+
+    /// Call `f` with every [`GateEvent`] (failed accepts, threads that could not start,
+    /// connections closed at the cap or let go, how each handshake ended). `f` runs on the gate's
+    /// threads and must not block. Clones of the gate made before this call do not have it.
+    pub fn on_event(mut self, f: impl Fn(GateEvent) + Send + Sync + 'static) -> Self {
+        self.events = Events(Some(Arc::new(f)));
+        self
     }
 
     /// The limits in force (zeros already read as [`AuthLimits`] documents).
@@ -63,28 +89,32 @@ impl Gate {
         lock(&self.waiting).queue.len()
     }
 
-    /// Authenticated connections holding a place now ([`AuthLimits::max_authenticated`]).
-    pub fn authenticated(&self) -> usize {
-        self.authenticated.load(Ordering::Acquire)
-    }
-
     /// Handshakes alive now (waiting, or being answered and closed): see
     /// [`AuthLimits::max_handshakes`].
     pub fn handshakes(&self) -> usize {
         self.handshakes.load(Ordering::Acquire)
     }
 
+    /// Authenticated connections holding a place now ([`AuthLimits::max_authenticated`]).
+    pub fn authenticated(&self) -> usize {
+        self.authenticated.load(Ordering::Acquire)
+    }
+
     /// Take a place for `stream` among the connections waiting to authenticate. With every place
-    /// taken, the connection that has waited longest gives its place up: its handshake ends with
-    /// [`super::HandshakeError::Evicted`] after it is told [`super::BUSY`]. Call it on the
-    /// accepting thread; it never reads and never waits on a peer.
+    /// taken, the connection that has waited longest gives its place up: unless its token has
+    /// already arrived, its handshake ends with [`super::HandshakeError::Evicted`] after it is told
+    /// [`super::BUSY`]. Call it on the accepting thread; it never reads and never waits on a peer.
     pub fn admit(&self, stream: TcpStream) -> Admitted {
         let evicted = Arc::new(AtomicBool::new(false));
+        let mut let_go = 0;
         let id = {
             let mut waiting = lock(&self.waiting);
             while waiting.queue.len() >= self.limits.max_pending {
                 match waiting.queue.pop_front() {
-                    Some((_, oldest)) => oldest.store(true, Ordering::Release),
+                    Some((_, oldest)) => {
+                        oldest.store(true, Ordering::Release);
+                        let_go += 1;
+                    }
                     None => break,
                 }
             }
@@ -93,53 +123,21 @@ impl Gate {
             waiting.queue.push_back((id, Arc::clone(&evicted)));
             id
         };
+        for _ in 0..let_go {
+            emit(&self.events, GateEvent::LetGo);
+        }
         let place = Place { waiting: Arc::clone(&self.waiting), id, evicted };
         let live = Live::take(&self.handshakes);
-        Admitted::new(stream, place, live, Arc::clone(&self.token), Arc::clone(&self.authenticated), self.limits)
+        Admitted::new(stream, place, live, self)
     }
 
-    /// Serve `listener` for as long as it lives (this call does not return while it accepts): every
-    /// connection is [admitted](Gate::admit) and, on a thread of its own (`control-client`),
-    /// [handshaken](Admitted::handshake); an authenticated one is handed to `serve`, the app's
-    /// request loop, on that thread, with its place among the authenticated connections held until
-    /// `serve` returns. `serve` reads the requests through the reader (it may already hold one the
-    /// client sent with its token) and owns its line limit and its replies; a line it refuses is
-    /// answered with [`super::refuse_and_close`].
-    ///
-    /// A failed accept (out of sockets or handles) waits 50 ms instead of spinning. A connection no
-    /// thread can be started for is closed, which its client reads as a busy app.
-    pub fn accept_loop<F>(&self, listener: TcpListener, serve: F)
-    where
-        F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
-    {
-        let serve = Arc::new(serve);
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else {
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            };
-            let admitted = self.admit(stream);
-            let serve = Arc::clone(&serve);
-            let spawned = std::thread::Builder::new().name("control-client".into()).spawn(move || {
-                // A refused, evicted or busy peer was answered and closed by the handshake.
-                if let Ok(conn) = admitted.handshake() {
-                    conn.serve(|reader, writer| serve(reader, writer));
-                }
-            });
-            // Without a thread the closure was dropped, and with it the connection (closed) and
-            // its waiting place (given back): nothing is left to do for it.
-            drop(spawned);
-        }
-    }
-
-    /// [`Gate::accept_loop`] on a thread of its own (`control-listener`), which lives as long as the
-    /// process: the gate it runs is a clone of this one.
-    pub fn spawn<F>(&self, listener: TcpListener, serve: F) -> std::io::Result<()>
-    where
-        F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
-    {
-        let gate = self.clone();
-        std::thread::Builder::new().name("control-listener".into()).spawn(move || gate.accept_loop(listener, serve)).map(drop)
+    /// Refuse a line of an authenticated client and close, so the client reads why: the app's own
+    /// refusals (a line too long, not JSON, the app closing). Answers `{"ok":false,"error":error}`
+    /// without an id (the client reads it as "nothing was run"), then closes politely, draining for
+    /// this gate's [`AuthLimits::refused_grace`]. A close that skipped the drain could reset the
+    /// connection, and on Windows the reset throws away the refusal.
+    pub fn refuse_and_close(&self, reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, error: &str) {
+        refuse_then_close(reader, writer, error, self.limits.refused_grace);
     }
 }
 
@@ -176,7 +174,7 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    /// A newer connection took this place: the handshake ends, with [`super::BUSY`].
+    /// A newer connection took this place.
     pub(crate) fn evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
     }

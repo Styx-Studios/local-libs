@@ -6,9 +6,12 @@ use std::time::Duration;
 
 /// Why a client did not get an authenticated connection to the app.
 ///
-/// The app shows it as is ([`fmt::Display`] never holds a token). Only [`ConnectError::NotListening`]
-/// is "the app is not running there": the place for a hint such as "start the app with
-/// `--control PORT`" ([`ConnectError::nobody_listening`]).
+/// The app shows it as is: neither [`fmt::Display`] nor `Debug` holds a token, and what the port
+/// answered appears only as a short excerpt with control characters replaced, never
+/// one that holds the token that was sent. [`ConnectError::NotListening`] is the place for a hint
+/// such as "start the app with `--control PORT`" ([`ConnectError::nobody_listening`]); on Windows
+/// it also comes from a live app whose queue of connections to accept is full (Windows retries a
+/// refused connection, so a closed port ends in the same timeout).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ConnectError {
@@ -23,6 +26,9 @@ pub enum ConnectError {
     BadToken(String),
     /// Nothing took the connection at the address: the app is not running there.
     NotListening(std::io::Error),
+    /// The connection was not taken within the connect timeout (outside Windows, where a closed
+    /// port refuses at once: something is there and does not accept).
+    ConnectTimedOut(std::io::Error),
     /// The port took the connection and did not answer the token in time: not the app's control
     /// port, or an app that hangs.
     TimedOut(Duration),
@@ -31,6 +37,9 @@ pub enum ConnectError {
     Busy(String),
     /// The app refused the token.
     Refused,
+    /// The port answered the token with something that is not the control channel's answer (an
+    /// older app without a token, another program): an excerpt of it.
+    Foreign(String),
     /// The connection failed otherwise, or the answer to the token was not a control reply.
     Io(std::io::Error),
 }
@@ -51,6 +60,8 @@ impl ConnectError {
                 ErrorKind::TimedOut => ErrorKind::ConnectionRefused,
                 kind => kind,
             },
+            Self::ConnectTimedOut(_) => ErrorKind::TimedOut,
+            Self::Foreign(_) => ErrorKind::InvalidData,
             Self::TimedOut(_) => ErrorKind::TimedOut,
             Self::Busy(_) => ErrorKind::ResourceBusy,
             Self::Io(e) => e.kind(),
@@ -63,6 +74,8 @@ impl fmt::Display for ConnectError {
         match self {
             Self::Address(why) | Self::NoToken(why) | Self::BadToken(why) => f.write_str(why),
             Self::NotListening(e) => write!(f, "nothing is listening there ({e})"),
+            Self::ConnectTimedOut(e) => write!(f, "the port did not take the connection in time ({e})"),
+            Self::Foreign(answer) => write!(f, "the port did not answer like the app's control channel: {answer}"),
             Self::TimedOut(after) => {
                 write!(f, "the port took the connection but did not answer the token within {after:?} (is it the app's control port?)")
             }
@@ -78,7 +91,7 @@ impl fmt::Display for ConnectError {
 impl std::error::Error for ConnectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotListening(e) | Self::Io(e) => Some(e),
+            Self::NotListening(e) | Self::ConnectTimedOut(e) | Self::Io(e) => Some(e),
             _ => None,
         }
     }
@@ -88,4 +101,21 @@ impl From<ConnectError> for std::io::Error {
     fn from(e: ConnectError) -> Self {
         Self::new(e.kind(), e)
     }
+}
+
+/// Longest excerpt of a peer's answer shown in an error, in characters.
+const EXCERPT_CHARS: usize = 200;
+
+/// What a peer answered, fit for an error message: at most [`EXCERPT_CHARS`] characters, control
+/// characters (terminal escapes among them) replaced, and nothing at all when it holds `sent` (a
+/// listener that echoes the token back).
+pub(crate) fn excerpt(answer: &str, sent: &str) -> String {
+    if answer.contains(sent) {
+        return "(not shown: the answer holds the token that was sent)".into();
+    }
+    let mut out: String = answer.trim().chars().take(EXCERPT_CHARS).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+    if answer.trim().chars().nth(EXCERPT_CHARS).is_some() {
+        out.push('…');
+    }
+    format!("{out:?}")
 }

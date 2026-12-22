@@ -115,8 +115,8 @@ fn a_listener_off_loopback_gets_no_token_chosen_or_generated() {
     for at in ["0.0.0.0:7979", "192.0.2.1:7979", "[::]:7979"] {
         let at = at.parse().unwrap();
         assert!(loopback_port(at).is_err());
-        assert!(ServerToken::establish_at(at, Some(test_token()), Some(&dir)).is_err(), "chosen, {at}");
-        assert!(ServerToken::establish_at(at, None, Some(&dir)).is_err(), "generated, {at}");
+        assert!(ServerToken::establish_at(at, Some(test_token()), Some(&dir), std::slice::from_ref(&dir)).is_err(), "chosen, {at}");
+        assert!(ServerToken::establish_at(at, None, Some(&dir), std::slice::from_ref(&dir)).is_err(), "generated, {at}");
         assert!(dir.write_at(at, &test_token()).is_err(), "write_at, {at}");
     }
     assert!(!dir.path().exists(), "nothing written");

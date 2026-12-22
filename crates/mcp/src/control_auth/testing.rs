@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{ChannelName, Lookup, ServerToken, Token, TokenDir, TokenSource};
+use super::{ChannelName, ClientTokenFlags, ConnectError, Lookup, ServerToken, Token, TokenDir, TokenSource};
+use crate::remote::Target;
 
 /// A fresh temporary folder for one test's token files, removed with what is in it when dropped.
 #[derive(Debug)]
@@ -63,17 +64,39 @@ impl TestTokenDir {
             .env_remove(name.env_var())
     }
 
-    /// Where an app started through [`TestTokenDir::isolate`] writes its token files.
+    /// Where an app started through [`TestTokenDir::isolate`] writes its token files; also the user
+    /// folder [`TestTokenDir::reach_app`] reads.
     pub fn child_tokens(&self, name: &ChannelName) -> TokenDir {
-        let home = self.root.join("home");
-        let run = self.root.join("run");
-        let var = |v: &str| match v {
-            "USERPROFILE" | "HOME" => Some(home.clone().into_os_string()),
-            "XDG_RUNTIME_DIR" => Some(run.clone().into_os_string()),
-            _ => None,
-        };
-        // Always some: both variables are set above.
-        TokenDir::for_user_in(name, cfg!(windows), var).unwrap_or_else(|| TokenDir::at(home.join(format!(".{}", name.as_str()))))
+        // Always some: the folder variables are set.
+        TokenDir::for_user_in(name, cfg!(windows), self.user_env(None))
+            .unwrap_or_else(|| TokenDir::at(self.root.join("home").join(format!(".{}", name.as_str()))))
+    }
+
+    /// [`crate::remote::reach_app`] as a user whose folders are inside this one
+    /// ([`TestTokenDir::child_tokens`]), with `default_addr` as the suite's default port (a free
+    /// port of the test's) and `variable` as the app's `<APP>_CONTROL_TOKEN` (`None`: unset). The
+    /// process's own profile, variable and port 7979 are never read.
+    pub fn reach_app(
+        &self,
+        name: &ChannelName,
+        connect: Option<&str>,
+        tokens: ClientTokenFlags,
+        default_addr: &str,
+        variable: Option<&str>,
+    ) -> Result<Target, ConnectError> {
+        crate::remote::reach_app_in(name, connect, tokens, default_addr, self.user_env(variable.map(|v| (name.env_var(), v.to_string()))))
+    }
+
+    /// The environment of a user whose folders are inside this one, with the app's variable if
+    /// given.
+    fn user_env(&self, variable: Option<(String, String)>) -> impl Fn(&str) -> Option<std::ffi::OsString> + use<> {
+        let home = self.root.join("home").into_os_string();
+        let run = self.root.join("run").into_os_string();
+        move |v: &str| match v {
+            "USERPROFILE" | "HOME" => Some(home.clone()),
+            "XDG_RUNTIME_DIR" => Some(run.clone()),
+            other => variable.as_ref().filter(|(name, _)| name == other).map(|(_, value)| value.into()),
+        }
     }
 }
 

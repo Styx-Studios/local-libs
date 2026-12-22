@@ -19,7 +19,8 @@ is the same in every app:
 
 The app still owns its commands, document model, renders and control channel (this crate gives
 it the channel's authentication). This crate never
-draws anything and keeps no state beyond one server's connection.
+draws anything; its state is one server's connection and, for a control channel, the gate's queue
+of waiting connections and its counts.
 
 ## Adopting it in an app
 
@@ -61,12 +62,9 @@ same ideas. Its engine already enforces the automation roots process-wide, so it
   alternate data stream (`x.svg:evil`) is refused.
 - `mcp --connect PORT` takes a bare port (loopback), `HOST:PORT`, or `localhost:PORT`; a host that
   isn't loopback is refused.
-- `mcp` without `--connect` drives the app at the default port (7979) when one of this app's runs
-  left its token file for that port, and runs headless when there is no such file or nothing
-  listens there; any other failure (a refused token, a busy app, a port that does not answer
-  within 1.5 s, an unreadable file, an invalid `<APP>_CONTROL_TOKEN`) is an error, not a silent
-  headless session. With `--control-token` or `--control-token-file` (and no `--connect`) the app
-  at the default port must answer. `remote::reach_app` is that decision.
+- `mcp` without `--connect` drives the app at the default port (7979) when this app's file for that
+  port is there, and is otherwise headless, saying why (table below). `--control-token` and
+  `--control-token-file` need `--connect`. `remote::reach_app` is that decision.
 - A loopback port is **not authentication**: anything on the machine, and a web page posting to
   `127.0.0.1`, reaches it. A control channel that can write files or run commands requires a token
   (below).
@@ -101,81 +99,122 @@ Two refusals say `busy` instead (below); every refusal has no id.
 - **The file's life**: the app keeps the `ServerToken` in its own state, which the main thread
   drops on the way out, and gives the `Gate` a clone of the token. Dropping it removes the file,
   unless another instance has since rewritten it. No destructor runs when the process is killed,
-  when the session ends under it, when it leaves by `std::process::exit`, nor on a panic with
-  `panic = "abort"` (the apps' release profile): the file then stays until the next server on the
-  same port replaces it (or, with a chosen token, removes it). An exit path that skips
-  destructors calls `ServerToken::remove_file` first.
-- **The accept loop** (`Gate::accept_loop`, or `Gate::spawn` on a thread of its own) admits every
-  connection, runs its handshake on a thread of its own, and hands an authenticated one to the
-  app's request loop, `serve(reader, writer)`, on that thread. The app keeps its request loop, its
-  line limit and its dispatch; the crate keeps the rest:
+  when the session ends under it, when it leaves by `std::process::exit`, nor on a panic in an app
+  that compiles with `panic = "abort"`: the file then stays until the next server on the same port
+  replaces it (or, with a chosen token, removes it). An exit path that skips destructors calls
+  `ServerToken::remove_file` first. The file is written to a temporary file in the same folder and
+  renamed, so a client never reads half a token. A stale file a chosen token cannot remove (a link,
+  no permission) does not keep the channel closed: it is in `ServerToken::stale_files`, for the
+  app to warn about.
+- **The accept loop** (`Gate::spawn`, which returns an `AcceptLoop` whose `stop` or drop ends it,
+  or `Gate::accept_loop`, which never returns) admits every connection, runs its handshake on a
+  thread of its own, and hands an authenticated one to the app's request loop,
+  `serve(reader, writer)`, on that thread. The app keeps its request loop, its line limit and its
+  dispatch; the crate keeps the rest:
   - **Waiting connections** have a pool of their own (`AuthLimits::max_pending`, 16) and never
     take a place of the authenticated ones. When a new connection comes with every place taken,
     the one that has waited longest gives way: it is answered
-    `{"ok":false,"error":"busy: too many connections waiting to authenticate"}` and closed. Silent
+    `{"ok":false,"error":"busy: too many connections waiting to authenticate"}` and closed, unless
+    its first line had already arrived (then it is read and answered as usual). Silent
     connections therefore never keep the token's owner out: a local process can still flood the
     port, but it has to keep opening connections faster than the owner's handshake (milliseconds
-    on loopback), not leave sixteen idle ones. None holds a thread past `AuthLimits::timeout` (a
-    total, not per read; at most `MAX_AUTH_TIMEOUT`, one hour).
+    on loopback), not leave sixteen idle ones.
+  - **Threads**: a handshake's thread lives at most `AuthLimits::timeout` (10 s, a total, not per
+    read; at most `MAX_AUTH_TIMEOUT`) to read the first line, or about 100 ms once it was let go,
+    then up to `refused_grace` to write a refusal and `refused_grace` more to drain. At most
+    `AuthLimits::max_handshakes` (64, at least `max_pending + 1`) handshakes are alive; past that a
+    new connection is answered `busy` and closed on the accepting thread, without a thread.
   - **Authenticated connections** are limited too (`AuthLimits::max_authenticated`, 8), counted
     before the `authenticated` reply: a client with the right token past the limit is answered
     `{"ok":false,"error":"busy: too many control connections"}` in its place, and nothing it sent
-    runs (the client reports "busy… nothing was sent"). The place is held until `serve` returns.
+    runs (the client reports "busy… nothing was sent"). The place is held until `serve` returns or
+    panics.
   - **Refusals are read** by the client: the refusal, then the FIN, then what the peer had sent or
     sends meanwhile (a pipelined request, the token of a client that was let go before it wrote
     it) is drained for `AuthLimits::refused_grace` (250 ms). A close with unread input resets the
     connection, and on Windows the reset throws away the answer the client had not read yet. The
-    app's own refusals after the token (a line too long, not JSON) go through `refuse_and_close`
-    for the same reason.
+    app's own refusals after the token (a line too long, not JSON) go through
+    `Gate::refuse_and_close`, which drains for the same gate's grace.
   - An authenticated connection is handed over with `idle_timeout` (600 s) as its read timeout, set
     on `reader.get_ref()` (on Windows a timeout set on the other handle of a `try_clone` pair does
     not apply to the reader), and `write_timeout` (30 s). One idle that long is closed by the app's
     loop (the read fails) without a word to the client.
+  - **Events** (`Gate::on_event`): a failed accept (the loop waits 50 ms, doubling up to 5 s while
+    accepts keep failing), a connection no thread could be started for (closed), one closed at the
+    handshake cap, one let go, the end of every handshake (`HandshakeOutcome`) and the loop's stop.
+    Never a token, never a byte a client sent.
   - Every limit is the app's to choose (`Gate::with_limits`); its tests choose short ones instead
-    of waiting 10 s or 600 s. `Admitted::handshake` and `Authenticated::serve`/`into_parts` are
-    the same steps for an app whose accept loop is its own.
+    of waiting 10 s or 600 s. `Gate::admit`, `Admitted::handshake` and
+    `Authenticated::serve`/`into_parts` are the same steps for an app whose accept loop is its own.
 - **The client** (`TokenSource::for_app`) reads the file the user named, else the variable (read
   once, when the source is made), else the file for the port (read again at every reconnection,
-  so a restarted app's new token is found; on Linux in `$XDG_RUNTIME_DIR/<app>` and then
-  `~/.cache/<app>`, since the server picked one by its own environment). The token is a bearer
-  secret: it goes to whoever listens on the port it is sent to. So it is only sent to loopback, a
-  host name (`localhost`) only to its IPv4 loopback addresses (the apps listen on `127.0.0.1`, and
-  anything on the machine may listen on `[::1]` at the same port; `[::1]` is tried when written as
-  such), and a failed connection moves on to the next address while the token is written on the
-  first connection made and nowhere else. For the same reason `mcp` without `--connect` never
-  sends the variable to the default port, which the whole suite shares: only the file this app
-  wrote for that port.
-- **Client errors** (`ConnectError`) are told apart: `NotListening` (the only one where "start the
-  app with `--control PORT`" is the right hint, `nobody_listening()`), `NoToken`, `BadToken` (the
-  variable, the named file or the port's file is there but unusable), `Refused`, `Busy`,
-  `TimedOut` (the port took the connection and did not answer the token), `Address`, `Io`. On
-  Windows a connection to a closed loopback port is retried by the system and ends in a timeout,
-  which is `NotListening` too.
+  so a restarted app's new token is found; on Linux the newer of `$XDG_RUNTIME_DIR/<app>` and
+  `~/.cache/<app>`, since the server picked one by its own environment and an orphan may sit in
+  the other). The token is a bearer secret: it goes to whoever listens on the port it is sent to.
+  So it is only sent to loopback, a host name (`localhost`) only to its IPv4 loopback addresses
+  (the apps listen on `127.0.0.1`, and anything on the machine may listen on `[::1]` at the same
+  port; `[::1]` is tried when written as such), and a failed connection moves on to the next
+  address while the token is written on the first connection made and nowhere else. For the same
+  reason `mcp` sends a chosen token (flag or file) only with `--connect`, and without it never
+  sends the variable: the default port is the whole suite's.
+- **`mcp` without `--connect`** (`reach_app`, connect = none, no token flag), by what is at the
+  default port; the token, when one goes, is always the one in this app's file for that port:
+
+  | this app's file for the port | at the port | token sent | result |
+  |---|---|---|---|
+  | none | anything | none: nothing is dialed | headless ("no control token file … nothing was dialed") |
+  | unreadable, a link, no token | anything | none | error `BadToken` |
+  | there | nothing | none | headless (the file was left by an earlier run) |
+  | there | this app's server, same token | the file's | the app (`Target::App`); first answer within 1.5 s, later reconnections 30 s |
+  | there | this app's server, full | the file's | error `Busy` |
+  | there | a server that refuses it, an app without a token, a program that does not speak `auth` | the file's | headless, naming the file ("did not accept …") |
+  | there | something that does not answer in 1.5 s | the file's | headless, naming the file ("did not answer …") |
+
+  An invalid `<APP>_CONTROL_TOKEN` is an error in this branch too; a valid one is never sent
+  there, and the headless reason says it is only sent with `--connect`. The file is never removed
+  by the client. With `--connect PORT` the app there must answer: the token is the flag's, else the
+  named file's, else the variable's, else the app's file for that port. A token flag without
+  `--connect` is an error.
+- **Client errors** (`ConnectError`) are told apart: `NotListening` (where "start the app with
+  `--control PORT`" is the hint, `nobody_listening()`; on Windows, which retries a refused
+  connection until the timeout, it also comes from a live app whose queue of connections to accept
+  is full), `ConnectTimedOut` (outside Windows: something holds the port and does not accept),
+  `NoToken`, `BadToken` (the variable, the named file or the port's file is there but unusable),
+  `Refused`, `Busy`, `TimedOut` (the port took the connection and did not answer the token),
+  `Foreign` (it answered, but not like the control channel), `Address`, `Io`. What the port
+  answered appears only as an excerpt of at most 200 characters, control characters replaced, and
+  never one that holds the token that was sent: neither `Display` nor `Debug` shows a token.
 
 The server, in the app:
 
 ```rust
-use craft_mcp::control_auth::{ChannelName, Gate, ServerToken, refuse_and_close, take_token_flag};
+use craft_mcp::control_auth::{ChannelName, Gate, ServerToken, take_token_flag};
 
 let (flag, args) = take_token_flag(std::env::args().skip(1).collect())?;
 let name = ChannelName::new("localsheets")?;
 let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
 // Kept in the app's state (here: `main`'s), dropped by the main thread on the way out, which
-// removes the file. Not moved into the accept thread: that thread never ends.
+// removes the file.
 let token = ServerToken::establish(&name, &listener, flag)?;
 if let Some(file) = token.file() {
     eprintln!("localsheets: control token in {}", file.display()); // never the token itself
 }
-Gate::new(token.token().clone()).spawn(listener, move |mut reader, mut writer| {
+for stale in token.stale_files() {
+    eprintln!("localsheets: {stale}"); // a file an earlier run left, which clients may read
+}
+let gate = Gate::new(token.token().clone()).on_event(|event| eprintln!("localsheets: control: {event:?}"));
+let refusing = gate.clone();
+// Kept in the app's state too: dropping it stops the loop and closes the port.
+let channel = gate.spawn(listener, move |mut reader, mut writer| {
     // The app's own loop, line limit and dispatch. `reader` may already hold a request.
-    // A line it will not run: `refuse_and_close(&mut reader, &mut writer, "request line too long")`.
-    serve_requests(&mut reader, &mut writer);
+    // A line it will not run: `refusing.refuse_and_close(&mut reader, &mut writer, "request line too long")`.
+    serve_requests(&refusing, &mut reader, &mut writer);
 })?;
-run_the_app(); // returns when the window closes; then `token` is dropped and its file goes
+run_the_app(); // returns when the window closes; then `channel` and `token` are dropped
 // An exit path that skips destructors (`std::process::exit`) calls `token.remove_file()` first.
 ```
 
-The client (`mcp [--connect PORT] [--control-token T | --control-token-file F]`, a CLI):
+The client (`mcp [--connect PORT [--control-token T | --control-token-file F]]`, a CLI):
 
 ```rust
 use craft_mcp::control_auth::{ChannelName, ClientTokenFlags};
@@ -197,17 +236,25 @@ match reach_app(&name, connect.as_deref(), tokens) {
 
 `Remote::lazy_authenticated(addr, source)` (and `connect_authenticated`, which reports a
 `ConnectError`) is the bridge itself, for a client with its own policy;
-`with_handshake_timeout` shortens the 30 s the app has to answer the token.
+`with_handshake_timeout` changes the 30 s the app has to answer the token.
 
-**Tests of an app** turn on the feature `testing` in `[dev-dependencies]`
-(`craft-mcp = { path = "…", features = ["testing"] }`) and use `control_auth::testing::TestTokenDir`:
-a temporary folder removed on drop; `establish` (the server's token, written there),
-`TestTokenDir::lookup` (a client that reads only that folder, never the variable), and, for a test
-that starts the app's own binary, `isolate(&mut command, &name)` (`USERPROFILE`, `HOME` and
-`XDG_RUNTIME_DIR` inside the folder, `<APP>_CONTROL_TOKEN` removed) with `child_tokens(&name)`,
-where that child writes its token. `TokenDir::for_user` and `Lookup::for_app` read the user's real
-folder and variable: a test never uses them. The app's own settings folders are the app's to
-isolate.
+**Tests of an app** never read the user's real profile, variable or port 7979. These read them:
+`reach_app` (profile, variable, 7979), `ClientTokenFlags::source` and `TokenSource::for_app`/
+`Lookup::for_app` (variable and profile), `Lookup::port_files` and `TokenDir::for_user` (profile),
+`ServerToken::establish` (variable and profile). A test turns on the feature `testing` in
+`[dev-dependencies]` (`craft-mcp = { path = "…", features = ["testing"] }`) and uses
+`control_auth::testing::TestTokenDir`, a temporary folder removed on drop:
+
+- the server: `ServerToken::establish_with(listener, chosen, Some(&dir))` with `tmp.tokens()` (or
+  `tmp.establish(listener, chosen)`), and `Gate::with_limits` with short limits;
+- a client with a known address: `Remote::connect_authenticated(addr, TestTokenDir::lookup(&name, dir))`
+  (that folder only, never the variable);
+- `mcp`'s decision: `tmp.reach_app(&name, connect, tokens, default_addr, variable)`, a user whose
+  folders are inside `tmp` (a server for it writes to `tmp.child_tokens(&name)`), with a free port
+  of the test's as the default port and the variable given or unset;
+- the app's own binary as a child: `tmp.isolate(&mut command, &name)` (`USERPROFILE`, `HOME` and
+  `XDG_RUNTIME_DIR` inside the folder, `<APP>_CONTROL_TOKEN` removed); it writes its token to
+  `tmp.child_tokens(&name)`. The app's own settings folders are the app's to isolate.
 
 ## Deliberate limits
 
@@ -216,8 +263,8 @@ isolate.
   grows them on top (Local Vector's own server is the worked example); a new app should not need
   them on day one.
 - The control channel's gate makes idle connections harmless, not floods: a local process that
-  opens connections faster than the owner's handshake still keeps the owner out while it lasts,
-  and every connection costs the app a thread until it gives way (at most `refused_grace` after).
+  opens connections faster than the owner's handshake still keeps the owner out while it lasts
+  (let go, or closed at the handshake cap), and costs the app up to `max_handshakes` threads.
   A process of the same user can also read the token file; the token keeps out other users'
   processes (on Unix) and web pages, not the user's own software.
 - `script::resolve` binds at most 256 MiB of copied values per step and walks at most 64 levels
