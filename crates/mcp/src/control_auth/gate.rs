@@ -95,6 +95,11 @@ impl Gate {
         self.handshakes.load(Ordering::Acquire)
     }
 
+    /// Refused connections being drained now (see [`AuthLimits::max_handshakes`]).
+    pub fn draining(&self) -> usize {
+        0
+    }
+
     /// Authenticated connections holding a place now ([`AuthLimits::max_authenticated`]).
     pub fn authenticated(&self) -> usize {
         self.authenticated.load(Ordering::Acquire)

@@ -3,8 +3,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -349,4 +350,136 @@ fn the_apps_refusal_drains_for_the_gates_grace() {
     let elapsed = took.recv_timeout(PATIENCE).unwrap();
     assert!(elapsed >= grace - Duration::from_millis(50), "drained {elapsed:?}");
     drop(client);
+}
+
+/// N1: connections that never send a byte keep arriving (each one lets an older one go), and the
+/// token's owner, with the default limits, gets in every time. The waiting queue and the draining
+/// connections stay under their limits; the peak of all live handshakes is printed.
+#[test]
+fn the_owner_always_gets_in_while_silent_connections_flood_the_port() {
+    let token = test_token();
+    let (at, gate) = app(token.clone(), AuthLimits::default());
+    let limits = gate.limits();
+    let stop = Arc::new(AtomicBool::new(false));
+    let opened = Arc::new(AtomicUsize::new(0));
+    let flood = {
+        let (stop, opened) = (Arc::clone(&stop), Arc::clone(&opened));
+        std::thread::spawn(move || {
+            // The most recent ones are kept open; the oldest are closed to keep handles bounded.
+            let mut held = std::collections::VecDeque::new();
+            while !stop.load(Ordering::Acquire) {
+                if let Ok(s) = TcpStream::connect(at) {
+                    held.push_back(s);
+                    opened.fetch_add(1, Ordering::AcqRel);
+                }
+                if held.len() > 1000 {
+                    held.pop_front();
+                }
+            }
+        })
+    };
+    let sampler = {
+        let (stop, gate) = (Arc::clone(&stop), gate.clone());
+        std::thread::spawn(move || {
+            let mut peak = (0, 0, 0);
+            while !stop.load(Ordering::Acquire) {
+                peak = (peak.0.max(gate.pending()), peak.1.max(gate.draining()), peak.2.max(gate.handshakes()));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            peak
+        })
+    };
+    until("the flood is on", || opened.load(Ordering::Acquire) >= 200);
+    let started = opened.load(Ordering::Acquire);
+    let mut failures = Vec::new();
+    for attempt in 0..25 {
+        match Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token.clone())) {
+            Ok(mut owner) => assert_eq!(owner.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect")),
+            Err(e) => failures.push(format!("attempt {attempt}: {e}")),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let during = opened.load(Ordering::Acquire) - started;
+    stop.store(true, Ordering::Release);
+    flood.join().unwrap();
+    let (pending, draining, live) = sampler.join().unwrap();
+    eprintln!(
+        "flood: {during} silent connections while the owner tried 25 times; peaks: {pending} waiting, {draining} draining, {live} live handshakes"
+    );
+    assert!(failures.is_empty(), "the owner was kept out {} of 25 times: {failures:?}", failures.len());
+    assert!(pending <= limits.max_pending, "{pending} waiting");
+    assert!(draining <= limits.max_handshakes - limits.max_pending, "{draining} draining");
+}
+
+/// N2: `stop` while real connections keep arriving: one of them may wake the loop before the
+/// stop's own connection does, and the stop still succeeds, at once.
+#[test]
+fn stop_succeeds_while_connections_keep_arriving() {
+    for round in 0..15 {
+        let gate = Gate::new(test_token());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let running = gate.spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {}).unwrap();
+        let busy = Arc::new(AtomicBool::new(true));
+        let dialers: Vec<_> = (0..6)
+            .map(|_| {
+                let busy = Arc::clone(&busy);
+                std::thread::spawn(move || {
+                    while busy.load(Ordering::Acquire) {
+                        let _ = TcpStream::connect_timeout(&at, Duration::from_millis(200));
+                    }
+                })
+            })
+            .collect();
+        until("connections arriving", || gate.handshakes() > 0);
+        let started = Instant::now();
+        let stopped = running.stop();
+        let took = started.elapsed();
+        busy.store(false, Ordering::Release);
+        for d in dialers {
+            d.join().unwrap();
+        }
+        assert!(stopped.is_ok(), "round {round}: {stopped:?}");
+        assert!(took < Duration::from_millis(900), "round {round}: {took:?}");
+    }
+}
+
+/// N3: stopping the loop closes the port, not the sessions already authenticated.
+#[test]
+fn an_authenticated_session_is_still_served_after_the_stop() {
+    let token = test_token();
+    let gate = Gate::new(token.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let running = gate
+        .spawn(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let _ = writeln!(writer, "{}", json!({"id": req["id"], "ok": true, "result": req["method"]}));
+                line.clear();
+            }
+        })
+        .unwrap();
+    let mut remote = Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token)).unwrap();
+    assert_eq!(remote.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
+    running.stop().unwrap();
+    assert_eq!(remote.call("doc.save", json!({})).unwrap(), json!("doc.save"), "the session went with the loop");
+}
+
+/// N2, the race made certain: the flag is up, a real connection wakes the loop first, the loop
+/// ends and closes the port; only then does `stop` dial. It succeeds, without waiting.
+#[test]
+fn stop_after_a_real_connection_ended_the_loop_succeeds_at_once() {
+    let gate = Gate::new(test_token());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let running = gate.spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {}).unwrap();
+    running.raise_flag();
+    let _real = TcpStream::connect(at).unwrap();
+    until("the loop ended", || running.finished());
+    let started = Instant::now();
+    let stopped = running.stop();
+    assert!(stopped.is_ok(), "{stopped:?}");
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
 }

@@ -421,3 +421,35 @@ fn the_client_token_flags_are_strict() {
     let shown = format!("{:?}", take(&["--control-token", token]).unwrap().0);
     assert!(!shown.contains(token), "{shown}");
 }
+
+/// N4: the port takes the token from this app's file and closes without answering. That may be
+/// this app under load, so it stays an error, but the error names the file and the ways out.
+#[test]
+fn without_connect_a_port_that_closes_after_the_token_names_the_file_and_the_way_out() {
+    let tmp = TempDir::new("reach-closes");
+    let (at, _lines) = silent_listener(Duration::ZERO);
+    file_for(&tmp, at.port(), &test_token());
+    let e = error(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
+    let shown = e.to_string();
+    let file = user_dir(&tmp).file_for_port(at.port());
+    assert!(matches!(e, ConnectError::Busy(_)), "{e:?}");
+    assert!(shown.contains(&file.display().to_string()) && shown.contains("--headless") && shown.contains("--connect"), "{shown}");
+}
+
+/// N5: an echo of part of the token, or of the token in other letters' case, is not shown either.
+#[test]
+fn an_excerpt_never_shows_a_part_of_the_token_in_any_case() {
+    use super::super::error::excerpt;
+    let token = test_token();
+    let sent = token.as_str();
+    for answer in [
+        format!("error: {}", &sent[..40]),
+        format!("ERROR: {}", sent.to_uppercase()),
+        format!("x{}y", &sent[20..28]),
+        format!("{}", &sent[56..].to_uppercase()),
+    ] {
+        let shown = excerpt(&answer, sent);
+        assert!(!shown.to_lowercase().contains(&sent[..8]) && shown.contains("not shown"), "{answer:?} became {shown:?}");
+    }
+    assert!(excerpt("unknown method `auth`", sent).contains("unknown method"));
+}
