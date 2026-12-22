@@ -132,7 +132,11 @@ pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: D
         stream.set_read_timeout(Some(left)).map_err(ConnectError::Io)?;
         let mut byte = [0u8];
         match stream.read(&mut byte) {
-            Ok(0) => return Err(ConnectError::Busy("the port closed the connection before answering the token".into())),
+            Ok(0) => {
+                return Err(ConnectError::Busy(
+                    "the port closed the connection before answering the token: the app is busy, or this is not its control port".into(),
+                ));
+            }
             Ok(_) => answer.push(byte[0]),
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Err(ConnectError::TimedOut(timeout)),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -145,7 +149,7 @@ pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: D
     }
     match answer.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str) {
         Some(REFUSED) => Err(ConnectError::Refused),
-        Some(e) if e.starts_with("busy") => Err(ConnectError::Busy(e.to_string())),
+        Some(e) if e.starts_with("busy") => Err(ConnectError::Busy(format!("the app answered: {e}"))),
         Some(e) => Err(ConnectError::Io(std::io::Error::other(format!("the app did not accept the connection: {e}")))),
         None => Err(ConnectError::Io(std::io::Error::new(ErrorKind::InvalidData, "the answer to the token is not a control reply"))),
     }
@@ -155,7 +159,9 @@ pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: D
 /// away, or the port is not the app's.
 fn dropped(e: std::io::Error) -> ConnectError {
     if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) {
-        ConnectError::Busy(format!("the port dropped the connection before answering the token ({e})"))
+        ConnectError::Busy(format!(
+            "the port dropped the connection before answering the token ({e}): the app is busy, or this is not its control port"
+        ))
     } else {
         ConnectError::Io(e)
     }

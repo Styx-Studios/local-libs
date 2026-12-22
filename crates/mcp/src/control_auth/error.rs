@@ -27,7 +27,7 @@ pub enum ConnectError {
     /// port, or an app that hangs.
     TimedOut(Duration),
     /// The app answered that it is busy (every place taken), or closed the connection before
-    /// answering the token.
+    /// answering the token. The text says which.
     Busy(String),
     /// The app refused the token.
     Refused,
@@ -66,7 +66,7 @@ impl fmt::Display for ConnectError {
             Self::TimedOut(after) => {
                 write!(f, "the port took the connection but did not answer the token within {after:?} (is it the app's control port?)")
             }
-            Self::Busy(detail) => write!(f, "the app is busy: {detail}"),
+            Self::Busy(detail) => f.write_str(detail),
             Self::Refused => {
                 f.write_str("the app refused the control token (is the token variable or the app's token file for this port out of date?)")
             }
