@@ -48,14 +48,14 @@ use std::fmt;
 
 use serde_json::{Value, json};
 
+pub use accept::AcceptLoop;
 pub(crate) use client::ClientAuth;
 pub use client::{Lookup, TokenSource};
 pub(crate) use connect::{Dial, authenticated_connection, connect_failure};
 pub use connect::{connect_first, loopback_candidates};
 pub use error::ConnectError;
-pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
-pub use accept::AcceptLoop;
 pub use events::{GateEvent, HandshakeOutcome};
+pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
 pub use gate::Gate;
 pub use handshake::{Admitted, Authenticated, AuthenticatedPlace, HandshakeError};
 pub use limits::{AuthLimits, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
@@ -182,6 +182,12 @@ impl ChannelName {
     pub fn env_var(&self) -> String {
         format!("{}_CONTROL_TOKEN", self.0.to_ascii_uppercase())
     }
+
+    /// STUB (red).
+    pub fn token_from_variable(&self, raw: Option<OsString>) -> Result<Option<Token>, String> {
+        let _ = raw;
+        Ok(None)
+    }
 }
 
 /// Compare two secrets without stopping at the first difference. Unequal lengths are unequal at
@@ -223,6 +229,16 @@ pub fn check_first_line(line: &str, token: &Token) -> Result<Value, Value> {
 /// The refusal line ([`REFUSED`]), without an id.
 fn refused() -> Value {
     json!({"ok": false, "error": REFUSED})
+}
+
+/// STUB (red): the environment as `env` reads it.
+pub(crate) fn with_variable(
+    name: &ChannelName,
+    variable: Option<OsString>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> impl Fn(&str) -> Option<OsString> {
+    let _ = (name, variable);
+    env
 }
 
 /// The token in an environment variable `var` whose value is `raw`: `Ok(None)` when unset or

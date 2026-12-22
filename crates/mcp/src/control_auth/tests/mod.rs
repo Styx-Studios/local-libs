@@ -12,6 +12,7 @@ mod reach;
 mod serve;
 mod server_token;
 mod support;
+mod variable;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
