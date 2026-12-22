@@ -21,9 +21,12 @@
 
 mod client;
 mod connect;
+mod error;
 mod flag;
 mod gate;
 mod server_token;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod token_file;
 
 #[cfg(test)]
@@ -38,8 +41,9 @@ pub(crate) use client::ClientAuth;
 pub use client::{Lookup, TokenSource};
 pub(crate) use connect::{Dial, authenticated_connection};
 pub use connect::{connect_first, loopback_candidates};
-pub use flag::{TOKEN_FLAG, take_token_flag};
-pub use gate::{Admitted, AuthLimits, Authenticated, Gate, HandshakeError, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
+pub use error::ConnectError;
+pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
+pub use gate::{Admitted, AuthLimits, Authenticated, Gate, HandshakeError, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE, refuse_and_close};
 pub use server_token::ServerToken;
 pub use token_file::TokenDir;
 
@@ -56,6 +60,10 @@ pub const REFUSED: &str = "authentication required";
 /// What a server answers, without an id, when every place for a connection still waiting to
 /// authenticate is taken.
 pub const BUSY: &str = "busy: too many connections waiting to authenticate";
+/// What a client with the right token is answered, without an id and in place of the
+/// `authenticated` reply, when every place for an authenticated connection is taken
+/// ([`AuthLimits::max_authenticated`]).
+pub const BUSY_CONNECTIONS: &str = "busy: too many control connections";
 
 /// The control channel's secret. `Debug` never shows it, and `==` compares in constant time.
 #[derive(Clone)]

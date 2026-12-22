@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::token_file::read_token_file;
-use super::{ChannelName, Token, TokenDir, parse_env_value};
+use super::{ChannelName, ConnectError, Token, TokenDir, parse_env_value};
 
 /// Where a client finds the token of the app it connects to. `Debug` never shows a token.
 #[derive(Debug, Clone)]
@@ -32,14 +32,27 @@ pub struct Lookup {
 impl Lookup {
     /// The usual places for `name`: its environment variable and the user's [`TokenDir`].
     pub fn for_app(name: &ChannelName) -> Self {
-        Self::for_app_in(name, |var| std::env::var_os(var))
+        Self::for_app_in(name, cfg!(windows), |var| std::env::var_os(var))
     }
 
-    /// [`Lookup::for_app`] with the environment read through `var` (tests: never the process's).
-    pub(crate) fn for_app_in(name: &ChannelName, var: impl Fn(&str) -> Option<OsString>) -> Self {
+    /// [`Lookup::for_app`] with the environment read through `var`, as on Windows when `windows`
+    /// (tests: never the process's environment).
+    pub(crate) fn for_app_in(name: &ChannelName, windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Self {
         let env_var = name.env_var();
         let env = parse_env_value(&env_var, var(&env_var));
-        Self { env, file: None, dir: TokenDir::for_user_in(name, cfg!(windows), &var), env_var }
+        Self { env, file: None, dir: TokenDir::for_user_in(name, windows, &var), env_var }
+    }
+
+    /// Only the files the app writes for each port in the user's folder: never the variable. What a
+    /// client uses for a port nobody named (`mcp` without `--connect`), where whoever listens may
+    /// not be this app.
+    pub fn port_files(name: &ChannelName) -> Self {
+        Self::port_files_in(name, cfg!(windows), |var| std::env::var_os(var))
+    }
+
+    /// [`Lookup::port_files`] with the environment read through `var`, as on Windows when `windows`.
+    pub(crate) fn port_files_in(name: &ChannelName, windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Self {
+        Self { env_var: name.env_var(), env: Ok(None), file: None, dir: TokenDir::for_user_in(name, windows, &var) }
     }
 
     /// Only the folder (and the file, with [`Lookup::with_file`]) given: never the environment
@@ -72,6 +85,16 @@ impl TokenSource {
     /// The token for the app on `port`, or a sentence saying where it was looked for. A variable
     /// that is set to something that is not a token is an error, never a fall back to the file.
     pub fn token_for_port(&self, port: u16) -> Result<Token, String> {
+        self.find_token(port).map_err(|e| e.to_string())
+    }
+
+    /// [`TokenSource::token_for_port`], telling "no token anywhere" ([`ConnectError::NoToken`])
+    /// from "a token that cannot be used" ([`ConnectError::BadToken`]).
+    pub fn find_token(&self, port: u16) -> Result<Token, ConnectError> {
+        self.find_token_text(port).map_err(|e| ConnectError::Io(std::io::Error::other(e)))
+    }
+
+    fn find_token_text(&self, port: u16) -> Result<Token, String> {
         let lookup = match self {
             Self::Fixed(token) => return Ok(token.clone()),
             Self::Lookup(lookup) => lookup,
