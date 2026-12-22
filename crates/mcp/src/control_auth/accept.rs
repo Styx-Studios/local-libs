@@ -52,7 +52,13 @@ impl Gate {
         let flag = Arc::clone(&stop);
         let serve = Arc::new(serve);
         let thread = std::thread::Builder::new().name("control-listener".into()).spawn(move || gate.run(listener, serve, &flag))?;
-        Ok(AcceptLoop { addr, stop, thread: Some(thread) })
+        Ok(AcceptLoop {
+            addr,
+            stop,
+            thread: Some(thread),
+            #[cfg(test)]
+            dial: TcpStream::connect_timeout,
+        })
     }
 
     fn run<F>(&self, listener: TcpListener, serve: Arc<F>, stop: &AtomicBool)
@@ -95,6 +101,9 @@ impl Gate {
                 emit(&self.events, GateEvent::NoThread { error });
             }
         }
+        drop(listener);
+        #[cfg(test)]
+        std::thread::sleep(self.exit_delay);
         emit(&self.events, GateEvent::Stopped);
     }
 }
@@ -107,6 +116,9 @@ pub struct AcceptLoop {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// How the stop dials its wake-up connection (tests replace it).
+    #[cfg(test)]
+    dial: fn(&SocketAddr, Duration) -> std::io::Result<TcpStream>,
 }
 
 impl AcceptLoop {
@@ -126,6 +138,21 @@ impl AcceptLoop {
     #[cfg(test)]
     pub(crate) fn raise_flag(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    /// Dial the wake-up connection with `dial` instead (tests).
+    #[cfg(test)]
+    pub(crate) fn with_dial(mut self, dial: fn(&SocketAddr, Duration) -> std::io::Result<TcpStream>) -> Self {
+        self.dial = dial;
+        self
+    }
+
+    /// Dial the wake-up connection.
+    fn wake(&self, at: &SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+        #[cfg(test)]
+        return (self.dial)(at, timeout);
+        #[cfg(not(test))]
+        TcpStream::connect_timeout(at, timeout)
     }
 
     /// The loop's thread has ended (tests).
@@ -150,7 +177,7 @@ impl AcceptLoop {
             if thread.is_finished() {
                 break;
             }
-            match TcpStream::connect_timeout(&wake, WAKE_ATTEMPT) {
+            match self.wake(&wake, WAKE_ATTEMPT) {
                 Ok(_) => {
                     last = None;
                     break;

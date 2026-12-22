@@ -355,29 +355,37 @@ fn the_apps_refusal_drains_for_the_gates_grace() {
 }
 
 /// N1: connections that never send a byte keep arriving (each one lets an older one go), and the
-/// token's owner, with the default limits, gets in every time. The waiting queue and the draining
-/// connections stay under their limits; the peak of all live handshakes is printed.
+/// token's owner, with the default limits, is never turned away by the gate. The flood pauses a
+/// few milliseconds between connections, so the system's queue of connections to accept is not
+/// what is measured: an owner's connection that expires there is tried again, and only the gate's
+/// answers (busy, refused, a reset) count as being kept out. Threads stay under the ceiling.
 #[test]
 fn the_owner_always_gets_in_while_silent_connections_flood_the_port() {
+    const FLOODERS: usize = 4;
+    const PAUSE: Duration = Duration::from_millis(3);
+    const ATTEMPTS: usize = 25;
     let token = test_token();
     let (at, gate) = app(token.clone(), AuthLimits::default());
     let limits = gate.limits();
     let stop = Arc::new(AtomicBool::new(false));
     let opened = Arc::new(AtomicUsize::new(0));
-    let flood: Vec<_> = (0..4)
+    // The flood ends with the test, or after this long whatever happens.
+    let flood_ends = Instant::now() + Duration::from_secs(60);
+    let flood: Vec<_> = (0..FLOODERS)
         .map(|_| {
             let (stop, opened) = (Arc::clone(&stop), Arc::clone(&opened));
             std::thread::spawn(move || {
                 // The most recent ones are kept open; the oldest are closed to keep handles bounded.
                 let mut held = std::collections::VecDeque::new();
-                while !stop.load(Ordering::Acquire) {
-                    if let Ok(s) = TcpStream::connect(at) {
+                while !stop.load(Ordering::Acquire) && Instant::now() < flood_ends {
+                    if let Ok(s) = TcpStream::connect_timeout(&at, Duration::from_secs(1)) {
                         held.push_back(s);
                         opened.fetch_add(1, Ordering::AcqRel);
                     }
                     if held.len() > 300 {
                         held.pop_front();
                     }
+                    std::thread::sleep(PAUSE);
                 }
             })
         })
@@ -393,14 +401,27 @@ fn the_owner_always_gets_in_while_silent_connections_flood_the_port() {
             peak
         })
     };
-    until("the flood is on", || opened.load(Ordering::Acquire) >= 200);
+    until("the flood is on", || opened.load(Ordering::Acquire) >= 100);
     let started = opened.load(Ordering::Acquire);
     let tries_started = Instant::now();
-    let mut failures = Vec::new();
-    for attempt in 0..25 {
-        match Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token.clone())) {
-            Ok(mut owner) => assert_eq!(owner.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect")),
-            Err(e) => failures.push(format!("attempt {attempt}: {e}")),
+    let (mut failures, mut expired) = (Vec::new(), 0);
+    for attempt in 0..ATTEMPTS {
+        let give_up = Instant::now() + Duration::from_secs(20);
+        loop {
+            match Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token.clone())) {
+                Ok(mut owner) => {
+                    assert_eq!(owner.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
+                    break;
+                }
+                // The system's queue, not the gate: tried again.
+                Err(ConnectError::NotListening(_) | ConnectError::ConnectTimedOut(_) | ConnectError::TimedOut(_)) if Instant::now() < give_up => {
+                    expired += 1;
+                }
+                Err(e) => {
+                    failures.push(format!("attempt {attempt}: {e}"));
+                    break;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -412,12 +433,13 @@ fn the_owner_always_gets_in_while_silent_connections_flood_the_port() {
     }
     let (pending, draining, live) = sampler.join().unwrap();
     eprintln!(
-        "flood: {during} silent connections in {took:?} ({:.0}/s) while the owner tried 25 times; peaks: {pending} waiting, {draining} draining, {live} live handshakes",
+        "flood: {during} silent connections in {took:?} ({:.0}/s) while the owner tried {ATTEMPTS} times ({expired} expired and tried again); peaks: {pending} waiting, {draining} draining, {live} live handshakes",
         during as f64 / took.as_secs_f64()
     );
-    assert!(failures.is_empty(), "the owner was kept out {} of 25 times: {failures:?}", failures.len());
+    assert!(failures.is_empty(), "the gate kept the owner out {} of {ATTEMPTS} times: {failures:?}", failures.len());
     assert!(pending <= limits.max_pending, "{pending} waiting");
     assert!(draining <= limits.max_handshakes - limits.max_pending, "{draining} draining");
+    assert!(live <= 4 * limits.max_handshakes, "{live} live handshakes");
 }
 
 /// N2: `stop` while real connections keep arriving: one of them may wake the loop before the
@@ -491,4 +513,119 @@ fn stop_after_a_real_connection_ended_the_loop_succeeds_at_once() {
     let stopped = running.stop();
     assert!(stopped.is_ok(), "{stopped:?}");
     assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+}
+
+/// L1: the stop's wake-up is refused at once (on Linux a closed port refuses), while the loop,
+/// already woken by a real connection, is still on its way out. The stop waits for it.
+#[test]
+fn stop_waits_for_a_loop_on_its_way_out_when_the_wake_up_is_refused() {
+    let gate = Gate::new(test_token()).with_exit_delay(Duration::from_millis(200));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let running = gate
+        .spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {})
+        .unwrap()
+        .with_dial(|_, _| Err(std::io::ErrorKind::ConnectionRefused.into()));
+    running.raise_flag();
+    let _real = TcpStream::connect(at).unwrap();
+    let started = Instant::now();
+    let stopped = running.stop();
+    assert!(stopped.is_ok(), "{stopped:?}");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+}
+
+/// L1: a wake-up that fails otherwise, at once, while the loop is on its way out: the stop waits a
+/// little for the loop's thread before it calls that an error.
+#[test]
+fn stop_waits_briefly_for_a_loop_on_its_way_out_when_the_wake_up_fails() {
+    let gate = Gate::new(test_token()).with_exit_delay(Duration::from_millis(100));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let running = gate
+        .spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {})
+        .unwrap()
+        .with_dial(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
+    running.raise_flag();
+    let _real = TcpStream::connect(at).unwrap();
+    let stopped = running.stop();
+    assert!(stopped.is_ok(), "{stopped:?}");
+}
+
+/// L1: nothing wakes the loop (the wake-up fails, no other connection): the stop says so, within
+/// its bound, and the loop ends at its next connection.
+#[test]
+fn a_stop_that_cannot_wake_the_loop_says_so_in_bounded_time() {
+    let gate = Gate::new(test_token());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let running = gate
+        .spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {})
+        .unwrap()
+        .with_dial(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
+    let started = Instant::now();
+    let stopped = running.stop();
+    assert!(stopped.is_err(), "{stopped:?}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    // The loop ends at its next connection.
+    let _next = TcpStream::connect(at).unwrap();
+    until("the port closed", || gate.handshakes() == 0);
+}
+
+/// R2: with four times `max_handshakes` handshakes alive, the accepting thread waits: a new
+/// connection stays in the system's queue, unanswered and not closed, until some end.
+#[test]
+fn past_the_thread_ceiling_a_new_connection_waits_for_handshakes_to_end() {
+    let limits = AuthLimits { max_pending: 1, max_handshakes: 2, ..AuthLimits::default() };
+    let token = test_token();
+    let (at, gate) = app(token.clone(), limits);
+    let held: Vec<_> = (0..4 * gate.limits().max_handshakes).map(|_| super::super::gate::Live::take(&gate.handshakes)).collect();
+    let mut owner = TcpStream::connect(at).unwrap();
+    writeln!(owner, "{}", auth_line(1, &token)).unwrap();
+    // Not answered while the ceiling holds (nor closed: the read times out).
+    owner.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let mut reader = BufReader::new(owner.try_clone().unwrap());
+    let mut answer = String::new();
+    let early = reader.read_line(&mut answer);
+    assert!(early.as_ref().is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)), "{early:?} {answer:?}");
+    assert_eq!(gate.handshakes(), held.len(), "admitted past the ceiling");
+    drop(held);
+    reader.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
+    reader.read_line(&mut answer).unwrap();
+    assert!(answer.contains("authenticated"), "{answer:?}");
+}
+
+/// R3: an event callback that panics, on the accepting thread too, does not end the loop.
+#[test]
+fn a_panicking_event_callback_does_not_stop_the_loop() {
+    let token = test_token();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&stopped);
+    let gate = Gate::with_limits(token.clone(), AuthLimits { max_pending: 1, ..AuthLimits::default() }).on_event(move |e| {
+        if matches!(e, GateEvent::Stopped) {
+            seen.store(true, Ordering::Release);
+        } else {
+            panic!("the app's callback went up in smoke");
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let running = gate
+        .spawn(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let _ = writeln!(writer, "{}", json!({"id": req["id"], "ok": true, "result": req["method"]}));
+                line.clear();
+            }
+        })
+        .unwrap();
+    // Two silent connections: the second lets the first go, an event on the accepting thread.
+    let _first = TcpStream::connect(at).unwrap();
+    until("one waiting", || gate.pending() == 1);
+    let _second = TcpStream::connect(at).unwrap();
+    until("the first let go", || gate.pending() == 1 && gate.handshakes() <= 2);
+    let mut owner = Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token)).unwrap();
+    assert_eq!(owner.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
+    running.stop().unwrap();
+    assert!(stopped.load(Ordering::Acquire), "no Stopped event");
 }

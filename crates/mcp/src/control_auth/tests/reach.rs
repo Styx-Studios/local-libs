@@ -452,3 +452,17 @@ fn an_excerpt_never_shows_a_part_of_the_token_in_any_case() {
     }
     assert!(excerpt("unknown method `auth`", sent).contains("unknown method"));
 }
+
+/// R4: the crate's own answers are shown even when a token chosen by hand shares 8 characters with
+/// them (`authentication-secret-1` and "authentication required").
+#[test]
+fn the_crates_own_answers_are_shown_whatever_the_token() {
+    use super::super::error::excerpt;
+    use super::super::{BUSY, BUSY_CONNECTIONS, REFUSED};
+    for answer in [BUSY, BUSY_CONNECTIONS, REFUSED] {
+        for sent in ["authentication-secret-1", "busy: too many connections", "too many control connections!"] {
+            assert_eq!(excerpt(answer, sent), format!("{answer:?}"), "{sent}");
+        }
+    }
+    assert!(excerpt("authentication-secret-1 is wrong", "authentication-secret-1").contains("not shown"));
+}
