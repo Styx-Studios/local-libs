@@ -17,8 +17,14 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::control_auth::{ClientAuth, Dial, TokenSource, authenticated_connection, loopback_candidates};
+use crate::control_auth::{ClientAuth, ConnectError, Dial, TokenSource, authenticated_connection, loopback_candidates};
 use crate::jsonrpc::read_line_capped;
+
+mod reach;
+
+#[cfg(test)]
+pub(crate) use reach::reach_app_in;
+pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app};
 
 /// The control port the apps use when given none.
 pub const DEFAULT_PORT: u16 = 7979;
@@ -78,7 +84,8 @@ fn connect_with_token(addr: &str, auth: &ClientAuth) -> std::io::Result<(BufRead
     authenticated_connection(addr, loopback_candidates(addr)?, &token, dial)
 }
 
-/// A running app, reached through its loopback control port.
+/// A running app, reached through its loopback control port. `Debug` never shows a token.
+#[derive(Debug)]
 pub struct Remote {
     addr: String,
     /// The token sent first on every connection, for an app whose channel requires one.
@@ -112,11 +119,21 @@ impl Remote {
         Self { auth: Some(ClientAuth { source, handshake_timeout: HANDSHAKE_TIMEOUT }), ..Self::lazy(addr) }
     }
 
-    /// [`Remote::lazy_authenticated`], connecting (and authenticating) now.
-    pub fn connect_authenticated(addr: &str, source: TokenSource) -> std::io::Result<Self> {
+    /// [`Remote::lazy_authenticated`], connecting (and authenticating) now. The error says why, in
+    /// a way the caller can act on ([`ConnectError::nobody_listening`]).
+    pub fn connect_authenticated(addr: &str, source: TokenSource) -> Result<Self, ConnectError> {
         let mut r = Self::lazy_authenticated(addr, source);
-        r.reconnect()?;
+        r.reconnect().map_err(ConnectError::Io)?;
         Ok(r)
+    }
+
+    /// How long the app has to answer the token on every connection (default 30 s). No effect on a
+    /// bridge without a token.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        if let Some(auth) = &mut self.auth {
+            auth.handshake_timeout = timeout;
+        }
+        self
     }
 
     pub fn addr(&self) -> &str {

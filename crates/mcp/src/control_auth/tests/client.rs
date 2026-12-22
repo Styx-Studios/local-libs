@@ -23,7 +23,7 @@ fn name() -> ChannelName {
 /// A lookup for `localtest` with the variable set to `value` (or unset), never the process's own.
 fn lookup(value: Option<&str>, file: Option<PathBuf>, dir: Option<TokenDir>) -> TokenSource {
     let vars = value.map(|v| vec![("LOCALTEST_CONTROL_TOKEN", OsString::from(v))]).unwrap_or_default();
-    TokenSource::Lookup(Lookup::for_app_in(&name(), env(vars)).with_file(file).with_dir(dir))
+    TokenSource::Lookup(Lookup::for_app_in(&name(), cfg!(windows), env(vars)).with_file(file).with_dir(dir))
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn a_variable_that_is_not_text_is_an_error() {
     let raw = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xD800, 0x41]);
     #[cfg(unix)]
     let raw = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff, 0x41]);
-    let source = TokenSource::Lookup(Lookup::for_app_in(&name(), env(vec![("LOCALTEST_CONTROL_TOKEN", raw)])).with_dir(None));
+    let source = TokenSource::Lookup(Lookup::for_app_in(&name(), cfg!(windows), env(vec![("LOCALTEST_CONTROL_TOKEN", raw)])).with_dir(None));
     assert!(source.token_for_port(41).unwrap_err().contains("not valid text"));
 }
 
@@ -78,6 +78,7 @@ fn for_app_reads_the_variable_and_the_user_folder_it_is_given() {
     let profile = tmp.path().to_path_buf();
     let with_env = Lookup::for_app_in(
         &name(),
+        cfg!(windows),
         env(vec![("LOCALTEST_CONTROL_TOKEN", from_env.as_str().into()), ("USERPROFILE", profile.clone().into()), ("HOME", profile.clone().into())]),
     );
     assert_eq!(TokenSource::Lookup(with_env).token_for_port(5).unwrap(), from_env);
@@ -86,7 +87,7 @@ fn for_app_reads_the_variable_and_the_user_folder_it_is_given() {
         TokenDir::for_user_in(&name(), cfg!(windows), env(vec![("USERPROFILE", profile.clone().into()), ("HOME", profile.clone().into())])).unwrap();
     std::fs::create_dir_all(user_dir.path()).unwrap();
     std::fs::write(user_dir.file_for_port(5), by_port.as_str()).unwrap();
-    let without_env = Lookup::for_app_in(&name(), env(vec![("USERPROFILE", profile.clone().into()), ("HOME", profile.into())]));
+    let without_env = Lookup::for_app_in(&name(), cfg!(windows), env(vec![("USERPROFILE", profile.clone().into()), ("HOME", profile.into())]));
     assert_eq!(TokenSource::Lookup(without_env).token_for_port(5).unwrap(), by_port);
 }
 

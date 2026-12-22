@@ -9,7 +9,7 @@
 //! past the timeout.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -36,6 +36,9 @@ pub struct AuthLimits {
     pub idle_timeout: Option<Duration>,
     /// The write timeout an authenticated connection is left with. `None` or `Some(ZERO)`: none.
     pub write_timeout: Option<Duration>,
+    /// Authenticated connections served at once by [`Gate::accept_loop`]; past this a client with
+    /// the right token is answered [`super::BUSY_CONNECTIONS`]. Zero is raised to 1.
+    pub max_authenticated: usize,
 }
 
 /// The longest [`AuthLimits::timeout`]: a stranger never holds a waiting place longer.
@@ -53,6 +56,7 @@ impl AuthLimits {
             refused_grace: self.refused_grace.min(MAX_REFUSED_GRACE),
             idle_timeout: nonzero(self.idle_timeout),
             write_timeout: nonzero(self.write_timeout),
+            max_authenticated: self.max_authenticated.max(1),
         }
     }
 }
@@ -65,6 +69,7 @@ impl Default for AuthLimits {
             refused_grace: Duration::from_millis(250),
             idle_timeout: Some(Duration::from_secs(600)),
             write_timeout: Some(Duration::from_secs(30)),
+            max_authenticated: 8,
         }
     }
 }
@@ -91,6 +96,7 @@ pub enum HandshakeError {
 pub struct Gate {
     token: Arc<Token>,
     pending: Arc<AtomicUsize>,
+    authenticated: Arc<AtomicUsize>,
     limits: AuthLimits,
 }
 
@@ -101,7 +107,12 @@ impl Gate {
     }
 
     pub fn with_limits(token: Token, limits: AuthLimits) -> Self {
-        Self { token: Arc::new(token), pending: Arc::new(AtomicUsize::new(0)), limits: limits.normalized() }
+        Self {
+            token: Arc::new(token),
+            pending: Arc::new(AtomicUsize::new(0)),
+            authenticated: Arc::new(AtomicUsize::new(0)),
+            limits: limits.normalized(),
+        }
     }
 
     /// The limits in force (zeros already read as [`AuthLimits`] documents).
@@ -112,6 +123,42 @@ impl Gate {
     /// Connections waiting to authenticate now.
     pub fn pending(&self) -> usize {
         self.pending.load(Ordering::Acquire)
+    }
+
+    /// Authenticated connections being served by [`Gate::accept_loop`] now.
+    pub fn authenticated(&self) -> usize {
+        self.authenticated.load(Ordering::Acquire)
+    }
+
+    /// Serve `listener` for as long as it lives: every connection goes through [`Gate::admit`] and,
+    /// on a thread of its own, [`Admitted::handshake`]; an authenticated one is handed to `serve`
+    /// (the app's request loop) on that thread.
+    pub fn accept_loop<F>(&self, listener: TcpListener, serve: F)
+    where
+        F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
+    {
+        let serve = Arc::new(serve);
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let Some(admitted) = self.admit(stream) else { continue };
+            let serve = Arc::clone(&serve);
+            let counter = Arc::clone(&self.authenticated);
+            let max = self.limits.max_authenticated;
+            let _ = std::thread::Builder::new().name("control-client".into()).spawn(move || {
+                let Ok(conn) = admitted.handshake() else { return };
+                let (reader, mut writer) = conn.into_parts();
+                if counter.fetch_add(1, Ordering::SeqCst) >= max {
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                    let _ = writeln!(writer, "{}", json!({"ok": false, "error": "too many control connections"}));
+                    return;
+                }
+                serve(reader, writer);
+                counter.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
     }
 
     /// Take a place for `stream` among the connections waiting to authenticate. With every place
@@ -241,6 +288,12 @@ fn close_politely(out: &TcpStream, reader: &mut BufReader<TcpStream>, grace: Dur
             Ok(n) => drained += n,
         }
     }
+}
+
+/// Refuse an authenticated client's line and close: `{"ok":false,"error":error}`, without an id.
+pub fn refuse_and_close(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, error: &str) {
+    let _ = reader;
+    let _ = writeln!(writer, "{}", json!({"ok": false, "error": error}));
 }
 
 /// A connection whose peer sent the right token. Read the requests through its reader: it may
