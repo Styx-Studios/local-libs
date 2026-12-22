@@ -50,7 +50,7 @@ fn an_admitted_connection_dropped_without_a_handshake_gives_its_place_back() {
     let gate = Gate::with_limits(test_token(), AuthLimits { max_pending: 1, ..AuthLimits::default() });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let admitted = gate.admit(listener.accept().unwrap().0).unwrap();
+    let admitted = gate.admit(listener.accept().unwrap().0);
     assert_eq!(gate.pending(), 1);
     drop(admitted);
     assert_eq!(gate.pending(), 0);
@@ -83,8 +83,9 @@ fn handshake_with(limits: AuthLimits) -> (BufReader<TcpStream>, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     writeln!(peer, "{}", auth_line(1, &token)).unwrap();
-    let admitted = gate.admit(listener.accept().unwrap().0).unwrap();
-    admitted.handshake().unwrap().into_parts()
+    let admitted = gate.admit(listener.accept().unwrap().0);
+    let (reader, writer, _place) = admitted.handshake().unwrap().into_parts();
+    (reader, writer)
 }
 
 #[test]
@@ -110,7 +111,8 @@ fn a_zero_deadline_or_pool_is_raised_to_the_minimum() {
     assert_eq!((gate.limits().timeout, gate.limits().max_pending), (Duration::from_millis(1), 1));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    assert!(gate.admit(listener.accept().unwrap().0).is_some(), "one place, not none");
+    let _admitted = gate.admit(listener.accept().unwrap().0);
+    assert_eq!(gate.pending(), 1, "one place, not none");
 }
 
 #[test]

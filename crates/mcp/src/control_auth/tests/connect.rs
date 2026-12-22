@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::super::connect::{Dial, authenticate_first, authenticated_connection, filter_candidates};
-use super::super::{AuthLimits, TokenSource, connect_first, loopback_candidates};
+use super::super::{AuthLimits, ConnectError, TokenSource, connect_first, loopback_candidates};
 use super::gate::serve_on;
 use super::test_token;
 use crate::remote::Remote;
@@ -61,7 +61,7 @@ fn after_a_refused_token_the_next_address_gets_no_connection() {
             connected.borrow_mut().push(*sa);
             Ok(())
         },
-        |()| Err(std::io::Error::new(ErrorKind::PermissionDenied, "the app refused the control token")),
+        |()| Err(ConnectError::Refused),
     )
     .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::PermissionDenied);

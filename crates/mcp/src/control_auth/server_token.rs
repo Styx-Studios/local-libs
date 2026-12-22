@@ -26,9 +26,9 @@ pub struct ServerToken {
 impl ServerToken {
     /// The token for the server on `listener`: `flag` (from [`super::take_token_flag`]) if given,
     /// else the app's environment variable ([`ChannelName::env_var`]), else a generated one written
-    /// to the user's [`TokenDir`] under the listener's real port. A chosen token writes no file.
-    /// An environment variable that holds an invalid token is an error, not a fallback; so is a
-    /// listener that is not on loopback.
+    /// to the user's [`TokenDir`] under the listener's real port. An environment variable that holds an invalid token is an error, not a fallback; so is a
+    /// listener that is not on loopback. A chosen token writes no file, and removes the one an
+    /// earlier server may have left for this port in the user's folder.
     pub fn establish(name: &ChannelName, listener: &TcpListener, flag: Option<Token>) -> std::io::Result<Self> {
         Self::establish_in(name, listener, flag, |var| std::env::var_os(var))
     }
@@ -52,7 +52,7 @@ impl ServerToken {
     }
 
     /// [`ServerToken::establish`] with the chosen token and the folder given: `chosen` is used as
-    /// is; with none, a generated token goes to `dir` (no `dir` is an error, so the app never runs
+    /// is (and the file of this port in `dir`, a stale one, is removed); with none, a generated token goes to `dir` (no `dir` is an error, so the app never runs
     /// with a token nobody can read). An app's own tests use this with [`TokenDir::at`] on a
     /// temporary folder: [`TokenDir::for_user`] reads `USERPROFILE`/`HOME`, the user's real ones.
     pub fn establish_with(listener: &TcpListener, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
@@ -64,6 +64,10 @@ impl ServerToken {
     pub(crate) fn establish_at(at: SocketAddr, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
         loopback_port(at)?;
         if let Some(token) = chosen {
+            // A file an earlier server left for this port would send clients its stale token.
+            if let Some(dir) = dir {
+                dir.remove_stale_at(at)?;
+            }
             return Ok(Self { token, file: None });
         }
         let dir = dir.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no user folder for the control token"))?;
