@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use super::token_file::{loopback_port, read_token_file};
-use super::{ChannelName, Token, TokenDir, parse_env_value};
+use super::{ChannelName, Token, TokenDir, parse_env_value, with_variable};
 
 /// The token a control server requires, and the file it was written to, if any.
 ///
@@ -30,9 +30,23 @@ impl ServerToken {
     /// else the app's environment variable ([`ChannelName::env_var`]), else a generated one written
     /// to the user's [`TokenDir`] under the listener's real port. An environment variable that holds an invalid token is an error, not a fallback; so is a
     /// listener that is not on loopback. A chosen token writes no file, and removes the one an
-    /// earlier server may have left for this port in the user's folder.
+    /// earlier server may have left for this port in the user's folder. An app that keeps the
+    /// variable from the processes it starts uses [`ServerToken::establish_with_variable`].
     pub fn establish(name: &ChannelName, listener: &TcpListener, flag: Option<Token>) -> std::io::Result<Self> {
-        Self::establish_in(name, listener, flag, cfg!(windows), |var| std::env::var_os(var))
+        Self::establish_with_variable(name, listener, flag, std::env::var_os(name.env_var()))
+    }
+
+    /// [`ServerToken::establish`] with the app's variable given as the app read it
+    /// (`std::env::var_os(name.env_var())`) before removing it from its environment, so the
+    /// processes it starts do not inherit it. Same precedence, errors and files as `establish`;
+    /// the variable is not read from the environment (the user's folders still are).
+    pub fn establish_with_variable(
+        name: &ChannelName,
+        listener: &TcpListener,
+        flag: Option<Token>,
+        variable: Option<OsString>,
+    ) -> std::io::Result<Self> {
+        Self::establish_in(name, listener, flag, cfg!(windows), with_variable(name, variable, |var| std::env::var_os(var)))
     }
 
     /// [`ServerToken::establish`] with the environment read through `var` (tests: never the

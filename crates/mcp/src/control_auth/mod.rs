@@ -183,10 +183,13 @@ impl ChannelName {
         format!("{}_CONTROL_TOKEN", self.0.to_ascii_uppercase())
     }
 
-    /// STUB (red).
+    /// The token in this app's variable ([`ChannelName::env_var`]) whose value is `raw`, as the
+    /// app read it (`std::env::var_os`) before removing it from its environment: `Ok(None)` when
+    /// unset or blank, `Err` (naming the variable, never its value) when it is not valid text or
+    /// not a token. The same reading [`ServerToken::establish`] and the client make of the
+    /// environment.
     pub fn token_from_variable(&self, raw: Option<OsString>) -> Result<Option<Token>, String> {
-        let _ = raw;
-        Ok(None)
+        parse_env_value(&self.env_var(), raw)
     }
 }
 
@@ -231,14 +234,15 @@ fn refused() -> Value {
     json!({"ok": false, "error": REFUSED})
 }
 
-/// STUB (red): the environment as `env` reads it.
+/// The environment as `env` reads it, except the app's token variable, whose value is `variable`
+/// (what the app read before removing it): the one environment every reader of the variable sees.
 pub(crate) fn with_variable(
     name: &ChannelName,
     variable: Option<OsString>,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> impl Fn(&str) -> Option<OsString> {
-    let _ = (name, variable);
-    env
+    let token_var = name.env_var();
+    move |var: &str| if var == token_var { variable.clone() } else { env(var) }
 }
 
 /// The token in an environment variable `var` whose value is `raw`: `Ok(None)` when unset or
