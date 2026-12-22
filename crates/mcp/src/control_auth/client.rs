@@ -18,19 +18,22 @@ pub enum TokenSource {
 
 /// The places a [`TokenSource::Lookup`] reads, the first that has a token winning: the file the
 /// user named, the app's environment variable (read when the lookup is made), the file the app
-/// wrote for the port. `Debug` never shows a token.
+/// wrote for the port (in each of the user's token folders, in the server's order). `Debug`
+/// never shows a token.
 #[derive(Debug, Clone)]
 pub struct Lookup {
     env_var: String,
-    /// The variable, parsed: `Ok(None)` when unset or blank, `Err` (without the value) when it is
-    /// not a token or not valid text.
+    /// The variable, parsed: `Ok(None)` when unset or blank (or never read), `Err` (without the
+    /// value) when it is not a token or not valid text.
     env: Result<Option<Token>, String>,
     file: Option<PathBuf>,
-    dir: Option<TokenDir>,
+    dirs: Vec<TokenDir>,
 }
 
 impl Lookup {
-    /// The usual places for `name`: its environment variable and the user's [`TokenDir`].
+    /// The usual places for `name`: its environment variable and the user's token folders (on
+    /// Linux both `$XDG_RUNTIME_DIR/<app>` and `~/.cache/<app>`: the server writes to one of them,
+    /// by its own environment).
     pub fn for_app(name: &ChannelName) -> Self {
         Self::for_app_in(name, cfg!(windows), |var| std::env::var_os(var))
     }
@@ -40,10 +43,10 @@ impl Lookup {
     pub(crate) fn for_app_in(name: &ChannelName, windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Self {
         let env_var = name.env_var();
         let env = parse_env_value(&env_var, var(&env_var));
-        Self { env, file: None, dir: TokenDir::for_user_in(name, windows, &var), env_var }
+        Self { env, file: None, dirs: TokenDir::client_dirs_in(name, windows, &var), env_var }
     }
 
-    /// Only the files the app writes for each port in the user's folder: never the variable. What a
+    /// Only the files the app writes for each port in the user's folders: never the variable. What a
     /// client uses for a port nobody named (`mcp` without `--connect`), where whoever listens may
     /// not be this app.
     pub fn port_files(name: &ChannelName) -> Self {
@@ -52,14 +55,14 @@ impl Lookup {
 
     /// [`Lookup::port_files`] with the environment read through `var`, as on Windows when `windows`.
     pub(crate) fn port_files_in(name: &ChannelName, windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Self {
-        Self { env_var: name.env_var(), env: Ok(None), file: None, dir: TokenDir::for_user_in(name, windows, &var) }
+        Self { env_var: name.env_var(), env: Ok(None), file: None, dirs: TokenDir::client_dirs_in(name, windows, &var) }
     }
 
     /// Only the folder (and the file, with [`Lookup::with_file`]) given: never the environment
-    /// nor the user's own folder. For an app's tests, which must not read the machine's
+    /// nor the user's own folders. For an app's tests, which must not read the machine's
     /// `<APP>_CONTROL_TOKEN` nor its real token files.
     pub fn files_only(name: &ChannelName, dir: Option<TokenDir>) -> Self {
-        Self { env_var: name.env_var(), env: Ok(None), file: None, dir }
+        Self { env_var: name.env_var(), env: Ok(None), file: None, dirs: dir.into_iter().collect() }
     }
 
     /// A token file the user named (`--control-token-file`); it wins over the rest.
@@ -68,16 +71,17 @@ impl Lookup {
         self
     }
 
-    /// Another folder for the per-port files (an app's own, a test's temporary one).
+    /// Another folder for the per-port files (an app's own, a test's temporary one), in place of
+    /// the user's.
     pub fn with_dir(mut self, dir: Option<TokenDir>) -> Self {
-        self.dir = dir;
+        self.dirs = dir.into_iter().collect();
         self
     }
 }
 
 impl TokenSource {
     /// The usual places for `name`: `file` if given, the app's environment variable, then the
-    /// user's [`TokenDir`] for the port.
+    /// user's token folders for the port.
     pub fn for_app(name: &ChannelName, file: Option<PathBuf>) -> Self {
         Self::Lookup(Lookup::for_app(name).with_file(file))
     }
@@ -88,32 +92,39 @@ impl TokenSource {
         self.find_token(port).map_err(|e| e.to_string())
     }
 
-    /// [`TokenSource::token_for_port`], telling "no token anywhere" ([`ConnectError::NoToken`])
-    /// from "a token that cannot be used" ([`ConnectError::BadToken`]).
+    /// [`TokenSource::token_for_port`], telling "no token anywhere" ([`ConnectError::NoToken`]:
+    /// no file named, no variable, no file for the port) from "a token that cannot be used"
+    /// ([`ConnectError::BadToken`]: the variable, the named file, or a file for the port that is
+    /// there but unreadable, a link, or without a token).
     pub fn find_token(&self, port: u16) -> Result<Token, ConnectError> {
-        self.find_token_text(port).map_err(|e| ConnectError::Io(std::io::Error::other(e)))
-    }
-
-    fn find_token_text(&self, port: u16) -> Result<Token, String> {
         let lookup = match self {
             Self::Fixed(token) => return Ok(token.clone()),
             Self::Lookup(lookup) => lookup,
         };
         if let Some(file) = &lookup.file {
-            return read_token_file(file).map_err(|e| format!("no control token in {}: {e}", file.display()));
+            return read_token_file(file).map_err(|e| ConnectError::BadToken(format!("no control token in {}: {e}", file.display())));
         }
         match &lookup.env {
             Ok(Some(token)) => return Ok(token.clone()),
             Ok(None) => {}
-            Err(e) => return Err(e.clone()),
+            Err(e) => return Err(ConnectError::BadToken(e.clone())),
         }
-        let Some(dir) = &lookup.dir else {
-            return Err(format!("no control token: set {}", lookup.env_var));
-        };
-        let path = dir.file_for_port(port);
-        read_token_file(&path).map_err(|e| {
-            format!("no control token: set {}, or start the app on this machine and user (it writes {}): {e}", lookup.env_var, path.display())
-        })
+        for dir in &lookup.dirs {
+            match dir.read_port(port) {
+                Ok(token) => return Ok(token),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ConnectError::BadToken(format!("the control token file for port {port}: {e}"))),
+            }
+        }
+        let var = &lookup.env_var;
+        if lookup.dirs.is_empty() {
+            return Err(ConnectError::NoToken(format!("no control token: set {var}")));
+        }
+        let looked: Vec<String> = lookup.dirs.iter().map(|dir| dir.file_for_port(port).display().to_string()).collect();
+        Err(ConnectError::NoToken(format!(
+            "no control token: set {var}, or start the app on this machine and user (it writes {})",
+            looked.join(" or ")
+        )))
     }
 }
 

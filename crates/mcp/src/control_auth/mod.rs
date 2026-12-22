@@ -12,18 +12,26 @@
 //!   (`localsheets` → `LOCALSHEETS_CONTROL_TOKEN`). The crate keeps no list of apps.
 //! - [`ServerToken`] and [`TokenDir`]: the server's token and the per-port file it is written to,
 //!   named after the port the listener really has (so `--control 0` writes a file a client finds).
-//! - [`Gate`]: the server side of the handshake, run once per connection, with its own small pool
-//!   of places for connections that have not authenticated yet.
+//! - [`Gate`]: the server side: [`Gate::accept_loop`] runs the handshake of every connection,
+//!   with a small pool of places for connections that have not authenticated yet (the oldest
+//!   gives way to a new one) and a limit of authenticated ones, and hands each authenticated
+//!   connection to the app's request loop. [`refuse_and_close`] is the app's refusal of a line.
 //! - [`TokenSource`] and [`crate::remote::Remote::lazy_authenticated`]: the client side, which
 //!   finds the token and sends it to one loopback address per connection (a host name only to
-//!   its IPv4 loopback addresses).
-//! - [`take_token_flag`]: the `--control-token VALUE` argument, strictly.
+//!   its IPv4 loopback addresses); [`ConnectError`] says why it could not.
+//!   [`crate::remote::reach_app`] is the whole `mcp [--connect]` decision.
+//! - [`take_token_flag`] and [`ClientTokenFlags`]: the `--control-token VALUE` argument (server
+//!   and client) and `--control-token-file FILE` (client), strictly.
+//! - `testing` (feature `testing`): temporary token folders and isolated child processes for an
+//!   app's own tests.
 
 mod client;
 mod connect;
 mod error;
 mod flag;
 mod gate;
+mod handshake;
+mod limits;
 mod server_token;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -43,7 +51,9 @@ pub(crate) use connect::{Dial, authenticated_connection};
 pub use connect::{connect_first, loopback_candidates};
 pub use error::ConnectError;
 pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
-pub use gate::{Admitted, AuthLimits, Authenticated, Gate, HandshakeError, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE, refuse_and_close};
+pub use gate::Gate;
+pub use handshake::{Admitted, Authenticated, AuthenticatedPlace, HandshakeError, refuse_and_close};
+pub use limits::{AuthLimits, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
 pub use server_token::ServerToken;
 pub use token_file::TokenDir;
 
@@ -57,8 +67,8 @@ pub const MAX_AUTH_LINE: usize = 4096;
 /// The one refusal every failed handshake gets, whatever was wrong, so it tells a stranger
 /// nothing.
 pub const REFUSED: &str = "authentication required";
-/// What a server answers, without an id, when every place for a connection still waiting to
-/// authenticate is taken.
+/// What a server answers, without an id, to a connection still waiting to authenticate whose
+/// place a newer connection took (every place was taken; the oldest gives way).
 pub const BUSY: &str = "busy: too many connections waiting to authenticate";
 /// What a client with the right token is answered, without an id and in place of the
 /// `authenticated` reply, when every place for an authenticated connection is taken

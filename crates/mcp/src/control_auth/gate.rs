@@ -1,103 +1,39 @@
-//! The server side of the handshake.
+//! The server side: the gate every connection goes through, and the accept loop around it.
 //!
 //! The accepting thread hands every new connection to [`Gate::admit`], which takes one of the
-//! gate's own places for connections still waiting to authenticate (or answers [`super::BUSY`]
-//! and closes). The connection's thread then calls [`Admitted::handshake`]: it reads the first
-//! line within [`AuthLimits::timeout`] and at most [`super::MAX_AUTH_LINE`] bytes, answers it,
-//! and gives the place back however it ends. Only an [`Authenticated`] connection reaches the
-//! app, so a stranger never takes a place of the app's own connection limit, nor holds a thread
-//! past the timeout.
+//! gate's own places for connections still waiting to authenticate. With every place taken, the
+//! connection that has waited longest is let go: it is told [`super::BUSY`] on its own thread and
+//! closed, so connections that never send a byte cannot keep the token's owner out (an attacker
+//! has to keep opening new ones faster than the owner's handshake, a few milliseconds on loopback).
+//! The connection's thread then calls [`Admitted::handshake`] (see `handshake.rs`). Only an
+//! [`super::Authenticated`] connection reaches the app, within [`AuthLimits::max_authenticated`].
+//!
+//! [`Gate::accept_loop`] is that whole loop; the app gives it its own request loop.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::collections::VecDeque;
+use std::io::BufReader;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use serde_json::json;
-
-use super::{BUSY, MAX_AUTH_LINE, Token, check_first_line, refused};
-
-/// How the gate treats connections that have not authenticated yet, and the timeouts an
-/// authenticated one is handed over with. [`Gate::with_limits`] reads zeros as documented on each
-/// field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuthLimits {
-    /// How long a new connection may take to send its first line, in all (not per read). Zero is
-    /// raised to 1 ms, and more than [`MAX_AUTH_TIMEOUT`] lowered to it.
-    pub timeout: Duration,
-    /// Connections waiting to authenticate at once; past this a new one is answered `busy`. Zero
-    /// is raised to 1.
-    pub max_pending: usize,
-    /// How long a refused connection is drained, so the peer can read the refusal before the
-    /// close. Zero: no drain; more than [`MAX_REFUSED_GRACE`] is lowered to it.
-    pub refused_grace: Duration,
-    /// The read timeout an authenticated connection is left with. `None` or `Some(ZERO)`: none.
-    pub idle_timeout: Option<Duration>,
-    /// The write timeout an authenticated connection is left with. `None` or `Some(ZERO)`: none.
-    pub write_timeout: Option<Duration>,
-    /// Authenticated connections served at once by [`Gate::accept_loop`]; past this a client with
-    /// the right token is answered [`super::BUSY_CONNECTIONS`]. Zero is raised to 1.
-    pub max_authenticated: usize,
-}
-
-/// The longest [`AuthLimits::timeout`]: a stranger never holds a waiting place longer.
-pub const MAX_AUTH_TIMEOUT: Duration = Duration::from_secs(3600);
-/// The longest [`AuthLimits::refused_grace`].
-pub const MAX_REFUSED_GRACE: Duration = Duration::from_secs(10);
-
-impl AuthLimits {
-    /// These limits with the zeros read as each field documents.
-    fn normalized(self) -> Self {
-        let nonzero = |d: Option<Duration>| d.filter(|d| !d.is_zero());
-        Self {
-            timeout: self.timeout.clamp(Duration::from_millis(1), MAX_AUTH_TIMEOUT),
-            max_pending: self.max_pending.max(1),
-            refused_grace: self.refused_grace.min(MAX_REFUSED_GRACE),
-            idle_timeout: nonzero(self.idle_timeout),
-            write_timeout: nonzero(self.write_timeout),
-            max_authenticated: self.max_authenticated.max(1),
-        }
-    }
-}
-
-impl Default for AuthLimits {
-    fn default() -> Self {
-        Self {
-            timeout: Duration::from_secs(10),
-            max_pending: 16,
-            refused_grace: Duration::from_millis(250),
-            idle_timeout: Some(Duration::from_secs(600)),
-            write_timeout: Some(Duration::from_secs(30)),
-            max_authenticated: 8,
-        }
-    }
-}
-
-/// Why a handshake failed. The peer was answered [`super::REFUSED`] and the connection closed in
-/// every case but [`HandshakeError::Io`] (when the answer could not be written).
-#[derive(Debug)]
-pub enum HandshakeError {
-    /// A first line that is not the `auth` request with the right token (wrong, missing, not
-    /// JSON, another method).
-    Refused,
-    /// [`super::MAX_AUTH_LINE`] bytes without a newline.
-    TooLong,
-    /// No complete first line within [`AuthLimits::timeout`].
-    TimedOut,
-    /// The peer closed before a complete first line.
-    Closed,
-    /// The socket failed.
-    Io(std::io::Error),
-}
+use super::handshake::Admitted;
+use super::{AuthLimits, Token};
 
 /// The server's half of the handshake, shared by the accepting thread and the connections.
 #[derive(Debug, Clone)]
 pub struct Gate {
     token: Arc<Token>,
-    pending: Arc<AtomicUsize>,
+    waiting: Arc<Mutex<Waiting>>,
     authenticated: Arc<AtomicUsize>,
     limits: AuthLimits,
+}
+
+/// The connections waiting to authenticate, oldest first.
+#[derive(Debug, Default)]
+struct Waiting {
+    next: u64,
+    queue: VecDeque<(u64, Arc<AtomicBool>)>,
 }
 
 impl Gate {
@@ -109,7 +45,7 @@ impl Gate {
     pub fn with_limits(token: Token, limits: AuthLimits) -> Self {
         Self {
             token: Arc::new(token),
-            pending: Arc::new(AtomicUsize::new(0)),
+            waiting: Arc::new(Mutex::new(Waiting::default())),
             authenticated: Arc::new(AtomicUsize::new(0)),
             limits: limits.normalized(),
         }
@@ -122,17 +58,47 @@ impl Gate {
 
     /// Connections waiting to authenticate now.
     pub fn pending(&self) -> usize {
-        self.pending.load(Ordering::Acquire)
+        lock(&self.waiting).queue.len()
     }
 
-    /// Authenticated connections being served by [`Gate::accept_loop`] now.
+    /// Authenticated connections holding a place now ([`AuthLimits::max_authenticated`]).
     pub fn authenticated(&self) -> usize {
         self.authenticated.load(Ordering::Acquire)
     }
 
-    /// Serve `listener` for as long as it lives: every connection goes through [`Gate::admit`] and,
-    /// on a thread of its own, [`Admitted::handshake`]; an authenticated one is handed to `serve`
-    /// (the app's request loop) on that thread.
+    /// Take a place for `stream` among the connections waiting to authenticate. With every place
+    /// taken, the connection that has waited longest gives its place up: its handshake ends with
+    /// [`super::HandshakeError::Evicted`] after it is told [`super::BUSY`]. Call it on the
+    /// accepting thread; it never reads and never waits on a peer.
+    pub fn admit(&self, stream: TcpStream) -> Admitted {
+        let evicted = Arc::new(AtomicBool::new(false));
+        let id = {
+            let mut waiting = lock(&self.waiting);
+            while waiting.queue.len() >= self.limits.max_pending {
+                match waiting.queue.pop_front() {
+                    Some((_, oldest)) => oldest.store(true, Ordering::Release),
+                    None => break,
+                }
+            }
+            let id = waiting.next;
+            waiting.next = waiting.next.wrapping_add(1);
+            waiting.queue.push_back((id, Arc::clone(&evicted)));
+            id
+        };
+        let place = Place { waiting: Arc::clone(&self.waiting), id, evicted };
+        Admitted::new(stream, place, Arc::clone(&self.token), Arc::clone(&self.authenticated), self.limits)
+    }
+
+    /// Serve `listener` for as long as it lives (this call does not return while it accepts): every
+    /// connection is [admitted](Gate::admit) and, on a thread of its own (`control-client`),
+    /// [handshaken](Admitted::handshake); an authenticated one is handed to `serve`, the app's
+    /// request loop, on that thread, with its place among the authenticated connections held until
+    /// `serve` returns. `serve` reads the requests through the reader (it may already hold one the
+    /// client sent with its token) and owns its line limit and its replies; a line it refuses is
+    /// answered with [`super::refuse_and_close`].
+    ///
+    /// A failed accept (out of sockets or handles) waits 50 ms instead of spinning. A connection no
+    /// thread can be started for is closed, which its client reads as a busy app.
     pub fn accept_loop<F>(&self, listener: TcpListener, serve: F)
     where
         F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
@@ -143,170 +109,55 @@ impl Gate {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            let Some(admitted) = self.admit(stream) else { continue };
+            let admitted = self.admit(stream);
             let serve = Arc::clone(&serve);
-            let counter = Arc::clone(&self.authenticated);
-            let max = self.limits.max_authenticated;
-            let _ = std::thread::Builder::new().name("control-client".into()).spawn(move || {
-                let Ok(conn) = admitted.handshake() else { return };
-                let (reader, mut writer) = conn.into_parts();
-                if counter.fetch_add(1, Ordering::SeqCst) >= max {
-                    counter.fetch_sub(1, Ordering::SeqCst);
-                    let _ = writeln!(writer, "{}", json!({"ok": false, "error": "too many control connections"}));
-                    return;
+            let spawned = std::thread::Builder::new().name("control-client".into()).spawn(move || {
+                // A refused, evicted or busy peer was answered and closed by the handshake.
+                if let Ok(conn) = admitted.handshake() {
+                    conn.serve(|reader, writer| serve(reader, writer));
                 }
-                serve(reader, writer);
-                counter.fetch_sub(1, Ordering::SeqCst);
             });
+            // Without a thread the closure was dropped, and with it the connection (closed) and
+            // its waiting place (given back): nothing is left to do for it.
+            drop(spawned);
         }
     }
 
-    /// Take a place for `stream` among the connections waiting to authenticate. With every place
-    /// taken the peer is answered [`super::BUSY`] (no id) and the connection closed: `None`.
-    /// Call it on the accepting thread; it never reads and never waits on the peer.
-    pub fn admit(&self, stream: TcpStream) -> Option<Admitted> {
-        let max = self.limits.max_pending;
-        if self.pending.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).is_err() {
-            // A fresh socket's send buffer is empty, so this short line never waits on the peer.
-            // Best effort: the connection closes either way, and a peer gone already loses nothing.
-            let mut stream = stream;
-            let _ = stream.set_write_timeout(Some(self.limits.refused_grace.max(Duration::from_millis(1))));
-            let _ = writeln!(stream, "{}", json!({"ok": false, "error": BUSY}));
-            let _ = stream.shutdown(Shutdown::Write);
-            return None;
-        }
-        let place = Place(Arc::clone(&self.pending));
-        Some(Admitted { stream, place, token: Arc::clone(&self.token), limits: self.limits })
+    /// [`Gate::accept_loop`] on a thread of its own (`control-listener`), which lives as long as the
+    /// process: the gate it runs is a clone of this one.
+    pub fn spawn<F>(&self, listener: TcpListener, serve: F) -> std::io::Result<()>
+    where
+        F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
+    {
+        let gate = self.clone();
+        std::thread::Builder::new().name("control-listener".into()).spawn(move || gate.accept_loop(listener, serve)).map(drop)
     }
 }
 
-/// A place among the waiting connections; dropping it gives the place back.
+/// The lock of the waiting queue. A thread that panicked while holding it left the queue whole
+/// (every change is one push, pop or retain), so a poisoned lock is used as is.
+fn lock(waiting: &Mutex<Waiting>) -> std::sync::MutexGuard<'_, Waiting> {
+    waiting.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A place among the waiting connections; dropping it gives the place back (unless it was taken
+/// away from it already).
 #[derive(Debug)]
-struct Place(Arc<AtomicUsize>);
+pub(crate) struct Place {
+    waiting: Arc<Mutex<Waiting>>,
+    id: u64,
+    evicted: Arc<AtomicBool>,
+}
+
+impl Place {
+    /// A newer connection took this place: the handshake ends, with [`super::BUSY`].
+    pub(crate) fn evicted(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
+    }
+}
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// A connection that holds a waiting place; [`Admitted::handshake`] it on its own thread.
-#[derive(Debug)]
-pub struct Admitted {
-    stream: TcpStream,
-    place: Place,
-    token: Arc<Token>,
-    limits: AuthLimits,
-}
-
-impl Admitted {
-    /// Read and answer the first line. `Ok` once the peer sent the right token (it was answered
-    /// `{"id":…,"ok":true,"result":{"authenticated":true}}`); `Err` after the refusal was sent and
-    /// the connection closed. The waiting place is given back either way.
-    pub fn handshake(self) -> Result<Authenticated, HandshakeError> {
-        let Self { stream: mut writer, place, token, limits } = self;
-        let read = writer.try_clone().map_err(HandshakeError::Io)?;
-        let mut reader = BufReader::new(read);
-        let deadline = Instant::now().checked_add(limits.timeout).unwrap_or_else(Instant::now);
-        let verdict = match read_first_line(&mut reader, deadline) {
-            Ok(line) => check_first_line(&line, &token).map_err(|_| HandshakeError::Refused),
-            Err(e) => Err(e),
-        };
-        let result = match verdict {
-            Ok(reply) => reader
-                .get_ref()
-                .set_read_timeout(limits.idle_timeout)
-                .and_then(|()| writer.set_write_timeout(limits.write_timeout))
-                .and_then(|()| writeln!(writer, "{reply}"))
-                .map(|()| Authenticated { reader, writer })
-                .map_err(HandshakeError::Io),
-            Err(e) => {
-                // The connection closes either way; a peer that can't read the reason loses nothing.
-                let _ = writer.set_write_timeout(Some(limits.refused_grace.max(Duration::from_millis(1))));
-                let _ = writeln!(writer, "{}", refused());
-                close_politely(&writer, &mut reader, limits.refused_grace);
-                Err(e)
-            }
-        };
-        drop(place);
-        result
-    }
-}
-
-/// Read the first line, newline included, within `deadline` and [`MAX_AUTH_LINE`] bytes.
-///
-/// The timeout goes on the handle the reader reads (on Windows one set on the other handle of a
-/// `try_clone` pair did not apply), and is shortened before every read, so a peer sending one byte
-/// at a time can't stretch it.
-fn read_first_line(reader: &mut BufReader<TcpStream>, deadline: Instant) -> Result<String, HandshakeError> {
-    let mut line = Vec::new();
-    while line.last() != Some(&b'\n') {
-        if line.len() >= MAX_AUTH_LINE {
-            return Err(HandshakeError::TooLong);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(HandshakeError::TimedOut);
-        }
-        reader.get_ref().set_read_timeout(Some(left)).map_err(HandshakeError::Io)?;
-        let buf = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err(HandshakeError::TimedOut),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(HandshakeError::Io(e)),
-        };
-        if buf.is_empty() {
-            return Err(HandshakeError::Closed);
-        }
-        let room = MAX_AUTH_LINE - line.len();
-        let take = buf.iter().take(room).position(|b| *b == b'\n').map_or(buf.len().min(room), |i| i + 1);
-        line.extend_from_slice(&buf[..take]);
-        reader.consume(take);
-    }
-    // Not UTF-8 is not JSON: the same refusal as any other wrong line.
-    String::from_utf8(line).map_err(|_| HandshakeError::Refused)
-}
-
-/// Close after the refusal so the peer can still read it: send the FIN, then drain what the peer
-/// had already sent (a request pipelined after the token) for up to `grace`, at most 64 KiB.
-/// Closing with unread input would reset the connection and discard the refusal.
-fn close_politely(out: &TcpStream, reader: &mut BufReader<TcpStream>, grace: Duration) {
-    const MAX_DRAIN: usize = 64 << 10;
-    if out.shutdown(Shutdown::Write).is_err() {
-        return;
-    }
-    let until = Instant::now().checked_add(grace).unwrap_or_else(Instant::now);
-    let mut sink = [0u8; 4 << 10];
-    let mut drained = 0;
-    while drained < MAX_DRAIN {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || reader.get_ref().set_read_timeout(Some(left)).is_err() {
-            break;
-        }
-        match reader.read(&mut sink) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => drained += n,
-        }
-    }
-}
-
-/// Refuse an authenticated client's line and close: `{"ok":false,"error":error}`, without an id.
-pub fn refuse_and_close(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, error: &str) {
-    let _ = reader;
-    let _ = writeln!(writer, "{}", json!({"ok": false, "error": error}));
-}
-
-/// A connection whose peer sent the right token. Read the requests through its reader: it may
-/// already hold a request the peer sent in the same write as the token.
-#[derive(Debug)]
-pub struct Authenticated {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
-}
-
-impl Authenticated {
-    /// The buffered reading half and the writing half of the connection.
-    pub fn into_parts(self) -> (BufReader<TcpStream>, TcpStream) {
-        (self.reader, self.writer)
+        lock(&self.waiting).queue.retain(|(id, _)| *id != self.id);
     }
 }

@@ -33,6 +33,23 @@ impl TokenDir {
         Some(Self(dir))
     }
 
+    /// Every folder a client looks in for `name`'s files, in the server's order: on Windows the
+    /// one of [`TokenDir::for_user_in`]; elsewhere `$XDG_RUNTIME_DIR/<app>` and `~/.cache/<app>`,
+    /// each when its variable is set. A server picks one of the two by its own environment, and a
+    /// client started from another (a service, `sudo -u`, an editor) may see the other.
+    pub(crate) fn client_dirs_in(name: &ChannelName, windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Vec<Self> {
+        let set = |v: &str| var(v).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let app = name.as_str();
+        if windows {
+            return set("USERPROFILE").map(|home| Self(home.join(format!(".{app}")))).into_iter().collect();
+        }
+        [set("XDG_RUNTIME_DIR").map(|run| run.join(app)), set("HOME").map(|home| home.join(".cache").join(app))]
+            .into_iter()
+            .flatten()
+            .map(Self)
+            .collect()
+    }
+
     /// A folder of the caller's choosing (a test's temporary folder, an app's own data folder).
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self(path.into())
@@ -95,6 +112,22 @@ impl TokenDir {
         file.write_all(token.as_str().as_bytes())?;
         file.write_all(b"\n")?;
         Ok(path)
+    }
+
+    /// Remove the file of the port a listener bound at `at` has, left by an earlier server on that
+    /// port (one that was killed): the port is this server's now, and a client would send that
+    /// file's token and be refused. Nothing there is fine; a folder or file that is a link is
+    /// refused, and nothing is removed.
+    pub(crate) fn remove_stale_at(&self, at: SocketAddr) -> std::io::Result<()> {
+        let port = loopback_port(at)?;
+        refuse_link(&self.0)?;
+        let path = self.file_for_port(port);
+        refuse_link(&path)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(std::io::Error::new(e.kind(), format!("cannot remove the stale control token file {}: {e}", path.display()))),
+        }
     }
 
     /// The token the app wrote for `port`. A folder or file that is a link, or a file that is

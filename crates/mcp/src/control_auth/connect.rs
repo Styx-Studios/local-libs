@@ -5,13 +5,13 @@
 //! `127.0.0.1`, and anything else on the machine may listen on `[::1]` at the same port. `[::1]`
 //! is tried only when the user wrote that literal.
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{REFUSED, Token, auth_line};
+use super::{ConnectError, REFUSED, Token, auth_line};
 
 /// The addresses a client may send the token to for `addr` (`HOST:PORT`, as
 /// [`crate::remote::normalize_addr`] gives it), in resolver order. An error when none is left.
@@ -64,14 +64,20 @@ pub fn connect_first<T>(
 
 /// Connect to the first of `addrs` that answers ([`connect_first`]), then run `handshake` on that
 /// one connection only: a handshake that fails ends here, so the token is written to at most one
-/// address.
+/// address. A connection that no address took is [`ConnectError::NotListening`] (an address that
+/// may not get the token, or none at all, is [`ConnectError::Address`]).
 pub(crate) fn authenticate_first<C>(
     label: &str,
     addrs: impl IntoIterator<Item = SocketAddr>,
     connect: impl FnMut(&SocketAddr) -> std::io::Result<C>,
-    handshake: impl FnOnce(&mut C) -> std::io::Result<()>,
-) -> std::io::Result<C> {
-    let mut conn = connect_first(label, addrs, connect)?;
+    handshake: impl FnOnce(&mut C) -> Result<(), ConnectError>,
+) -> Result<C, ConnectError> {
+    let mut conn = connect_first(label, addrs, connect).map_err(|e| match e.kind() {
+        // `connect_first`'s own refusals: nothing was tried.
+        ErrorKind::PermissionDenied | ErrorKind::NotFound => ConnectError::Address(e.to_string()),
+        // Refused, or (Windows retries a refused SYN) no answer within the connect timeout.
+        _ => ConnectError::NotListening(e),
+    })?;
     handshake(&mut conn)?;
     Ok(conn)
 }
@@ -93,68 +99,64 @@ pub(crate) fn authenticated_connection(
     addrs: Vec<SocketAddr>,
     token: &Token,
     dial: Dial,
-) -> std::io::Result<(BufReader<TcpStream>, TcpStream)> {
-    authenticate_first(
+) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
+    let stream = authenticate_first(
         label,
         addrs,
-        |sa| {
-            let stream = TcpStream::connect_timeout(sa, dial.connect_timeout)?;
-            stream.set_nodelay(true)?;
-            Ok((BufReader::new(stream.try_clone()?), stream))
-        },
-        |conn| {
-            client_handshake(conn, token, dial.handshake_timeout)?;
-            conn.0.get_ref().set_read_timeout(Some(dial.reply_timeout))
-        },
-    )
+        |sa| TcpStream::connect_timeout(sa, dial.connect_timeout),
+        |stream| client_handshake(stream, token, dial.handshake_timeout),
+    )?;
+    let reader = BufReader::new(stream.try_clone().map_err(ConnectError::Io)?);
+    // On the handle the reader reads: on Windows a timeout set on the other handle of a
+    // `try_clone` pair does not apply to it.
+    reader.get_ref().set_read_timeout(Some(dial.reply_timeout)).map_err(ConnectError::Io)?;
+    Ok((reader, stream))
 }
 
-/// Send the `auth` line on a fresh connection and read the app's answer within `timeout`.
-///
-/// A refused token is [`ErrorKind::PermissionDenied`]. A server with every waiting place taken
-/// answers [`super::BUSY`]; one that closes or resets before answering is reported the same way
-/// ([`ErrorKind::ResourceBusy`]): the app is busy, or the port is not the app's.
-pub(crate) fn client_handshake(conn: &mut (BufReader<TcpStream>, TcpStream), token: &Token, timeout: Duration) -> std::io::Result<()> {
-    let (reader, writer) = conn;
-    let mut reply = String::new();
-    let sent = writer
-        .write_all(format!("{}\n", auth_line(0, token)).as_bytes())
-        .and_then(|()| writer.flush())
-        .and_then(|()| reader.get_ref().set_read_timeout(Some(timeout)))
-        .and_then(|()| Read::take(&mut *reader, 64 * 1024).read_line(&mut reply));
-    match sent {
-        Ok(0) => return Err(busy("closed the connection")),
-        Ok(_) => {}
-        Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => {
-            return Err(busy(&format!("dropped the connection ({e})")));
+/// Longest answer to the token read, in bytes.
+const MAX_ANSWER: usize = 64 * 1024;
+
+/// Send the `auth` line on a fresh connection and read the app's answer within `timeout` (in all,
+/// not per read). The answer is read a byte at a time, so nothing after it is taken from the
+/// connection.
+pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: Duration) -> Result<(), ConnectError> {
+    stream.set_nodelay(true).map_err(ConnectError::Io)?;
+    stream.write_all(format!("{}\n", auth_line(0, token)).as_bytes()).and_then(|()| stream.flush()).map_err(dropped)?;
+    let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+    let mut answer = Vec::new();
+    while answer.last() != Some(&b'\n') && answer.len() < MAX_ANSWER {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ConnectError::TimedOut(timeout));
         }
-        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-            return Err(std::io::Error::new(
-                ErrorKind::TimedOut,
-                format!("the port took the connection but did not answer the token within {timeout:?} (is it the app's control port?)"),
-            ));
+        stream.set_read_timeout(Some(left)).map_err(ConnectError::Io)?;
+        let mut byte = [0u8];
+        match stream.read(&mut byte) {
+            Ok(0) => return Err(ConnectError::Busy("the port closed the connection before answering the token".into())),
+            Ok(_) => answer.push(byte[0]),
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Err(ConnectError::TimedOut(timeout)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(dropped(e)),
         }
-        Err(e) => return Err(e),
     }
-    let answer = serde_json::from_str::<Value>(reply.trim()).ok();
+    let answer = serde_json::from_slice::<Value>(answer.trim_ascii()).ok();
     if answer.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true) {
         return Ok(());
     }
     match answer.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str) {
-        Some(REFUSED) => Err(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            "the app refused the control token (is the token variable or the app's token file for this port out of date?)",
-        )),
-        Some(e) if e.starts_with("busy") => Err(std::io::Error::new(ErrorKind::ResourceBusy, format!("the app answered: {e}"))),
-        Some(e) => Err(std::io::Error::other(format!("the app did not accept the connection: {e}"))),
-        None => Err(std::io::Error::new(ErrorKind::InvalidData, "the answer to the token is not a control reply")),
+        Some(REFUSED) => Err(ConnectError::Refused),
+        Some(e) if e.starts_with("busy") => Err(ConnectError::Busy(e.to_string())),
+        Some(e) => Err(ConnectError::Io(std::io::Error::other(format!("the app did not accept the connection: {e}")))),
+        None => Err(ConnectError::Io(std::io::Error::new(ErrorKind::InvalidData, "the answer to the token is not a control reply"))),
     }
 }
 
-/// The port took the connection and dropped it before answering the token.
-fn busy(what: &str) -> std::io::Error {
-    std::io::Error::new(
-        ErrorKind::ResourceBusy,
-        format!("the port {what} before answering the token: the app is busy, or this is not its control port"),
-    )
+/// A connection the port dropped (reset, aborted) before answering the token: the app turned it
+/// away, or the port is not the app's.
+fn dropped(e: std::io::Error) -> ConnectError {
+    if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) {
+        ConnectError::Busy(format!("the port dropped the connection before answering the token ({e})"))
+    } else {
+        ConnectError::Io(e)
+    }
 }

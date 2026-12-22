@@ -74,14 +74,15 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 /// loopback addresses are tried (for a host name, its IPv4 ones); a failed connection moves on to
 /// the next address, and the token is written on one connection only: a refused or failed
 /// handshake ends the attempt.
-fn connect_with_token(addr: &str, auth: &ClientAuth) -> std::io::Result<(BufReader<TcpStream>, TcpStream)> {
+fn connect_with_token(addr: &str, auth: &ClientAuth) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
     let port = addr
         .rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr}: no port")))?;
-    let token = auth.source.token_for_port(port).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        .ok_or_else(|| ConnectError::Address(format!("{addr}: no port")))?;
+    let token = auth.source.find_token(port)?;
+    let candidates = loopback_candidates(addr).map_err(|e| ConnectError::Address(e.to_string()))?;
     let dial = Dial { connect_timeout: CONNECT_TIMEOUT, handshake_timeout: auth.handshake_timeout, reply_timeout: REPLY_TIMEOUT };
-    authenticated_connection(addr, loopback_candidates(addr)?, &token, dial)
+    authenticated_connection(addr, candidates, &token, dial)
 }
 
 /// A running app, reached through its loopback control port. `Debug` never shows a token.
@@ -123,7 +124,7 @@ impl Remote {
     /// a way the caller can act on ([`ConnectError::nobody_listening`]).
     pub fn connect_authenticated(addr: &str, source: TokenSource) -> Result<Self, ConnectError> {
         let mut r = Self::lazy_authenticated(addr, source);
-        r.reconnect().map_err(ConnectError::Io)?;
+        r.reconnect()?;
         Ok(r)
     }
 
@@ -140,34 +141,36 @@ impl Remote {
         &self.addr
     }
 
-    fn reconnect(&mut self) -> std::io::Result<()> {
+    fn reconnect(&mut self) -> Result<(), ConnectError> {
         self.conn = None;
         if let Some(auth) = &self.auth {
             let conn = connect_with_token(&self.addr, auth)?;
             self.conn = Some(conn);
             return Ok(());
         }
-        let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
-        for sa in self.addr.to_socket_addrs()? {
+        let addrs = self.addr.to_socket_addrs().map_err(|e| ConnectError::Address(format!("cannot resolve {}: {e}", self.addr)))?;
+        let mut last = None;
+        for sa in addrs {
             match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
-                    s.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
-                    let read = s.try_clone()?;
+                    let read = s.try_clone().map_err(ConnectError::Io)?;
+                    // On the handle the reader reads (Windows: not shared by a `try_clone` pair).
+                    read.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(ConnectError::Io)?;
                     self.conn = Some((BufReader::new(read), s));
                     return Ok(());
                 }
-                Err(e) => last = e,
+                Err(e) => last = Some(e),
             }
         }
-        Err(last)
+        Err(last.map_or_else(|| ConnectError::Address(format!("cannot resolve {}", self.addr)), ConnectError::NotListening))
     }
 
-    fn prepare_connection(&mut self) -> std::io::Result<()> {
+    fn prepare_connection(&mut self) -> Result<(), ConnectError> {
         if let Some((_, stream)) = self.conn.as_ref() {
-            stream.set_nonblocking(true)?;
+            stream.set_nonblocking(true).map_err(ConnectError::Io)?;
             let probe = stream.peek(&mut [0]);
-            stream.set_nonblocking(false)?;
+            stream.set_nonblocking(false).map_err(ConnectError::Io)?;
             match probe {
                 // Closed by the app, or holding bytes nobody asked for (an app that explains why it
                 // closes): either way no reply to the next request can be read from it.

@@ -232,7 +232,7 @@ fn a_client_finds_the_file_in_either_unix_folder() {
 fn the_client_token_flags_are_strict() {
     let token = "a-token-the-user-chose-0123456789";
     let take = |v: &[&str]| ClientTokenFlags::take(v.iter().map(|s| (*s).to_string()).collect());
-    let err = |v: &[&str]| take(v).err().expect("refused");
+    let err = |v: &[&str]| take(v).expect_err("refused");
     assert!(err(&["--control-token", token, "--control-token-file", "t"]).contains("either"));
     assert!(err(&["--control-token-file"]).contains("needs a file"));
     assert!(err(&["--control-token-file", "--headless"]).contains("needs a file"));
