@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::error::excerpt;
 use super::{ConnectError, REFUSED, Token, auth_line};
 
 /// The addresses a client may send the token to for `addr` (`HOST:PORT`, as
@@ -43,15 +44,38 @@ pub(crate) fn filter_candidates(literal: bool, resolved: impl IntoIterator<Item 
 pub fn connect_first<T>(
     label: &str,
     addrs: impl IntoIterator<Item = SocketAddr>,
-    mut connect: impl FnMut(&SocketAddr) -> std::io::Result<T>,
+    connect: impl FnMut(&SocketAddr) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
+    dial_first(label, addrs, connect).map_err(|e| match e {
+        Dialed::NoLoopback(why) => std::io::Error::new(ErrorKind::PermissionDenied, why),
+        Dialed::Unresolved(why) => std::io::Error::new(ErrorKind::NotFound, why),
+        Dialed::Failed(e) => e,
+    })
+}
+
+/// Why [`dial_first`] reached nothing: its own refusals kept apart from the system's errors (a
+/// firewall's `PermissionDenied` is not "not loopback").
+#[derive(Debug)]
+pub(crate) enum Dialed {
+    /// Every address was skipped: none is loopback.
+    NoLoopback(String),
+    /// There was no address at all.
+    Unresolved(String),
+    /// The last connection attempt failed.
+    Failed(std::io::Error),
+}
+
+/// [`connect_first`] with its own refusals typed.
+pub(crate) fn dial_first<T>(
+    label: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    mut connect: impl FnMut(&SocketAddr) -> std::io::Result<T>,
+) -> Result<T, Dialed> {
     let mut tried = None;
     let mut skipped = None;
     for sa in addrs {
         if !sa.ip().is_loopback() {
-            skipped.get_or_insert_with(|| {
-                std::io::Error::new(ErrorKind::PermissionDenied, format!("{label}: the control channel is loopback only, not {}", sa.ip()))
-            });
+            skipped.get_or_insert_with(|| format!("{label}: the control channel is loopback only, not {}", sa.ip()));
             continue;
         }
         match connect(&sa) {
@@ -59,24 +83,38 @@ pub fn connect_first<T>(
             Err(e) => tried = Some(e),
         }
     }
-    Err(tried.or(skipped).unwrap_or_else(|| std::io::Error::new(ErrorKind::NotFound, format!("cannot resolve {label}"))))
+    Err(match (tried, skipped) {
+        (Some(e), _) => Dialed::Failed(e),
+        (None, Some(why)) => Dialed::NoLoopback(why),
+        (None, None) => Dialed::Unresolved(format!("cannot resolve {label}")),
+    })
 }
 
-/// Connect to the first of `addrs` that answers ([`connect_first`]), then run `handshake` on that
+/// A failed connection attempt, classified: refused (or, on Windows, which retries a refused
+/// connection until the timeout, timed out) is [`ConnectError::NotListening`]; a timeout elsewhere
+/// is [`ConnectError::ConnectTimedOut`]; anything else (a firewall, no route) is
+/// [`ConnectError::Io`].
+pub(crate) fn connect_failure(e: std::io::Error) -> ConnectError {
+    match e.kind() {
+        ErrorKind::ConnectionRefused => ConnectError::NotListening(e),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock if cfg!(windows) => ConnectError::NotListening(e),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => ConnectError::ConnectTimedOut(e),
+        _ => ConnectError::Io(e),
+    }
+}
+
+/// Connect to the first of `addrs` that answers ([`dial_first`]), then run `handshake` on that
 /// one connection only: a handshake that fails ends here, so the token is written to at most one
-/// address. A connection that no address took is [`ConnectError::NotListening`] (an address that
-/// may not get the token, or none at all, is [`ConnectError::Address`]).
+/// address.
 pub(crate) fn authenticate_first<C>(
     label: &str,
     addrs: impl IntoIterator<Item = SocketAddr>,
     connect: impl FnMut(&SocketAddr) -> std::io::Result<C>,
     handshake: impl FnOnce(&mut C) -> Result<(), ConnectError>,
 ) -> Result<C, ConnectError> {
-    let mut conn = connect_first(label, addrs, connect).map_err(|e| match e.kind() {
-        // `connect_first`'s own refusals: nothing was tried.
-        ErrorKind::PermissionDenied | ErrorKind::NotFound => ConnectError::Address(e.to_string()),
-        // Refused, or (Windows retries a refused SYN) no answer within the connect timeout.
-        _ => ConnectError::NotListening(e),
+    let mut conn = dial_first(label, addrs, connect).map_err(|e| match e {
+        Dialed::NoLoopback(why) | Dialed::Unresolved(why) => ConnectError::Address(why),
+        Dialed::Failed(e) => connect_failure(e),
     })?;
     handshake(&mut conn)?;
     Ok(conn)
@@ -143,15 +181,16 @@ pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: D
             Err(e) => return Err(dropped(e)),
         }
     }
-    let answer = serde_json::from_slice::<Value>(answer.trim_ascii()).ok();
-    if answer.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true) {
+    let text = String::from_utf8_lossy(&answer);
+    let parsed = serde_json::from_str::<Value>(text.trim()).ok();
+    if parsed.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true) {
         return Ok(());
     }
-    match answer.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str) {
+    match parsed.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str) {
         Some(REFUSED) => Err(ConnectError::Refused),
-        Some(e) if e.starts_with("busy") => Err(ConnectError::Busy(format!("the app answered: {e}"))),
-        Some(e) => Err(ConnectError::Io(std::io::Error::other(format!("the app did not accept the connection: {e}")))),
-        None => Err(ConnectError::Io(std::io::Error::new(ErrorKind::InvalidData, "the answer to the token is not a control reply"))),
+        Some(e) if e.starts_with("busy") => Err(ConnectError::Busy(format!("the app answered {}", excerpt(e, token.as_str())))),
+        Some(e) => Err(ConnectError::Foreign(excerpt(e, token.as_str()))),
+        None => Err(ConnectError::Foreign(excerpt(&text, token.as_str()))),
     }
 }
 

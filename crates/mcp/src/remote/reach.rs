@@ -4,15 +4,17 @@
 use std::ffi::OsString;
 use std::time::Duration;
 
-use super::{DEFAULT_ADDR, Remote, normalize_addr};
-use crate::control_auth::{ChannelName, ClientTokenFlags, ConnectError, Lookup, TokenSource, parse_env_value};
+use super::{DEFAULT_ADDR, HANDSHAKE_TIMEOUT, Remote, normalize_addr};
+use crate::control_auth::{ChannelName, ClientTokenFlags, ConnectError, Lookup, TOKEN_FILE_FLAG, TOKEN_FLAG, TokenSource, parse_env_value};
 
-/// How long the app at the default port has to answer the token when nobody named the port: long
-/// enough for an app on a loaded machine (the gate answers on its own thread), short enough that a
-/// port held by something else does not hold the MCP server.
+/// How long the app at the default port has to answer the token the first time, when nobody named
+/// the port: long enough for an app on a loaded machine (the gate answers on its own thread), short
+/// enough that a port held by something else does not hold the MCP server. Later reconnections
+/// have the usual 30 s.
 pub const PROBE_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Where `mcp` sends its calls.
+/// Where `mcp` sends its calls. Not `#[non_exhaustive]`: the crate is vendored into every app, and a
+/// new way to end must stop each app's build until it decides what to do with it.
 #[derive(Debug)]
 pub enum Target {
     /// A running app, connected and authenticated.
@@ -22,21 +24,24 @@ pub enum Target {
 }
 
 /// Decide where `mcp` sends its calls, for the app `name`, from `--connect` (`connect`, raw: it is
-/// normalized here) and the token flags ([`ClientTokenFlags::take`]).
+/// normalized here) and the token flags ([`ClientTokenFlags::take`]). The token goes only to the
+/// port the user named, or, unnamed, to the default port with the file this app's own run wrote for
+/// it; the table is in the crate's README.
 ///
 /// - `--connect ADDR`: the app there must answer; the token is the one given, else the named
 ///   file, else the app's variable, else the app's file for that port.
-/// - No `--connect` but a token flag: the same, at [`DEFAULT_ADDR`].
-/// - Neither: the app at [`DEFAULT_ADDR`] if one of this app's runs wrote its token file for that
-///   port; the app's variable is never sent there (the port is the whole suite's default, and
-///   another app may be listening), and the app has [`PROBE_HANDSHAKE_TIMEOUT`] to answer. Only
-///   when there is no such file, or nothing listens there, is the answer [`Target::Headless`]; a
-///   refused token, a busy app, a port that does not answer, an unreadable file or an invalid
-///   variable is an error.
+/// - A token flag without `--connect`: an error (a chosen token goes only where the user says,
+///   and [`DEFAULT_ADDR`] is the default port of every app of the suite).
+/// - Neither: if this app's file for the default port is there, its token is sent there (never
+///   the variable), and the app has [`PROBE_HANDSHAKE_TIMEOUT`] to answer the first time.
+///   [`Target::Headless`] when there is no such file (nothing is dialed), when nothing listens,
+///   and when whoever listens is not this app's server (it refuses the token, does not speak the
+///   control protocol, or does not answer in time): the `why` names the file. A busy app, a file
+///   that cannot be read, an invalid variable or a socket error is an error. The file is never
+///   removed here (a run starting now may be writing it).
 ///
 /// Refusing a token flag with `--headless` or the automation roots is the app's
-/// ([`ClientTokenFlags::refuse_if_chosen`]). An error the app shows with a hint to start the app
-/// only when [`ConnectError::nobody_listening`].
+/// ([`ClientTokenFlags::refuse_if_chosen`]).
 pub fn reach_app(name: &ChannelName, connect: Option<&str>, tokens: ClientTokenFlags) -> Result<Target, ConnectError> {
     reach_app_in(name, connect, tokens, DEFAULT_ADDR, |var| std::env::var_os(var))
 }
@@ -67,19 +72,38 @@ pub(crate) fn reach_app_probing(
         return Remote::connect_authenticated(&addr, tokens.source_in(name, &var)).map(Target::App);
     }
     if tokens.chosen() {
-        return Remote::connect_authenticated(default_addr, tokens.source_in(name, &var)).map(Target::App);
+        return Err(ConnectError::Address(format!(
+            "{TOKEN_FLAG} and {TOKEN_FILE_FLAG} need --connect PORT: a chosen token goes only to the port given, and {default_addr} is the default port of every app of the suite"
+        )));
     }
     // An invalid variable is the user's mistake, whatever the branch: said, not ignored.
     let env_var = name.env_var();
     let env_set = parse_env_value(&env_var, var(&env_var)).map_err(ConnectError::BadToken)?.is_some();
-    let source = TokenSource::Lookup(Lookup::port_files_in(name, cfg!(windows), &var));
-    let mut remote = Remote::lazy_authenticated(default_addr, source).with_handshake_timeout(probe);
-    match remote.reconnect() {
-        Ok(()) => Ok(Target::App(remote)),
-        Err(e @ (ConnectError::NoToken(_) | ConnectError::NotListening(_))) => {
-            let note = if env_set { format!("; {env_var} is only sent to a port given with --connect") } else { String::new() };
-            Ok(Target::Headless { why: format!("no app of this kind at {default_addr}: {e}{note}") })
-        }
-        Err(e) => Err(e),
-    }
+    let note = if env_set { format!("; {env_var} is only sent to a port given with --connect") } else { String::new() };
+    let port = default_addr
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .ok_or_else(|| ConnectError::Address(format!("{default_addr}: no port")))?;
+    let lookup = Lookup::port_files_in(name, cfg!(windows), &var);
+    let Some((_, file)) = lookup.locate(port)? else {
+        let looked = lookup.port_files_for(port).join(" or ");
+        return Ok(Target::Headless { why: format!("no control token file for port {port} ({looked}): nothing was dialed{note}") });
+    };
+    let file = file.display();
+    let mut remote = Remote::lazy_authenticated(default_addr, TokenSource::Lookup(lookup)).with_handshake_timeout(probe);
+    let why = match remote.reconnect() {
+        // Once the app answered, a later reconnection has the usual time.
+        Ok(()) => return Ok(Target::App(remote.with_handshake_timeout(HANDSHAKE_TIMEOUT))),
+        Err(ConnectError::NotListening(e)) => format!("{file} is for {default_addr}, where nothing listens ({e}): left by an earlier run"),
+        Err(e @ (ConnectError::Refused | ConnectError::Foreign(_))) => format!(
+            "whoever listens at {default_addr} did not accept the token in {file} ({e}): the file was left by an earlier run, or another program holds the port"
+        ),
+        Err(ConnectError::TimedOut(after)) => format!(
+            "whoever listens at {default_addr} did not answer the token in {file} within {after:?}: the file was left by an earlier run, or another program holds the port"
+        ),
+        // The file went between the look and the connection: the app closed.
+        Err(ConnectError::NoToken(_)) => format!("the control token file {file} went away: nothing was sent"),
+        Err(e) => return Err(e),
+    };
+    Ok(Target::Headless { why: format!("{why}{note}") })
 }

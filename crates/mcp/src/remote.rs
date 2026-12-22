@@ -17,13 +17,15 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::control_auth::{ClientAuth, ConnectError, Dial, TokenSource, authenticated_connection, loopback_candidates};
+use crate::control_auth::{ClientAuth, ConnectError, Dial, TokenSource, authenticated_connection, connect_failure, loopback_candidates};
 use crate::jsonrpc::read_line_capped;
 
 mod reach;
 
 #[cfg(test)]
-pub(crate) use reach::{reach_app_in, reach_app_probing};
+pub(crate) use reach::reach_app_probing;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use reach::reach_app_in;
 pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app};
 
 /// The control port the apps use when given none.
@@ -169,7 +171,7 @@ impl Remote {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.map_or_else(|| ConnectError::Address(format!("cannot resolve {}", self.addr)), ConnectError::NotListening))
+        Err(last.map_or_else(|| ConnectError::Address(format!("cannot resolve {}", self.addr)), connect_failure))
     }
 
     fn prepare_connection(&mut self) -> Result<(), ConnectError> {

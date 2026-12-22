@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::super::testing::TestTokenDir;
-use super::super::{AuthLimits, ChannelName, TokenDir};
+use super::super::{AuthLimits, ChannelName, ClientTokenFlags, ServerToken, TokenDir};
 use super::gate::serve_on;
 use super::test_token;
-use crate::remote::Remote;
+use crate::remote::{Remote, Target};
 
 fn name() -> ChannelName {
     ChannelName::new("localtest").unwrap()
@@ -56,4 +56,22 @@ fn isolate_keeps_a_child_off_the_user_folder_and_the_variable() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
     assert!(tmp.child_tokens(&name()).path().starts_with(tmp.path()));
+}
+
+/// An app's own test of `mcp` without `--connect`: the server writes where the test's user keeps
+/// it, the default port is the test's, and nothing real is read.
+#[test]
+fn reach_app_in_a_test_token_dir_reaches_the_test_server() {
+    let tmp = TestTokenDir::new("reach").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = ServerToken::establish_with(&listener, None, Some(&tmp.child_tokens(&name()))).unwrap();
+    let (at, _gate, _outcomes) = serve_on(listener, server.token().clone(), AuthLimits::default());
+    let Ok(Target::App(mut remote)) =
+        tmp.reach_app(&name(), None, ClientTokenFlags::default(), &at.to_string(), Some("a-variable-that-is-never-sent-0123"))
+    else {
+        panic!("the test server, through its file")
+    };
+    assert_eq!(remote.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
+    let none = tmp.reach_app(&name(), None, ClientTokenFlags::default(), "127.0.0.1:1", None);
+    assert!(matches!(none, Ok(Target::Headless { .. })), "{none:?}");
 }

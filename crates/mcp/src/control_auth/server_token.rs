@@ -21,6 +21,8 @@ use super::{ChannelName, Token, TokenDir, parse_env_value};
 pub struct ServerToken {
     token: Token,
     file: Option<PathBuf>,
+    /// Files an earlier run left for this port that a chosen token could not remove.
+    stale: Vec<std::io::Error>,
 }
 
 impl ServerToken {
@@ -49,7 +51,9 @@ impl ServerToken {
                 parse_env_value(&env_var, var(&env_var)).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
             }
         };
-        Self::establish_with(listener, chosen, TokenDir::for_user_in(name, windows, &var).as_ref())
+        let write = TokenDir::for_user_in(name, windows, &var);
+        let clean = TokenDir::client_dirs_in(name, windows, &var);
+        Self::establish_at(listener.local_addr()?, chosen, write.as_ref(), &clean)
     }
 
     /// [`ServerToken::establish`] with the chosen token and the folder given: `chosen` is used as
@@ -57,24 +61,26 @@ impl ServerToken {
     /// with a token nobody can read). An app's own tests use this with [`TokenDir::at`] on a
     /// temporary folder: [`TokenDir::for_user`] reads `USERPROFILE`/`HOME`, the user's real ones.
     pub fn establish_with(listener: &TcpListener, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
-        Self::establish_at(listener.local_addr()?, chosen, dir)
+        let clean: Vec<TokenDir> = dir.into_iter().cloned().collect();
+        Self::establish_at(listener.local_addr()?, chosen, dir, &clean)
     }
 
     /// [`ServerToken::establish_with`] for a listener bound at `at` (tests: an address no listener
     /// has).
-    pub(crate) fn establish_at(at: SocketAddr, chosen: Option<Token>, dir: Option<&TokenDir>) -> std::io::Result<Self> {
+    /// With a chosen token, the port's file is removed from every folder in `clean` (on Linux the
+    /// client looks in two); one that cannot be removed does not keep the channel closed, and is
+    /// kept in [`ServerToken::stale_files`] for the app to warn about.
+    pub(crate) fn establish_at(at: SocketAddr, chosen: Option<Token>, dir: Option<&TokenDir>, clean: &[TokenDir]) -> std::io::Result<Self> {
         loopback_port(at)?;
         if let Some(token) = chosen {
             // A file an earlier server left for this port would send clients its stale token.
-            if let Some(dir) = dir {
-                dir.remove_stale_at(at)?;
-            }
-            return Ok(Self { token, file: None });
+            let stale = clean.iter().filter_map(|dir| dir.remove_stale_at(at).err()).collect();
+            return Ok(Self { token, file: None, stale });
         }
         let dir = dir.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no user folder for the control token"))?;
         let token = Token::generate()?;
         let file = dir.write_at(at, &token)?;
-        Ok(Self { token, file: Some(file) })
+        Ok(Self { token, file: Some(file), stale: Vec::new() })
     }
 
     pub fn token(&self) -> &Token {
@@ -84,6 +90,13 @@ impl ServerToken {
     /// The file the generated token was written to; `None` for a chosen token.
     pub fn file(&self) -> Option<&Path> {
         self.file.as_deref()
+    }
+
+    /// With a chosen token: the files an earlier run left for this port that could not be removed
+    /// (a folder or file that is a link, no permission), each error naming its path. A client
+    /// without a token flag may read one and be refused: the app warns about them.
+    pub fn stale_files(&self) -> &[std::io::Error] {
+        &self.stale
     }
 }
 

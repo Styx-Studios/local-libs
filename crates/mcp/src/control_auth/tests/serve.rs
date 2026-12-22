@@ -3,11 +3,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::super::{AuthLimits, BUSY_CONNECTIONS, ConnectError, Gate, Token, TokenSource, auth_line, refuse_and_close};
+use super::super::{AuthLimits, BUSY, BUSY_CONNECTIONS, ConnectError, Gate, GateEvent, HandshakeOutcome, Token, TokenSource, auth_line};
 use super::test_token;
 use crate::remote::Remote;
 
@@ -16,17 +18,23 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// The app's side: `gate.accept_loop` on a free port, every request answered with its method; a
 /// request `"refuse"` is refused by the app (`refuse_and_close`).
 pub(super) fn app(token: Token, limits: AuthLimits) -> (SocketAddr, Gate) {
+    let gate = Gate::with_limits(token, limits);
+    (serve_gate(&gate), gate)
+}
+
+/// [`app`] with the gate given (one with an event callback).
+fn serve_gate(gate: &Gate) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
-    let gate = Gate::with_limits(token, limits);
     let looping = gate.clone();
+    let refusing = gate.clone();
     std::thread::spawn(move || {
-        looping.accept_loop(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+        looping.accept_loop(listener, move |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                 let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
                 if req["method"] == "refuse" {
-                    refuse_and_close(&mut reader, &mut writer, "request line too long");
+                    refusing.refuse_and_close(&mut reader, &mut writer, "request line too long");
                     return;
                 }
                 if writeln!(writer, "{}", json!({"id": req["id"], "ok": true, "result": req["method"]})).is_err() {
@@ -36,7 +44,30 @@ pub(super) fn app(token: Token, limits: AuthLimits) -> (SocketAddr, Gate) {
             }
         });
     });
-    (at, gate)
+    at
+}
+
+/// A gate whose events arrive on the receiver.
+fn watched(token: Token, limits: AuthLimits) -> (Gate, Receiver<GateEvent>) {
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let gate = Gate::with_limits(token, limits).on_event(move |event| {
+        let _ = tx.lock().unwrap().send(event);
+    });
+    (gate, rx)
+}
+
+/// Wait for the first event that `wanted` picks, skipping the others.
+fn wait_for(events: &Receiver<GateEvent>, what: &str, wanted: impl Fn(&GateEvent) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left) {
+            Ok(event) if wanted(&event) => return,
+            Ok(_) => {}
+            Err(_) => panic!("never: {what}"),
+        }
+    }
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -113,35 +144,35 @@ fn an_app_refusal_after_the_token_is_still_read_by_the_client() {
 
 /// The pilot's reset: the server turns a connection away and closes it before the client's token
 /// arrives; the token then reaches a closed socket, which resets the connection and, on Windows,
-/// throws away the answer the client had not read yet. Whichever of two connections is turned
-/// away, both read an answer: one `authenticated`, the other `busy`.
+/// throws away the answer the client had not read yet. Here the first connection is let go, the
+/// server has written why, and only then does the client send its token and, once the server is
+/// done with the connection, read: it still reads `busy`.
 #[test]
 fn a_client_turned_away_before_its_token_arrives_still_reads_why() {
     let token = test_token();
-    for round in 0..3 {
-        let (at, gate) = app(token.clone(), AuthLimits { max_pending: 1, ..AuthLimits::default() });
-        let first = TcpStream::connect(at).unwrap();
-        until("one waiting", || gate.pending() == 1);
-        let second = TcpStream::connect(at).unwrap();
-        // The server decides about the second connection before either token is sent.
-        std::thread::sleep(Duration::from_millis(100));
-        let mut answers = Vec::new();
-        for mut s in [first, second] {
-            s.set_read_timeout(Some(PATIENCE)).unwrap();
-            writeln!(s, "{}", auth_line(1, &token)).unwrap();
-            answers.push(s);
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        let mut lines = Vec::new();
-        for (n, s) in answers.into_iter().enumerate() {
-            let mut line = String::new();
-            let read = BufReader::new(s).read_line(&mut line);
-            assert!(matches!(read, Ok(n) if n > 0), "round {round}, connection {n} lost its answer: {read:?}");
-            lines.push(line);
-        }
-        assert_eq!(lines.iter().filter(|l| l.contains("\"authenticated\":true")).count(), 1, "round {round}: {lines:?}");
-        assert_eq!(lines.iter().filter(|l| l.contains("busy")).count(), 1, "round {round}: {lines:?}");
-    }
+    let limits = AuthLimits { max_pending: 1, refused_grace: Duration::from_millis(300), ..AuthLimits::default() };
+    let (gate, events) = watched(token.clone(), limits);
+    let at = serve_gate(&gate);
+    let mut first = TcpStream::connect(at).unwrap();
+    first.set_read_timeout(Some(PATIENCE)).unwrap();
+    until("one waiting", || gate.pending() == 1);
+    let mut second = TcpStream::connect(at).unwrap();
+    second.set_read_timeout(Some(PATIENCE)).unwrap();
+    wait_for(&events, "the first let go", |e| matches!(e, GateEvent::LetGo));
+    // The server has written its answer (without reading it here) ...
+    first.peek(&mut [0u8]).unwrap();
+    // ... and now the token comes, then the client waits until the server is done with it.
+    writeln!(first, "{}", auth_line(1, &token)).unwrap();
+    wait_for(&events, "the first answered and closed", |e| matches!(e, GateEvent::Handshake(HandshakeOutcome::Evicted)));
+    let mut line = String::new();
+    let read = BufReader::new(&first).read_line(&mut line);
+    assert!(matches!(read, Ok(n) if n > 0), "the client lost the answer: {read:?}");
+    assert_eq!(line.trim_end(), json!({"ok": false, "error": BUSY}).to_string());
+
+    writeln!(second, "{}", auth_line(2, &token)).unwrap();
+    let mut line = String::new();
+    BufReader::new(&second).read_line(&mut line).unwrap();
+    assert!(line.contains("\"authenticated\":true"), "{line}");
 }
 
 /// The review's probe: sixteen connections that never send a byte, then the token's owner.
@@ -175,7 +206,7 @@ fn the_oldest_silent_connection_is_the_one_let_go() {
     // The oldest is told and closed (or, where the close resets it, closed): quickly either way.
     let _ = BufReader::new(&oldest).read_to_string(&mut told);
     assert!(started.elapsed() < Duration::from_secs(2), "the oldest was kept {:?}", started.elapsed());
-    assert!(told.is_empty() || told.contains("busy"), "{told:?}");
+    assert_eq!(told.trim_end(), json!({"ok": false, "error": BUSY}).to_string());
     newer.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
     let e = (&newer).read(&mut [0u8; 8]).unwrap_err();
     assert!(matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "the newer one is still waiting: {e}");
@@ -239,4 +270,83 @@ fn past_the_handshake_cap_a_connection_is_closed_without_a_thread() {
     }
     assert!(gate.handshakes() <= 2, "{} handshakes alive", gate.handshakes());
     drop((first, second));
+}
+
+/// A request loop that panics still gives its authenticated place back.
+#[test]
+fn a_panic_in_the_request_loop_gives_the_place_back() {
+    let token = test_token();
+    let gate = Gate::with_limits(token.clone(), AuthLimits { max_authenticated: 1, ..AuthLimits::default() });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let looping = gate.clone();
+    std::thread::spawn(move || {
+        looping.accept_loop(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok_and(|n| n > 0) && line.contains("panic") {
+                panic!("the app's request loop failed");
+            }
+            let _ = writeln!(writer, "{}", json!({"id": 1, "ok": true, "result": "fine"}));
+        });
+    });
+    let mut first = Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token.clone())).unwrap();
+    assert!(first.call("panic", json!({})).is_err());
+    until("the place given back after the panic", || gate.authenticated() == 0);
+    let mut second = Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token)).unwrap();
+    assert_eq!(second.call("doc.inspect", json!({})).unwrap(), json!("fine"));
+}
+
+/// `spawn` serves on a thread of its own, and stopping it closes the listener: the channel no
+/// longer authenticates anyone.
+#[test]
+fn spawn_serves_until_its_loop_is_stopped() {
+    let token = test_token();
+    let (gate, events) = watched(token.clone(), AuthLimits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let running = gate
+        .spawn(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let _ = writeln!(writer, "{}", json!({"id": req["id"], "ok": true, "result": req["method"]}));
+                line.clear();
+            }
+        })
+        .unwrap();
+    assert_eq!(running.addr(), at);
+    let mut remote = Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token.clone())).unwrap();
+    assert_eq!(remote.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
+    running.stop().unwrap();
+    wait_for(&events, "the loop stopped", |e| matches!(e, GateEvent::Stopped));
+    let after = TcpStream::connect_timeout(&at, Duration::from_millis(500));
+    assert!(after.is_err(), "the listener still takes connections");
+}
+
+/// The gate's `refused_grace` reaches the app's own refusals: the drain waits that long for a
+/// client that neither reads nor closes.
+#[test]
+fn the_apps_refusal_drains_for_the_gates_grace() {
+    let token = test_token();
+    let grace = Duration::from_millis(600);
+    let gate = Gate::with_limits(token.clone(), AuthLimits { refused_grace: grace, ..AuthLimits::default() });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let (tx, took) = channel();
+    let tx = Mutex::new(tx);
+    let refusing = gate.clone();
+    let _running = gate
+        .spawn(listener, move |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let started = Instant::now();
+            refusing.refuse_and_close(&mut reader, &mut writer, "request line too long");
+            let _ = tx.lock().unwrap().send(started.elapsed());
+        })
+        .unwrap();
+    let mut client = TcpStream::connect(at).unwrap();
+    writeln!(client, "{}\n{}", auth_line(1, &token), json!({"id": 2, "method": "x"})).unwrap();
+    let elapsed = took.recv_timeout(PATIENCE).unwrap();
+    assert!(elapsed >= grace - Duration::from_millis(50), "drained {elapsed:?}");
+    drop(client);
 }
