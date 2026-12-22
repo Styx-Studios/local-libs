@@ -3,7 +3,7 @@
 //! test's own, never the process's.
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use super::super::{AuthLimits, ChannelName, ClientTokenFlags, ConnectError, Lookup, Token, TokenDir, TokenSource};
 use super::gate::serve_on;
 use super::{TempDir, test_token};
-use crate::remote::{Remote, Target, reach_app_in};
+use serde_json::json;
+
+use crate::remote::{Remote, Target, reach_app_in, reach_app_probing};
 
 fn name() -> ChannelName {
     ChannelName::new("localtest").unwrap()
@@ -91,6 +93,35 @@ fn silent_listener(hold: Duration) -> (SocketAddr, std::sync::mpsc::Receiver<Str
     (at, rx)
 }
 
+/// A listener that answers each first line with `answer(line)` and then closes.
+fn answering_listener(answer: fn(String) -> String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            let _ = writeln!(stream, "{}", answer(line.trim_end().to_string()));
+        }
+    });
+    at
+}
+
+/// A listener that reports every connection it takes, and answers nothing.
+fn counting_listener() -> (SocketAddr, std::sync::mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _ = tx.send(());
+            drop(stream);
+        }
+    });
+    (at, rx)
+}
+
 #[test]
 fn without_connect_nothing_listening_and_no_token_file_is_headless() {
     let tmp = TempDir::new("reach-none");
@@ -106,14 +137,32 @@ fn without_connect_a_token_file_left_behind_and_nothing_listening_is_headless() 
     headless(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
 }
 
+/// A file an earlier run of this app left for the port, and another app (or another run with
+/// another token) listening there: not this app's server, so a headless session that says which
+/// file was read and why it was not used. The file stays (a run starting now may be rewriting it).
 #[test]
-fn without_connect_a_refused_token_is_an_error_not_a_headless_session() {
+fn without_connect_a_file_the_listener_refuses_is_headless_naming_the_file() {
     let tmp = TempDir::new("reach-refused");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (at, _gate, _outcomes) = serve_on(listener, test_token(), AuthLimits::default());
+    let (at, _gate, outcomes) = serve_on(listener, test_token(), AuthLimits::default());
     file_for(&tmp, at.port(), &test_token());
-    let e = error(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
-    assert!(matches!(e, ConnectError::Refused), "{e:?}");
+    let why = headless(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
+    let file = user_dir(&tmp).file_for_port(at.port());
+    assert!(why.contains(&file.display().to_string()) && why.contains("did not accept"), "{why}");
+    assert!(!why.contains("LOCALTEST_CONTROL_TOKEN"), "this branch never uses the variable: {why}");
+    assert_eq!(outcomes.recv_timeout(Duration::from_secs(5)).unwrap(), "refused");
+    assert!(file.is_file(), "the file is left alone");
+}
+
+/// An app of the suite that has no token yet answers the `auth` line as an unknown method: not this
+/// app's server either.
+#[test]
+fn without_connect_a_listener_that_does_not_speak_auth_is_headless() {
+    let tmp = TempDir::new("reach-foreign");
+    let at = answering_listener(|_| json!({"id": 0, "ok": false, "error": "unknown method `auth`"}).to_string());
+    file_for(&tmp, at.port(), &test_token());
+    let why = headless(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
+    assert!(why.contains("control-") && why.contains("did not accept"), "{why}");
 }
 
 #[test]
@@ -139,23 +188,36 @@ fn without_connect_the_variable_never_goes_to_the_default_port() {
     assert!(lines.recv_timeout(Duration::from_millis(300)).is_err(), "something was sent to the default port");
 }
 
+/// A port held by something that never answers: given up after the probe (injected here), and a
+/// headless session that names the file.
 #[test]
-fn without_connect_a_port_that_never_answers_is_given_up_quickly() {
+fn without_connect_a_port_that_never_answers_is_headless_after_the_probe() {
     let tmp = TempDir::new("reach-silent");
-    let (at, _lines) = silent_listener(Duration::from_secs(4));
+    let (at, _lines) = silent_listener(Duration::from_secs(10));
     file_for(&tmp, at.port(), &test_token());
+    let probe = Duration::from_millis(200);
     let started = Instant::now();
-    let e = error(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
-    assert!(matches!(e, ConnectError::TimedOut(_)), "{e:?}");
-    assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+    let why = headless(reach_app_probing(&name(), None, flags(&[]), &at.to_string(), probe, env(user(&tmp, vec![]))));
+    let waited = started.elapsed();
+    assert!(why.contains("control-") && why.contains("did not answer"), "{why}");
+    assert!(waited >= probe && waited < Duration::from_secs(3), "{waited:?}");
 }
 
+/// A token chosen on the command line goes only where the user said: with no `--connect` there is
+/// no such place, and the default port is the whole suite's.
 #[test]
-fn with_a_chosen_token_and_no_connect_the_app_must_answer() {
+fn a_token_flag_without_connect_is_an_error_that_names_connect() {
     let tmp = TempDir::new("reach-chosen");
     let token = test_token();
-    let e = error(reach_app_in(&name(), None, flags(&["--control-token", token.as_str()]), &nothing_at().to_string(), env(user(&tmp, vec![]))));
-    assert!(e.nobody_listening(), "{e:?}");
+    let (at, lines) = silent_listener(Duration::ZERO);
+    let named = tmp.path().join("t.token");
+    std::fs::write(&named, test_token().as_str()).unwrap();
+    for given in [flags(&["--control-token", token.as_str()]), flags(&["--control-token-file", named.to_str().unwrap()])] {
+        let e = error(reach_app_in(&name(), None, given, &at.to_string(), env(user(&tmp, vec![]))));
+        let shown = e.to_string();
+        assert!(shown.contains("--connect") && !shown.contains(token.as_str()), "{shown}");
+    }
+    assert!(lines.recv_timeout(Duration::from_millis(300)).is_err(), "a chosen token went to the default port");
 }
 
 #[test]
@@ -170,6 +232,86 @@ fn with_connect_nobody_listening_is_told_apart_from_a_refusal() {
     let port = at.port().to_string();
     let e = error(reach_app_in(&name(), Some(&port), flags(&["--control-token", token.as_str()]), "127.0.0.1:1", env(user(&tmp, vec![]))));
     assert!(matches!(e, ConnectError::Refused) && !e.nobody_listening(), "{e:?}");
+}
+
+/// The probe's short timeout is for the first connection only: once the app answered, a later
+/// reconnection (an app that was busy for a moment) has the usual time.
+#[test]
+fn without_connect_the_file_token_reaches_the_app_and_the_variable_stays_home() {
+    let tmp = TempDir::new("reach-happy");
+    let token = test_token();
+    let (at, _gate, outcomes) = serve_on(TcpListener::bind("127.0.0.1:0").unwrap(), token.clone(), AuthLimits::default());
+    file_for(&tmp, at.port(), &token);
+    // A valid variable with another token: were it sent, the app would refuse it.
+    let vars = user(&tmp, vec![("LOCALTEST_CONTROL_TOKEN", test_token().as_str().into())]);
+    let Ok(Target::App(mut remote)) = reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(vars)) else {
+        panic!("the app at the default port, with its file's token")
+    };
+    assert_eq!(remote.call("doc.inspect", json!({})).unwrap(), json!("doc.inspect"));
+    assert_eq!(outcomes.recv_timeout(Duration::from_secs(5)).unwrap(), "ok");
+    assert_eq!(remote.handshake_timeout(), Some(crate::remote::HANDSHAKE_TIMEOUT));
+}
+
+#[test]
+fn without_connect_a_busy_app_is_an_error() {
+    let tmp = TempDir::new("reach-busy");
+    let token = test_token();
+    let (at, _gate) = super::serve::app(token.clone(), AuthLimits { max_authenticated: 1, ..AuthLimits::default() });
+    let mut holder = Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token.clone())).unwrap();
+    holder.call("doc.inspect", json!({})).unwrap();
+    file_for(&tmp, at.port(), &token);
+    let e = error(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
+    assert!(matches!(e, ConnectError::Busy(_)), "{e:?}");
+}
+
+#[test]
+fn without_connect_and_no_file_nothing_is_dialed() {
+    let tmp = TempDir::new("reach-no-file");
+    let (at, connections) = counting_listener();
+    let why = headless(reach_app_in(&name(), None, flags(&[]), &at.to_string(), env(user(&tmp, vec![]))));
+    assert!(why.contains("no control token file") && why.contains("nothing was dialed"), "{why}");
+    assert!(connections.recv_timeout(Duration::from_millis(300)).is_err(), "it connected");
+}
+
+#[test]
+fn with_connect_a_token_file_reaches_the_app() {
+    let tmp = TempDir::new("reach-file-connect");
+    let token = test_token();
+    let (at, _gate, _outcomes) = serve_on(TcpListener::bind("127.0.0.1:0").unwrap(), token.clone(), AuthLimits::default());
+    let named = tmp.path().join("t.token");
+    std::fs::write(&named, token.as_str()).unwrap();
+    let port = at.port().to_string();
+    let Ok(Target::App(mut remote)) =
+        reach_app_in(&name(), Some(&port), flags(&["--control-token-file", named.to_str().unwrap()]), "127.0.0.1:1", env(user(&tmp, vec![])))
+    else {
+        panic!("the app at --connect, with the named file's token")
+    };
+    assert_eq!(remote.call("doc.save", json!({})).unwrap(), json!("doc.save"));
+}
+
+/// What the port answers is a stranger's text: the error shows a bounded, printable excerpt, and
+/// never one that holds the token the client sent (a listener that echoes it back).
+#[test]
+fn an_answer_from_the_port_never_reaches_the_error_with_the_token_or_escapes() {
+    let tmp = TempDir::new("reach-echo");
+    let token = test_token();
+    let answers: [fn(String) -> String; 3] = [
+        |line: String| json!({"ok": false, "error": format!("\u{1b}[31mecho {line}")}).to_string(),
+        |_line: String| json!({"ok": false, "error": format!("\u{1b}]0;title\u{7}{}", "x".repeat(5000))}).to_string(),
+        |line: String| format!("not json at all: {line}"),
+    ];
+    for answer in answers {
+        let at = answering_listener(answer);
+        let port = at.port().to_string();
+        let e = error(reach_app_in(&name(), Some(&port), flags(&["--control-token", token.as_str()]), "127.0.0.1:1", env(user(&tmp, vec![]))));
+        let shown = e.to_string();
+        let debug = format!("{e:?}");
+        for text in [&shown, &debug] {
+            assert!(!text.contains(token.as_str()), "the token came back: {text}");
+            assert!(!text.chars().any(|c| c.is_control()), "a control character: {text:?}");
+            assert!(text.chars().count() < 600, "{} characters", text.chars().count());
+        }
+    }
 }
 
 #[test]
@@ -226,6 +368,30 @@ fn a_client_finds_the_file_in_either_unix_folder() {
     let shown = e.to_string();
     assert!(matches!(e, ConnectError::NoToken(_)), "{e:?}");
     assert!(shown.contains(&run.join("localtest").display().to_string()), "{shown}");
+}
+
+/// A file in each folder for the same port (one an orphan of an earlier run): the newer one is
+/// the live server's.
+#[test]
+fn with_a_file_in_both_unix_folders_the_newer_one_wins() {
+    let tmp = TempDir::new("reach-both");
+    let run = tmp.path().join("run");
+    let home = tmp.path().join("home");
+    let vars: Env = vec![("XDG_RUNTIME_DIR", run.clone().into()), ("HOME", home.clone().into())];
+    let folders = [run.join("localtest"), home.join(".cache").join("localtest")];
+    for newer in 0..2 {
+        let tokens = [test_token(), test_token()];
+        for (n, folder) in folders.iter().enumerate() {
+            std::fs::create_dir_all(folder).unwrap();
+            let path = TokenDir::at(folder).file_for_port(8);
+            std::fs::write(&path, tokens[n].as_str()).unwrap();
+            let age = if n == newer { Duration::ZERO } else { Duration::from_secs(600) };
+            let when = std::time::SystemTime::now() - age;
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        }
+        let found = TokenSource::Lookup(Lookup::port_files_in(&name(), false, env(vars.clone()))).find_token(8).unwrap();
+        assert_eq!(found, tokens[newer], "the newer file is in {}", folders[newer].display());
+    }
 }
 
 #[test]

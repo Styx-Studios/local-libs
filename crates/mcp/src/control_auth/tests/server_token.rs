@@ -45,7 +45,7 @@ fn the_variable_is_the_token_when_no_flag_is_given_and_writes_no_file() {
     let chosen = test_token();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let vars = vec![("LOCALTEST_CONTROL_TOKEN", chosen.as_str().into()), ("USERPROFILE", tmp.path().into()), ("HOME", tmp.path().into())];
-    let server = ServerToken::establish_in(&name(), &listener, None, env(vars)).unwrap();
+    let server = ServerToken::establish_in(&name(), &listener, None, cfg!(windows), env(vars)).unwrap();
     assert_eq!(server.token(), &chosen);
     assert_eq!(server.file(), None);
 }
@@ -55,7 +55,7 @@ fn the_flag_wins_over_the_variable() {
     let flag = test_token();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let vars = vec![("LOCALTEST_CONTROL_TOKEN", test_token().as_str().into())];
-    let server = ServerToken::establish_in(&name(), &listener, Some(flag.clone()), env(vars)).unwrap();
+    let server = ServerToken::establish_in(&name(), &listener, Some(flag.clone()), cfg!(windows), env(vars)).unwrap();
     assert_eq!(server.token(), &flag);
 }
 
@@ -64,7 +64,7 @@ fn an_invalid_variable_is_an_error_not_a_generated_token() {
     let tmp = TempDir::new("env-bad");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let vars = vec![("LOCALTEST_CONTROL_TOKEN", "short-secret".into()), ("USERPROFILE", tmp.path().into()), ("HOME", tmp.path().into())];
-    let e = ServerToken::establish_in(&name(), &listener, None, env(vars)).unwrap_err();
+    let e = ServerToken::establish_in(&name(), &listener, None, cfg!(windows), env(vars)).unwrap_err();
     assert!(e.to_string().contains("LOCALTEST_CONTROL_TOKEN") && !e.to_string().contains("short-secret"), "{e}");
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "no file written");
 }
@@ -75,7 +75,7 @@ fn with_nothing_chosen_the_token_is_generated_into_the_user_folder_it_is_given()
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let vars = vec![("USERPROFILE", tmp.path().into()), ("HOME", tmp.path().into()), ("XDG_RUNTIME_DIR", tmp.path().into())];
-    let server = ServerToken::establish_in(&name(), &listener, None, env(vars.clone())).unwrap();
+    let server = ServerToken::establish_in(&name(), &listener, None, cfg!(windows), env(vars.clone())).unwrap();
     let dir = TokenDir::for_user_in(&name(), cfg!(windows), env(vars)).unwrap();
     assert!(dir.path().starts_with(tmp.path()));
     assert_eq!(server.file(), Some(dir.file_for_port(port).as_path()));
@@ -149,7 +149,27 @@ fn a_chosen_token_from_the_variable_removes_the_orphan_too() {
     let vars = vec![("LOCALTEST_CONTROL_TOKEN", test_token().as_str().into()), ("USERPROFILE", tmp.path().into()), ("HOME", tmp.path().into())];
     let dir = TokenDir::for_user_in(&name(), cfg!(windows), env(vars.clone())).unwrap();
     dir.write_for(&listener, &test_token()).unwrap();
-    let server = ServerToken::establish_in(&name(), &listener, None, env(vars)).unwrap();
+    let server = ServerToken::establish_in(&name(), &listener, None, cfg!(windows), env(vars)).unwrap();
     assert_eq!(server.file(), None);
     assert!(!dir.file_for_port(port).exists(), "the orphan stays");
+}
+
+/// On Linux the server writes to one of two folders by its own environment; an orphan may sit in
+/// either. A chosen token cleans the port's file in both.
+#[test]
+fn a_chosen_token_cleans_the_orphan_in_both_unix_folders() {
+    let tmp = TempDir::new("chosen-both");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let run = tmp.path().join("run");
+    let home = tmp.path().join("home");
+    let vars = vec![("XDG_RUNTIME_DIR", run.clone().into_os_string()), ("HOME", home.clone().into_os_string())];
+    let orphans =
+        [run.join("localtest"), home.join(".cache").join("localtest")].map(|d| TokenDir::at(d).write_for(&listener, &test_token()).unwrap());
+    let server = ServerToken::establish_in(&name(), &listener, Some(test_token()), false, env(vars)).unwrap();
+    assert_eq!(server.file(), None);
+    for orphan in orphans {
+        assert!(!orphan.exists(), "{} stays", orphan.display());
+    }
+    assert!(TokenDir::at(&run).path().exists() && port > 0);
 }

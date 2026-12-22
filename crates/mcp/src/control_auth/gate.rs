@@ -26,6 +26,7 @@ pub struct Gate {
     token: Arc<Token>,
     waiting: Arc<Mutex<Waiting>>,
     authenticated: Arc<AtomicUsize>,
+    handshakes: Arc<AtomicUsize>,
     limits: AuthLimits,
 }
 
@@ -47,6 +48,7 @@ impl Gate {
             token: Arc::new(token),
             waiting: Arc::new(Mutex::new(Waiting::default())),
             authenticated: Arc::new(AtomicUsize::new(0)),
+            handshakes: Arc::new(AtomicUsize::new(0)),
             limits: limits.normalized(),
         }
     }
@@ -64,6 +66,12 @@ impl Gate {
     /// Authenticated connections holding a place now ([`AuthLimits::max_authenticated`]).
     pub fn authenticated(&self) -> usize {
         self.authenticated.load(Ordering::Acquire)
+    }
+
+    /// Handshakes alive now (waiting, or being answered and closed): see
+    /// [`AuthLimits::max_handshakes`].
+    pub fn handshakes(&self) -> usize {
+        self.handshakes.load(Ordering::Acquire)
     }
 
     /// Take a place for `stream` among the connections waiting to authenticate. With every place
@@ -86,7 +94,8 @@ impl Gate {
             id
         };
         let place = Place { waiting: Arc::clone(&self.waiting), id, evicted };
-        Admitted::new(stream, place, Arc::clone(&self.token), Arc::clone(&self.authenticated), self.limits)
+        let live = Live::take(&self.handshakes);
+        Admitted::new(stream, place, live, Arc::clone(&self.token), Arc::clone(&self.authenticated), self.limits)
     }
 
     /// Serve `listener` for as long as it lives (this call does not return while it accepts): every
@@ -138,6 +147,23 @@ impl Gate {
 /// (every change is one push, pop or retain), so a poisoned lock is used as is.
 fn lock(waiting: &Mutex<Waiting>) -> std::sync::MutexGuard<'_, Waiting> {
     waiting.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A handshake alive ([`Gate::handshakes`]); dropping it counts it out.
+#[derive(Debug)]
+pub(crate) struct Live(Arc<AtomicUsize>);
+
+impl Live {
+    fn take(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// A place among the waiting connections; dropping it gives the place back (unless it was taken

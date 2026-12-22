@@ -30,7 +30,7 @@ impl ServerToken {
     /// listener that is not on loopback. A chosen token writes no file, and removes the one an
     /// earlier server may have left for this port in the user's folder.
     pub fn establish(name: &ChannelName, listener: &TcpListener, flag: Option<Token>) -> std::io::Result<Self> {
-        Self::establish_in(name, listener, flag, |var| std::env::var_os(var))
+        Self::establish_in(name, listener, flag, cfg!(windows), |var| std::env::var_os(var))
     }
 
     /// [`ServerToken::establish`] with the environment read through `var` (tests: never the
@@ -39,6 +39,7 @@ impl ServerToken {
         name: &ChannelName,
         listener: &TcpListener,
         flag: Option<Token>,
+        windows: bool,
         var: impl Fn(&str) -> Option<OsString>,
     ) -> std::io::Result<Self> {
         let chosen = match flag {
@@ -48,7 +49,7 @@ impl ServerToken {
                 parse_env_value(&env_var, var(&env_var)).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
             }
         };
-        Self::establish_with(listener, chosen, TokenDir::for_user_in(name, cfg!(windows), &var).as_ref())
+        Self::establish_with(listener, chosen, TokenDir::for_user_in(name, windows, &var).as_ref())
     }
 
     /// [`ServerToken::establish`] with the chosen token and the folder given: `chosen` is used as

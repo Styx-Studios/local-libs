@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::gate::Place;
+use super::gate::{Live, Place};
 use super::{AuthLimits, BUSY, BUSY_CONNECTIONS, MAX_AUTH_LINE, Token, check_first_line};
 
 /// How often a connection waiting for its first line looks whether a newer one took its place.
@@ -50,14 +50,15 @@ pub enum HandshakeError {
 pub struct Admitted {
     stream: TcpStream,
     place: Place,
+    live: Live,
     token: Arc<Token>,
     authenticated: Arc<AtomicUsize>,
     limits: AuthLimits,
 }
 
 impl Admitted {
-    pub(crate) fn new(stream: TcpStream, place: Place, token: Arc<Token>, authenticated: Arc<AtomicUsize>, limits: AuthLimits) -> Self {
-        Self { stream, place, token, authenticated, limits }
+    pub(crate) fn new(stream: TcpStream, place: Place, live: Live, token: Arc<Token>, authenticated: Arc<AtomicUsize>, limits: AuthLimits) -> Self {
+        Self { stream, place, live, token, authenticated, limits }
     }
 
     /// Read and answer the first line. `Ok` once the peer sent the right token and got a place
@@ -65,7 +66,7 @@ impl Admitted {
     /// `{"id":…,"ok":true,"result":{"authenticated":true}}`); `Err` after the refusal was sent and
     /// the connection closed. The waiting place is given back either way, before the app serves.
     pub fn handshake(self) -> Result<Authenticated, HandshakeError> {
-        let Self { stream: mut writer, place, token, authenticated, limits } = self;
+        let Self { stream: mut writer, place, live: _live, token, authenticated, limits } = self;
         let read = writer.try_clone().map_err(HandshakeError::Io)?;
         let mut reader = BufReader::new(read);
         let deadline = Instant::now().checked_add(limits.timeout).unwrap_or_else(Instant::now);
