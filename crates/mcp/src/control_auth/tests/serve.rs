@@ -15,7 +15,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// The app's side: `gate.accept_loop` on a free port, every request answered with its method; a
 /// request `"refuse"` is refused by the app (`refuse_and_close`).
-fn app(token: Token, limits: AuthLimits) -> (SocketAddr, Gate) {
+pub(super) fn app(token: Token, limits: AuthLimits) -> (SocketAddr, Gate) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let gate = Gate::with_limits(token, limits);
@@ -186,4 +186,57 @@ fn the_authenticated_limit_is_the_apps_and_zero_is_one() {
     assert_eq!(AuthLimits::default().max_authenticated, 8);
     let gate = Gate::with_limits(test_token(), AuthLimits { max_authenticated: 0, ..AuthLimits::default() });
     assert_eq!(gate.limits().max_authenticated, 1);
+}
+
+/// The review's proof: the owner wrote the right token, then a stranger took its waiting place
+/// before the owner's thread read it. Who proved the token is not "waiting" any more.
+#[test]
+fn a_connection_let_go_after_its_token_arrived_still_gets_in() {
+    let token = test_token();
+    let gate = Gate::with_limits(token.clone(), AuthLimits { max_pending: 1, ..AuthLimits::default() });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let mut owner = TcpStream::connect(at).unwrap();
+    owner.set_read_timeout(Some(PATIENCE)).unwrap();
+    writeln!(owner, "{}", auth_line(1, &token)).unwrap();
+    let owner_side = listener.accept().unwrap().0;
+    owner_side.set_read_timeout(Some(PATIENCE)).unwrap();
+    // The token is in the socket before anything else happens.
+    owner_side.peek(&mut [0u8]).unwrap();
+    let owner_admitted = gate.admit(owner_side);
+    let _stranger = TcpStream::connect(at).unwrap();
+    let _stranger_admitted = gate.admit(listener.accept().unwrap().0);
+
+    let conn = owner_admitted.handshake();
+
+    assert!(conn.is_ok(), "{:?}", conn.err());
+    let mut line = String::new();
+    BufReader::new(&owner).read_line(&mut line).unwrap();
+    assert!(line.contains("\"authenticated\":true"), "{line}");
+}
+
+/// Connections that never send a byte, each letting the one before it go, while every one let go
+/// drains for a long grace: the gate keeps at most `max_handshakes` handshakes alive, and closes
+/// the rest on the accepting thread.
+#[test]
+fn past_the_handshake_cap_a_connection_is_closed_without_a_thread() {
+    let limits = AuthLimits { max_pending: 1, max_handshakes: 2, refused_grace: Duration::from_secs(3), ..AuthLimits::default() };
+    let (at, gate) = app(test_token(), limits);
+    let first = TcpStream::connect(at).unwrap();
+    until("one waiting", || gate.pending() == 1);
+    let second = TcpStream::connect(at).unwrap();
+    until("the first let go and draining", || gate.handshakes() == 2);
+    let more: Vec<TcpStream> = (0..4).map(|_| TcpStream::connect(at).unwrap()).collect();
+    for (n, s) in more.iter().enumerate() {
+        s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut rest = Vec::new();
+        let read = (&*s).read_to_end(&mut rest);
+        let closed = match &read {
+            Ok(_) => true,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        };
+        assert!(closed, "connection {n} past the cap was kept: {read:?}");
+    }
+    assert!(gate.handshakes() <= 2, "{} handshakes alive", gate.handshakes());
+    drop((first, second));
 }

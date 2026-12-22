@@ -50,6 +50,18 @@ pub(crate) fn reach_app_in(
     default_addr: &str,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Target, ConnectError> {
+    reach_app_probing(name, connect, tokens, default_addr, PROBE_HANDSHAKE_TIMEOUT, var)
+}
+
+/// [`reach_app_in`] with the probe's timeout given (tests: a short one).
+pub(crate) fn reach_app_probing(
+    name: &ChannelName,
+    connect: Option<&str>,
+    tokens: ClientTokenFlags,
+    default_addr: &str,
+    probe: Duration,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<Target, ConnectError> {
     if let Some(raw) = connect {
         let addr = normalize_addr(raw).map_err(ConnectError::Address)?;
         return Remote::connect_authenticated(&addr, tokens.source_in(name, &var)).map(Target::App);
@@ -61,7 +73,7 @@ pub(crate) fn reach_app_in(
     let env_var = name.env_var();
     let env_set = parse_env_value(&env_var, var(&env_var)).map_err(ConnectError::BadToken)?.is_some();
     let source = TokenSource::Lookup(Lookup::port_files_in(name, cfg!(windows), &var));
-    let mut remote = Remote::lazy_authenticated(default_addr, source).with_handshake_timeout(PROBE_HANDSHAKE_TIMEOUT);
+    let mut remote = Remote::lazy_authenticated(default_addr, source).with_handshake_timeout(probe);
     match remote.reconnect() {
         Ok(()) => Ok(Target::App(remote)),
         Err(e @ (ConnectError::NoToken(_) | ConnectError::NotListening(_))) => {

@@ -27,6 +27,11 @@ pub struct AuthLimits {
     /// is held while the app serves the connection ([`super::Authenticated::serve`]). Zero is
     /// raised to 1.
     pub max_authenticated: usize,
+    /// Handshakes alive at once: the connections waiting to authenticate and those still being
+    /// answered and closed (a refusal drains for `refused_grace`). Past it a new connection is
+    /// closed on the accepting thread, without a thread of its own. Raised to at least
+    /// `max_pending + 1`, so the oldest waiting connection can always give way.
+    pub max_handshakes: usize,
 }
 
 /// The longest [`AuthLimits::timeout`]: a stranger never holds a waiting place longer.
@@ -45,6 +50,7 @@ impl AuthLimits {
             idle_timeout: nonzero(self.idle_timeout),
             write_timeout: nonzero(self.write_timeout),
             max_authenticated: self.max_authenticated.max(1),
+            max_handshakes: self.max_handshakes.max(self.max_pending.max(1).saturating_add(1)),
         }
     }
 }
@@ -58,6 +64,7 @@ impl Default for AuthLimits {
             idle_timeout: Some(Duration::from_secs(600)),
             write_timeout: Some(Duration::from_secs(30)),
             max_authenticated: 8,
+            max_handshakes: 64,
         }
     }
 }
