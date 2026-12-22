@@ -60,6 +60,9 @@ impl std::fmt::Debug for Events {
 /// Tell the app, if it listens.
 pub(crate) fn emit(events: &Events, event: GateEvent) {
     if let Some(f) = &events.0 {
-        f(event);
+        // A callback that panics is the app's bug, already reported by the panic hook; the gate
+        // goes on, so the accept loop does not end with it (with `panic = "abort"` the process
+        // ends there anyway).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(event)));
     }
 }

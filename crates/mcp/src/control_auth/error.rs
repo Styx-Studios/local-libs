@@ -114,7 +114,14 @@ const TOKEN_WINDOW: usize = 8;
 /// case, it holds any [`TOKEN_WINDOW`] characters in a row of `sent` (a listener that echoes the
 /// token back, whole, cut, or in other case). Fewer characters of the token, or the token spread
 /// with other characters between them, are not looked for.
+///
+/// An answer that is exactly one of the crate's own refusals ([`super::REFUSED`], [`super::BUSY`],
+/// [`super::BUSY_CONNECTIONS`]) is shown as it is, whatever the token: a token chosen by hand may
+/// share 8 characters with them (`authentication-secret-1`), and those texts are no secret.
 pub(crate) fn excerpt(answer: &str, sent: &str) -> String {
+    if [super::REFUSED, super::BUSY, super::BUSY_CONNECTIONS].contains(&answer.trim()) {
+        return format!("{:?}", answer.trim());
+    }
     let lower = answer.to_lowercase();
     let sent: Vec<char> = sent.to_lowercase().chars().collect();
     let holds_token = if sent.len() < TOKEN_WINDOW {
