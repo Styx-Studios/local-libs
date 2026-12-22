@@ -98,7 +98,9 @@ pub(crate) fn reach_app_probing(
     let why = match remote.reconnect() {
         // Once the app answered, a later reconnection has the usual time.
         Ok(()) => return Ok(Target::App(remote.with_handshake_timeout(HANDSHAKE_TIMEOUT))),
-        Err(ConnectError::NotListening(e)) => format!("{file} is for {default_addr}, where nothing listens ({e}): left by an earlier run"),
+        Err(ConnectError::NotListening(e)) => format!(
+            "{file} is for {default_addr}, where nothing listens ({e}): left by an earlier run, or the app there has its queue of connections waiting to be accepted full"
+        ),
         Err(ConnectError::Refused) => format!(
             "whoever listens at {default_addr} did not accept the token in {file} (refused): the file was left by an earlier run, or another program holds the port"
         ),

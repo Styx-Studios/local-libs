@@ -35,9 +35,12 @@ pub struct AuthLimits {
     /// least `max_pending + 1`.
     ///
     /// The other handshakes are short and not counted against it: a connection let go notices it
-    /// within 10 ms and is answered at once when no drain place is free. [`super::Gate::spawn`],
-    /// [`super::Gate::accept_loop`] and [`super::Admitted::handshake`] keep it; an app with its own
-    /// accept loop can read [`super::Gate::handshakes`] and [`super::Gate::draining`].
+    /// within 10 ms and is answered at once when no drain place is free. They are bounded by back
+    /// pressure: with four times `max_handshakes` handshakes alive, the accepting thread of
+    /// [`super::Gate::spawn`] and [`super::Gate::accept_loop`] takes no new connection until some
+    /// end. The drain places hold in [`super::Admitted::handshake`] however it is called; an app with
+    /// its own accept loop reads [`super::Gate::handshakes`] and [`super::Gate::draining`] for the
+    /// rest.
     pub max_handshakes: usize,
 }
 

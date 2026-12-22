@@ -89,7 +89,8 @@ impl Gate {
 
     /// Call `f` with every [`GateEvent`] (failed accepts, threads that could not start,
     /// connections let go or closed without the drain, how each handshake ended, the loop's stop).
-    /// `f` runs on the gate's threads, the accepting one included, and must not block; nor may it
+    /// `f` runs on the gate's threads, the accepting one included, and must not block nor panic (a
+    /// panic is caught and the gate goes on, unless the app aborts on panic); nor may it
     /// take a lock that the code which stops the loop ([`super::AcceptLoop::stop`], or dropping
     /// the [`super::AcceptLoop`]) holds meanwhile: the stop waits for the loop's thread, which
     /// would wait for the lock. Clones of the gate made before this call do not have it.

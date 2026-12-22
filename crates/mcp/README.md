@@ -116,20 +116,23 @@ Two refusals say `busy` instead (below); every refusal has no id.
     the one that has waited longest gives way: it is answered
     `{"ok":false,"error":"busy: too many connections waiting to authenticate"}` and closed, unless
     its first line had already arrived (then it is read and answered as usual). A new connection
-    always gets a place, so silent connections never keep the token's owner out: its token, sent
-    as soon as it connects, is read even if its place is taken before its thread looks. A local
-    flood slows the owner down; in the crate's test, about 170 silent connections a second never
-    kept it out.
+    always gets a place, so the gate does not turn the token's owner away for silent connections:
+    its token, sent as soon as it connects, is read even if its place is taken before its thread
+    looks. What a local flood can still fill is the system's queue of connections waiting to be
+    accepted: the owner's connection may then time out before the app takes it (`NotListening`;
+    without `--connect`, `mcp` goes headless and says the app's queue may be full).
   - **Threads**: a handshake's thread lives at most `AuthLimits::timeout` (10 s, a total, not per
     read; at most `MAX_AUTH_TIMEOUT`) to read the first line, or about 10 ms once it was let go,
     then up to `refused_grace` to write a refusal and `refused_grace` more to drain. Drains have
     `max_handshakes - max_pending` places (`AuthLimits::max_handshakes`, 64, at least
     `max_pending + 1`); a refusal that finds none is answered and closed at once, and its client
-    may read a reset instead of the line (it reports `busy` either way). So the threads alive are
-    at most `max_handshakes` waiting or draining, plus the ones let go or refused in their last
-    few milliseconds: under a flood, a number that grows with its rate (about 120 at the peak in
-    the test above). No new connection is closed on the accepting thread, unless no thread can be
-    started for it.
+    may read a reset instead of the line (it reports `busy` either way). The threads alive are
+    `max_handshakes` waiting or draining at most, plus the ones let go or refused in their last
+    few milliseconds (about a hundred at the peak of the crate's flood test, on an idle machine).
+    A hard ceiling holds them: with four times `max_handshakes` handshakes alive (256), the
+    accepting thread takes no new connection until some end, and the rest wait in the system's
+    queue. No new connection is closed on the accepting thread, unless no thread can be started
+    for it.
   - **Authenticated connections** are limited too (`AuthLimits::max_authenticated`, 8), counted
     before the `authenticated` reply: a client with the right token past the limit is answered
     `{"ok":false,"error":"busy: too many control connections"}` in its place, and nothing it sent
@@ -149,8 +152,9 @@ Two refusals say `busy` instead (below); every refusal has no id.
     accepts keep failing; no wait for a connection that went before it was taken), a connection no
     thread could be started for (closed), a refusal closed without the drain, one let go, the end
     of every handshake (`HandshakeOutcome`) and the loop's stop. Never a token, never a byte a
-    client sent. The callback runs on the gate's threads: it must not block, nor take a lock held
-    by the code that stops the loop (the stop waits for the loop's thread).
+    client sent. The callback runs on the gate's threads: it must not block, must not panic (a
+    panic is caught and the gate goes on, but with `panic = "abort"` the process ends), nor take a
+    lock held by the code that stops the loop (the stop waits for the loop's thread).
   - Every limit is the app's to choose (`Gate::with_limits`); its tests choose short ones instead
     of waiting 10 s or 600 s. `Gate::admit`, `Admitted::handshake` and
     `Authenticated::serve`/`into_parts` are the same steps for an app whose accept loop is its own.
@@ -172,7 +176,7 @@ Two refusals say `busy` instead (below); every refusal has no id.
   |---|---|---|---|
   | none | anything | none: nothing is dialed | headless ("no control token file … nothing was dialed") |
   | unreadable, a link, no token | anything | none | error `BadToken` |
-  | there | nothing | none | headless (the file was left by an earlier run) |
+  | there | nothing, or an app whose queue of connections to accept is full | none | headless (the file was left by an earlier run, or the app's queue is full) |
   | there | this app's server, same token | the file's | the app (`Target::App`); first answer within 1.5 s, later reconnections 30 s |
   | there | this app's server, full | the file's | error `Busy` |
   | there | something that takes the token and closes or resets without a word | the file's | error (`Busy`, or `Io`), naming the file and the ways out: delete it if it is left from an earlier run, or `--headless`, or `--connect PORT` |
@@ -281,9 +285,9 @@ match reach_app(&name, connect.as_deref(), tokens) {
   them on day one.
 - The control channel's gate makes idle connections harmless, and a flood of them slow, not
   closed to the owner: every new connection gets a place, the owner's token is read even after its
-  place was taken, and a flood costs the app threads in proportion to its rate (the ones let go
-  live about 10 ms each) besides the `max_handshakes` waiting or draining. Refusals past the drain
-  places may reach their clients as resets.
+  place was taken, and the threads are held under four times `max_handshakes`. A flood can still
+  fill the system's queue of connections to accept, where the owner's connection may time out;
+  refusals past the drain places may reach their clients as resets.
   A process of the same user can also read the token file; the token keeps out other users'
   processes (on Unix) and web pages, not the user's own software.
 - `script::resolve` binds at most 256 MiB of copied values per step and walks at most 64 levels
