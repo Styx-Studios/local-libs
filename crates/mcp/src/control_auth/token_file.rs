@@ -95,7 +95,6 @@ impl TokenDir {
         let path = self.file_for_port(port);
         // A leftover that is a link is refused (replacing it would hide a plant).
         refuse_link(&path)?;
-        let temp = self.0.join(format!("control-{port}.token.{}-{}.tmp", std::process::id(), next_temp()));
         let mut opts = std::fs::OpenOptions::new();
         // `create_new` fails on anything already at the temporary path, a link included.
         opts.write(true).create_new(true);
@@ -104,11 +103,20 @@ impl TokenDir {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let written = opts.open(&temp).and_then(|mut file| {
-            file.write_all(token.as_str().as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()
-        });
+        // A name already taken (a leftover of a run with the same process id) is skipped.
+        let mut attempt = 0;
+        let (temp, opened) = loop {
+            let temp = self.0.join(format!("control-{port}.token.{}-{}.tmp", std::process::id(), next_temp()));
+            match opts.open(&temp) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => attempt += 1,
+                opened => break (temp, opened),
+            }
+        };
+        let failed = |e: std::io::Error| std::io::Error::new(e.kind(), format!("cannot write the control token file {}: {e}", path.display()));
+        // Not ours to remove when it could not be created.
+        let mut file = opened.map_err(failed)?;
+        let written = file.write_all(token.as_str().as_bytes()).and_then(|()| file.write_all(b"\n")).and_then(|()| file.sync_all());
+        drop(file);
         // The rename replaces a leftover in one step (on Windows too: `MoveFileEx` with
         // `MOVEFILE_REPLACE_EXISTING`).
         match written.and_then(|()| std::fs::rename(&temp, &path)) {
@@ -116,7 +124,7 @@ impl TokenDir {
             Err(e) => {
                 // Best effort: the error being returned is the one that matters.
                 let _ = std::fs::remove_file(&temp);
-                Err(std::io::Error::new(e.kind(), format!("cannot write the control token file {}: {e}", path.display())))
+                Err(failed(e))
             }
         }
     }

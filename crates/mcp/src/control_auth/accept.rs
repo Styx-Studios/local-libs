@@ -1,23 +1,23 @@
 //! The accept loop: every connection through the gate, the authenticated ones to the app.
 
-use std::io::{BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufReader, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde_json::json;
-
+use super::Gate;
 use super::events::{GateEvent, emit};
-use super::{BUSY, Gate};
 
 /// The first wait after a failed accept; it doubles while accepts keep failing.
 const FIRST_RETRY: Duration = Duration::from_millis(50);
 /// The longest wait between failed accepts.
 const MAX_RETRY: Duration = Duration::from_secs(5);
-/// How long stopping the loop waits to wake it with a connection of its own.
-const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long one attempt to wake the loop with a connection of its own waits.
+const WAKE_ATTEMPT: Duration = Duration::from_millis(100);
+/// Attempts to wake the loop before the stop gives up.
+const WAKE_ATTEMPTS: u32 = 10;
 
 impl Gate {
     /// Serve `listener` for as long as it lives (this call does not return): see
@@ -38,10 +38,10 @@ impl Gate {
     /// token) and owns its line limit and its replies; a line it refuses is answered with
     /// [`Gate::refuse_and_close`].
     ///
-    /// With [`super::AuthLimits::max_handshakes`] handshakes alive, a new connection is closed on
-    /// the accepting thread. A failed accept waits (50 ms, doubling up to 5 s while it keeps
-    /// failing). Both, and a connection no thread can be started for (closed), are told to
-    /// [`Gate::on_event`].
+    /// A new connection is never closed for want of a place ([`super::AuthLimits::max_handshakes`]
+    /// limits the drains of refusals instead). A failed accept waits (50 ms, doubling up to 5 s
+    /// while it keeps failing; not for a connection that went before it was taken). Both, and a
+    /// connection no thread can be started for (closed), are told to [`Gate::on_event`].
     pub fn spawn<F>(&self, listener: TcpListener, serve: F) -> std::io::Result<AcceptLoop>
     where
         F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
@@ -69,6 +69,11 @@ impl Gate {
                     retry = FIRST_RETRY;
                     stream
                 }
+                // One connection went before it was taken: nothing wrong with the listener.
+                Err(error) if matches!(error.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted) => {
+                    emit(&self.events, GateEvent::AcceptFailed { error, retry_in: Duration::ZERO });
+                    continue;
+                }
                 Err(error) => {
                     emit(&self.events, GateEvent::AcceptFailed { error, retry_in: retry });
                     std::thread::sleep(retry);
@@ -76,11 +81,6 @@ impl Gate {
                     continue;
                 }
             };
-            if self.handshakes() >= self.limits.max_handshakes {
-                turn_away(stream);
-                emit(&self.events, GateEvent::TooManyHandshakes);
-                continue;
-            }
             let admitted = self.admit(stream);
             let serve = Arc::clone(&serve);
             let spawned = std::thread::Builder::new().name("control-client".into()).spawn(move || {
@@ -97,13 +97,6 @@ impl Gate {
         }
         emit(&self.events, GateEvent::Stopped);
     }
-}
-
-/// Close a connection on the accepting thread: one `busy` line (a fresh socket's send buffer is
-/// empty, so it never waits on the peer), then the close. Best effort: no thread is spent on the
-/// peer, which may lose the line to a reset if it had sent something.
-fn turn_away(mut stream: TcpStream) {
-    let _ = writeln!(stream, "{}", json!({"ok": false, "error": BUSY}));
 }
 
 /// The accept loop started by [`Gate::spawn`]. [`AcceptLoop::stop`], or dropping it, ends the loop
@@ -144,7 +137,30 @@ impl AcceptLoop {
     fn halt(&mut self) -> std::io::Result<()> {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else { return Ok(()) };
-        TcpStream::connect_timeout(&self.addr, WAKE_TIMEOUT)?;
+        // A listener on every address is woken on its loopback one.
+        let wake = match self.addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(Ipv4Addr::LOCALHOST.into(), self.addr.port()),
+            IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(Ipv6Addr::LOCALHOST.into(), self.addr.port()),
+            _ => self.addr,
+        };
+        // A real connection may wake the loop first, which then closes the port: the attempts stop
+        // as soon as the loop's thread has ended.
+        let mut last = None;
+        for _ in 0..WAKE_ATTEMPTS {
+            if thread.is_finished() {
+                break;
+            }
+            match TcpStream::connect_timeout(&wake, WAKE_ATTEMPT) {
+                Ok(_) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        if let Some(e) = last.filter(|_| !thread.is_finished()) {
+            return Err(e);
+        }
         thread.join().map_err(|_| std::io::Error::other("the control accept loop panicked"))
     }
 }

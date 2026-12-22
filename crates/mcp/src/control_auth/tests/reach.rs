@@ -234,8 +234,10 @@ fn with_connect_nobody_listening_is_told_apart_from_a_refusal() {
     assert!(matches!(e, ConnectError::Refused) && !e.nobody_listening(), "{e:?}");
 }
 
-/// The probe's short timeout is for the first connection only: once the app answered, a later
-/// reconnection (an app that was busy for a moment) has the usual time.
+/// The happy path of `mcp` without `--connect`: this app's file for the default port, this app
+/// listening there. The file's token goes, never the variable's (a valid one with another token is
+/// set: had it been sent, the app would refuse it). Once the app answered, later reconnections
+/// have the usual time, not the probe's.
 #[test]
 fn without_connect_the_file_token_reaches_the_app_and_the_variable_stays_home() {
     let tmp = TempDir::new("reach-happy");
@@ -442,12 +444,9 @@ fn an_excerpt_never_shows_a_part_of_the_token_in_any_case() {
     use super::super::error::excerpt;
     let token = test_token();
     let sent = token.as_str();
-    for answer in [
-        format!("error: {}", &sent[..40]),
-        format!("ERROR: {}", sent.to_uppercase()),
-        format!("x{}y", &sent[20..28]),
-        format!("{}", &sent[56..].to_uppercase()),
-    ] {
+    for answer in
+        [format!("error: {}", &sent[..40]), format!("ERROR: {}", sent.to_uppercase()), format!("x{}y", &sent[20..28]), sent[56..].to_uppercase()]
+    {
         let shown = excerpt(&answer, sent);
         assert!(!shown.to_lowercase().contains(&sent[..8]) && shown.contains("not shown"), "{answer:?} became {shown:?}");
     }

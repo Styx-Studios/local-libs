@@ -27,10 +27,17 @@ pub struct AuthLimits {
     /// is held while the app serves the connection ([`super::Authenticated::serve`]). Zero is
     /// raised to 1.
     pub max_authenticated: usize,
-    /// Handshakes alive at once: the connections waiting to authenticate and those still being
-    /// answered and closed (a refusal drains for `refused_grace`). Past it a new connection is
-    /// closed on the accepting thread, without a thread of its own. Raised to at least
-    /// `max_pending + 1`, so the oldest waiting connection can always give way.
+    /// Connections waiting to authenticate plus refused ones being drained (the drain that lets a
+    /// client read its refusal, `refused_grace`): `max_handshakes - max_pending` places to drain. A
+    /// refusal that finds no place (a flood of connections let go) is answered and closed at once,
+    /// without the drain; its client may then read a reset instead of the line. A new connection is
+    /// never closed for want of a place, so the token's owner always gets in line. Raised to at
+    /// least `max_pending + 1`.
+    ///
+    /// The other handshakes are short and not counted against it: a connection let go notices it
+    /// within 10 ms and is answered at once when no drain place is free. [`super::Gate::spawn`],
+    /// [`super::Gate::accept_loop`] and [`super::Admitted::handshake`] keep it; an app with its own
+    /// accept loop can read [`super::Gate::handshakes`] and [`super::Gate::draining`].
     pub max_handshakes: usize,
 }
 

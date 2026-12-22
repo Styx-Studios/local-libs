@@ -248,29 +248,31 @@ fn a_connection_let_go_after_its_token_arrived_still_gets_in() {
 }
 
 /// Connections that never send a byte, each letting the one before it go, while every one let go
-/// drains for a long grace: the gate keeps at most `max_handshakes` handshakes alive, and closes
-/// the rest on the accepting thread.
+/// would drain for a long grace: only `max_handshakes - max_pending` drain; the others are
+/// answered `busy` and closed at once, and every new connection still gets a place.
 #[test]
-fn past_the_handshake_cap_a_connection_is_closed_without_a_thread() {
+fn past_the_drain_places_a_connection_let_go_is_closed_without_draining() {
     let limits = AuthLimits { max_pending: 1, max_handshakes: 2, refused_grace: Duration::from_secs(3), ..AuthLimits::default() };
-    let (at, gate) = app(test_token(), limits);
+    let (gate, events) = watched(test_token(), limits);
+    let at = serve_gate(&gate);
     let first = TcpStream::connect(at).unwrap();
     until("one waiting", || gate.pending() == 1);
     let second = TcpStream::connect(at).unwrap();
-    until("the first let go and draining", || gate.handshakes() == 2);
+    until("the first let go and draining", || gate.draining() == 1);
     let more: Vec<TcpStream> = (0..4).map(|_| TcpStream::connect(at).unwrap()).collect();
-    for (n, s) in more.iter().enumerate() {
-        s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut rest = Vec::new();
-        let read = (&*s).read_to_end(&mut rest);
-        let closed = match &read {
-            Ok(_) => true,
-            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
-        };
-        assert!(closed, "connection {n} past the cap was kept: {read:?}");
+    // `second` and the first three of `more` were let go with the one drain place taken.
+    for (n, s) in std::iter::once(&second).chain(&more[..3]).enumerate() {
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut told = String::new();
+        let started = Instant::now();
+        let _ = BufReader::new(s).read_to_string(&mut told);
+        assert!(started.elapsed() < Duration::from_millis(1500), "connection {n} was kept {:?}", started.elapsed());
+        assert!(told.is_empty() || told.contains("busy"), "connection {n}: {told:?}");
     }
-    assert!(gate.handshakes() <= 2, "{} handshakes alive", gate.handshakes());
-    drop((first, second));
+    assert_eq!(gate.draining(), 1, "only the first drains");
+    assert_eq!(gate.pending(), 1, "the newest has its place");
+    wait_for(&events, "a connection closed without the drain", |e| matches!(e, GateEvent::ClosedWithoutDrain));
+    drop(first);
 }
 
 /// A request loop that panics still gives its authenticated place back.
@@ -362,22 +364,24 @@ fn the_owner_always_gets_in_while_silent_connections_flood_the_port() {
     let limits = gate.limits();
     let stop = Arc::new(AtomicBool::new(false));
     let opened = Arc::new(AtomicUsize::new(0));
-    let flood = {
-        let (stop, opened) = (Arc::clone(&stop), Arc::clone(&opened));
-        std::thread::spawn(move || {
-            // The most recent ones are kept open; the oldest are closed to keep handles bounded.
-            let mut held = std::collections::VecDeque::new();
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(s) = TcpStream::connect(at) {
-                    held.push_back(s);
-                    opened.fetch_add(1, Ordering::AcqRel);
+    let flood: Vec<_> = (0..4)
+        .map(|_| {
+            let (stop, opened) = (Arc::clone(&stop), Arc::clone(&opened));
+            std::thread::spawn(move || {
+                // The most recent ones are kept open; the oldest are closed to keep handles bounded.
+                let mut held = std::collections::VecDeque::new();
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(s) = TcpStream::connect(at) {
+                        held.push_back(s);
+                        opened.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if held.len() > 300 {
+                        held.pop_front();
+                    }
                 }
-                if held.len() > 1000 {
-                    held.pop_front();
-                }
-            }
+            })
         })
-    };
+        .collect();
     let sampler = {
         let (stop, gate) = (Arc::clone(&stop), gate.clone());
         std::thread::spawn(move || {
@@ -391,6 +395,7 @@ fn the_owner_always_gets_in_while_silent_connections_flood_the_port() {
     };
     until("the flood is on", || opened.load(Ordering::Acquire) >= 200);
     let started = opened.load(Ordering::Acquire);
+    let tries_started = Instant::now();
     let mut failures = Vec::new();
     for attempt in 0..25 {
         match Remote::connect_authenticated(&at.to_string(), TokenSource::Fixed(token.clone())) {
@@ -400,11 +405,15 @@ fn the_owner_always_gets_in_while_silent_connections_flood_the_port() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let during = opened.load(Ordering::Acquire) - started;
+    let took = tries_started.elapsed();
     stop.store(true, Ordering::Release);
-    flood.join().unwrap();
+    for f in flood {
+        f.join().unwrap();
+    }
     let (pending, draining, live) = sampler.join().unwrap();
     eprintln!(
-        "flood: {during} silent connections while the owner tried 25 times; peaks: {pending} waiting, {draining} draining, {live} live handshakes"
+        "flood: {during} silent connections in {took:?} ({:.0}/s) while the owner tried 25 times; peaks: {pending} waiting, {draining} draining, {live} live handshakes",
+        during as f64 / took.as_secs_f64()
     );
     assert!(failures.is_empty(), "the owner was kept out {} of 25 times: {failures:?}", failures.len());
     assert!(pending <= limits.max_pending, "{pending} waiting");

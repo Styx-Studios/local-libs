@@ -90,19 +90,31 @@ pub(crate) fn reach_app_probing(
         return Ok(Target::Headless { why: format!("no control token file for port {port} ({looked}): nothing was dialed{note}") });
     };
     let file = file.display();
+    // What a user can do about an error after the token of the file was sent.
+    let way_out = format!(
+        "the token in {file} was sent to {default_addr}; if that file is left from an earlier run, delete it; or use --headless, or --connect PORT"
+    );
     let mut remote = Remote::lazy_authenticated(default_addr, TokenSource::Lookup(lookup)).with_handshake_timeout(probe);
     let why = match remote.reconnect() {
         // Once the app answered, a later reconnection has the usual time.
         Ok(()) => return Ok(Target::App(remote.with_handshake_timeout(HANDSHAKE_TIMEOUT))),
         Err(ConnectError::NotListening(e)) => format!("{file} is for {default_addr}, where nothing listens ({e}): left by an earlier run"),
-        Err(e @ (ConnectError::Refused | ConnectError::Foreign(_))) => format!(
+        Err(ConnectError::Refused) => format!(
+            "whoever listens at {default_addr} did not accept the token in {file} (refused): the file was left by an earlier run, or another program holds the port"
+        ),
+        Err(e @ ConnectError::Foreign(_)) => format!(
             "whoever listens at {default_addr} did not accept the token in {file} ({e}): the file was left by an earlier run, or another program holds the port"
         ),
         Err(ConnectError::TimedOut(after)) => format!(
-            "whoever listens at {default_addr} did not answer the token in {file} within {after:?}: the file was left by an earlier run, or another program holds the port"
+            "whoever listens at {default_addr} did not answer the token in {file} within {after:?}: the file was left by an earlier run, another program holds the port, or the app is too slow to answer"
         ),
         // The file went between the look and the connection: the app closed.
         Err(ConnectError::NoToken(_)) => format!("the control token file {file} went away: nothing was sent"),
+        // After the token was sent: perhaps this app under load, so an error, but one that says
+        // which file was used and the ways out.
+        Err(ConnectError::Busy(why)) => return Err(ConnectError::Busy(format!("{why}; {way_out}"))),
+        Err(ConnectError::ConnectTimedOut(e)) => return Err(ConnectError::ConnectTimedOut(std::io::Error::new(e.kind(), format!("{e}; {way_out}")))),
+        Err(ConnectError::Io(e)) => return Err(ConnectError::Io(std::io::Error::new(e.kind(), format!("{e}; {way_out}")))),
         Err(e) => return Err(e),
     };
     Ok(Target::Headless { why: format!("{why}{note}") })

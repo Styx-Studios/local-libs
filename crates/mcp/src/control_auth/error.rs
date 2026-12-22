@@ -7,8 +7,8 @@ use std::time::Duration;
 /// Why a client did not get an authenticated connection to the app.
 ///
 /// The app shows it as is: neither [`fmt::Display`] nor `Debug` holds a token, and what the port
-/// answered appears only as a short excerpt with control characters replaced, never
-/// one that holds the token that was sent. [`ConnectError::NotListening`] is the place for a hint
+/// answered appears only as a short excerpt with control characters replaced, and not at all when
+/// it holds 8 or more characters in a row of the token that was sent (in any letter case). [`ConnectError::NotListening`] is the place for a hint
 /// such as "start the app with `--control PORT`" ([`ConnectError::nobody_listening`]); on Windows
 /// it also comes from a live app whose queue of connections to accept is full (Windows retries a
 /// refused connection, so a closed port ends in the same timeout).
@@ -40,7 +40,7 @@ pub enum ConnectError {
     /// The port answered the token with something that is not the control channel's answer (an
     /// older app without a token, another program): an excerpt of it.
     Foreign(String),
-    /// The connection failed otherwise, or the answer to the token was not a control reply.
+    /// The connection or the socket failed otherwise.
     Io(std::io::Error),
 }
 
@@ -106,12 +106,24 @@ impl From<ConnectError> for std::io::Error {
 /// Longest excerpt of a peer's answer shown in an error, in characters.
 const EXCERPT_CHARS: usize = 200;
 
+/// The shortest piece of the token that hides an answer when found in it.
+const TOKEN_WINDOW: usize = 8;
+
 /// What a peer answered, fit for an error message: at most [`EXCERPT_CHARS`] characters, control
-/// characters (terminal escapes among them) replaced, and nothing at all when it holds `sent` (a
-/// listener that echoes the token back).
+/// characters (terminal escapes among them) replaced, and nothing at all when, ignoring letter
+/// case, it holds any [`TOKEN_WINDOW`] characters in a row of `sent` (a listener that echoes the
+/// token back, whole, cut, or in other case). Fewer characters of the token, or the token spread
+/// with other characters between them, are not looked for.
 pub(crate) fn excerpt(answer: &str, sent: &str) -> String {
-    if answer.contains(sent) {
-        return "(not shown: the answer holds the token that was sent)".into();
+    let lower = answer.to_lowercase();
+    let sent: Vec<char> = sent.to_lowercase().chars().collect();
+    let holds_token = if sent.len() < TOKEN_WINDOW {
+        lower.contains(&sent.iter().collect::<String>())
+    } else {
+        sent.windows(TOKEN_WINDOW).any(|w| lower.contains(&w.iter().collect::<String>()))
+    };
+    if holds_token {
+        return "(not shown: the answer holds the token that was sent, or part of it)".into();
     }
     let mut out: String = answer.trim().chars().take(EXCERPT_CHARS).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
     if answer.trim().chars().nth(EXCERPT_CHARS).is_some() {

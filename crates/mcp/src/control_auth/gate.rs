@@ -3,8 +3,9 @@
 //! The accepting thread hands every new connection to [`Gate::admit`], which takes one of the
 //! gate's own places for connections still waiting to authenticate. With every place taken, the
 //! connection that has waited longest is let go: it is told [`super::BUSY`] on its own thread and
-//! closed, so connections that never send a byte cannot keep the token's owner out (an attacker
-//! has to keep opening new ones faster than the owner's handshake, a few milliseconds on loopback).
+//! closed, so connections that never send a byte cannot keep the token's owner out: a new
+//! connection always gets a place, and the owner's token, sent as soon as it connects, is read even
+//! if its place is taken before its thread looks (a flood can only slow the owner down).
 //! The connection's thread then calls [`Admitted::handshake`] (see `handshake.rs`). Only an
 //! [`super::Authenticated`] connection reaches the app, within [`AuthLimits::max_authenticated`].
 //!
@@ -31,6 +32,7 @@ pub struct Gate {
     waiting: Arc<Mutex<Waiting>>,
     pub(crate) authenticated: Arc<AtomicUsize>,
     pub(crate) handshakes: Arc<AtomicUsize>,
+    pub(crate) draining: Arc<AtomicUsize>,
     pub(crate) limits: AuthLimits,
     pub(crate) events: Events,
 }
@@ -40,6 +42,7 @@ impl fmt::Debug for Gate {
         f.debug_struct("Gate")
             .field("pending", &self.pending())
             .field("handshakes", &self.handshakes())
+            .field("draining", &self.draining())
             .field("authenticated", &self.authenticated())
             .field("limits", &self.limits)
             .field("events", &self.events)
@@ -66,14 +69,18 @@ impl Gate {
             waiting: Arc::new(Mutex::new(Waiting::default())),
             authenticated: Arc::new(AtomicUsize::new(0)),
             handshakes: Arc::new(AtomicUsize::new(0)),
+            draining: Arc::new(AtomicUsize::new(0)),
             limits: limits.normalized(),
             events: Events::default(),
         }
     }
 
     /// Call `f` with every [`GateEvent`] (failed accepts, threads that could not start,
-    /// connections closed at the cap or let go, how each handshake ended). `f` runs on the gate's
-    /// threads and must not block. Clones of the gate made before this call do not have it.
+    /// connections let go or closed without the drain, how each handshake ended, the loop's stop).
+    /// `f` runs on the gate's threads, the accepting one included, and must not block; nor may it
+    /// take a lock that the code which stops the loop ([`super::AcceptLoop::stop`], or dropping
+    /// the [`super::AcceptLoop`]) holds meanwhile: the stop waits for the loop's thread, which
+    /// would wait for the lock. Clones of the gate made before this call do not have it.
     pub fn on_event(mut self, f: impl Fn(GateEvent) + Send + Sync + 'static) -> Self {
         self.events = Events(Some(Arc::new(f)));
         self
@@ -97,7 +104,7 @@ impl Gate {
 
     /// Refused connections being drained now (see [`AuthLimits::max_handshakes`]).
     pub fn draining(&self) -> usize {
-        0
+        self.draining.load(Ordering::Acquire)
     }
 
     /// Authenticated connections holding a place now ([`AuthLimits::max_authenticated`]).
@@ -128,12 +135,14 @@ impl Gate {
             waiting.queue.push_back((id, Arc::clone(&evicted)));
             id
         };
+        let place = Place { waiting: Arc::clone(&self.waiting), id, evicted };
+        let live = Live::take(&self.handshakes);
+        let admitted = Admitted::new(stream, place, live, self);
+        // After the place is the connection's: a callback that panics leaves nothing behind.
         for _ in 0..let_go {
             emit(&self.events, GateEvent::LetGo);
         }
-        let place = Place { waiting: Arc::clone(&self.waiting), id, evicted };
-        let live = Live::take(&self.handshakes);
-        Admitted::new(stream, place, live, self)
+        admitted
     }
 
     /// Refuse a line of an authenticated client and close, so the client reads why: the app's own
@@ -150,6 +159,22 @@ impl Gate {
 /// (every change is one push, pop or retain), so a poisoned lock is used as is.
 fn lock(waiting: &Mutex<Waiting>) -> std::sync::MutexGuard<'_, Waiting> {
     waiting.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A place to drain a refused connection ([`Gate::draining`]); dropping it gives it back.
+#[derive(Debug)]
+pub(crate) struct DrainPlace(Arc<AtomicUsize>);
+
+impl DrainPlace {
+    pub(crate) fn take(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).ok().map(|_| Self(Arc::clone(count)))
+    }
+}
+
+impl Drop for DrainPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// A handshake alive ([`Gate::handshakes`]); dropping it counts it out.
