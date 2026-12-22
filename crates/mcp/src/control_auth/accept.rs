@@ -129,6 +129,18 @@ impl AcceptLoop {
         self.halt()
     }
 
+    /// Raise the stop flag only, as a stop that has not dialed yet (tests).
+    #[cfg(test)]
+    pub(crate) fn raise_flag(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// The loop's thread has ended (tests).
+    #[cfg(test)]
+    pub(crate) fn finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     fn halt(&mut self) -> std::io::Result<()> {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else { return Ok(()) };
