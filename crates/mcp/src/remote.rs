@@ -22,11 +22,11 @@ use crate::jsonrpc::read_line_capped;
 
 mod reach;
 
-#[cfg(test)]
-pub(crate) use reach::reach_app_probing;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use reach::reach_app_in;
-pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app};
+#[cfg(test)]
+pub(crate) use reach::reach_app_probing;
+pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app, reach_app_with_variable};
 
 /// The control port the apps use when given none.
 pub const DEFAULT_PORT: u16 = 7979;
@@ -77,10 +77,8 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 /// the next address, and the token is written on one connection only: a refused or failed
 /// handshake ends the attempt.
 fn connect_with_token(addr: &str, auth: &ClientAuth) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
-    let port = addr
-        .rsplit_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .ok_or_else(|| ConnectError::Address(format!("{addr}: no port")))?;
+    let port =
+        addr.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).ok_or_else(|| ConnectError::Address(format!("{addr}: no port")))?;
     let token = auth.source.find_token(port)?;
     let candidates = loopback_candidates(addr).map_err(|e| ConnectError::Address(e.to_string()))?;
     let dial = Dial { connect_timeout: CONNECT_TIMEOUT, handshake_timeout: auth.handshake_timeout, reply_timeout: REPLY_TIMEOUT };

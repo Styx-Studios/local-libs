@@ -152,7 +152,9 @@ Two refusals say `busy` instead (below); every refusal has no id.
     accepts keep failing; no wait for a connection that went before it was taken), a connection no
     thread could be started for (closed), a refusal closed without the drain, one let go, the end
     of every handshake (`HandshakeOutcome`) and the loop's stop. Never a token, never a byte a
-    client sent. The callback runs on the gate's threads: it must not block, must not panic (a
+    client sent. The callback runs on the gate's threads, the accepting one included: it must not
+    block (`eprintln!` blocks when stderr is a full pipe: an app that does not control its own
+    stderr hands the events to a thread of its own, as in the example below), must not panic (a
     panic is caught and the gate goes on, but with `panic = "abort"` the process ends), nor take a
     lock held by the code that stops the loop (the stop waits for the loop's thread).
   - Every limit is the app's to choose (`Gate::with_limits`); its tests choose short ones instead
@@ -209,19 +211,27 @@ let (flag, args) = take_token_flag(std::env::args().skip(1).collect())?;
 let name = ChannelName::new("localsheets")?;
 let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
 // Kept in the app's state (here: `main`'s), dropped by the main thread on the way out, which
-// removes the file.
-let token = ServerToken::establish(&name, &listener, flag)?;
+// removes the file. `variable`: read and removed at the start of `main` (below).
+let token = ServerToken::establish_with_variable(&name, &listener, flag, variable)?;
 if let Some(file) = token.file() {
     eprintln!("localsheets: control token in {}", file.display()); // never the token itself
 }
 for stale in token.stale_files() {
     eprintln!("localsheets: {stale}"); // a file an earlier run left, which clients may read
 }
-let gate = Gate::new(token.token().clone()).on_event(|event| match &event {
-    // What needs the user: the listener failing, or the machine out of threads. Floods and
-    // handshakes are routine; log them only when debugging.
-    GateEvent::AcceptFailed { retry_in, .. } if !retry_in.is_zero() => eprintln!("localsheets: control: {event:?}"),
-    GateEvent::NoThread { .. } => eprintln!("localsheets: control: {event:?}"),
+// The callback runs on the accepting thread, where a write to stderr blocks when stderr is a full
+// pipe: it only hands the events that need the user (the listener failing, the machine out of
+// threads) to a thread of the app's, which writes them. A full channel drops the line rather than
+// wait. Floods and handshakes are routine; log them only when debugging.
+let (report, reports) = std::sync::mpsc::sync_channel::<String>(64);
+std::thread::Builder::new().name("control-log".into()).spawn(move || {
+    for line in reports {
+        eprintln!("localsheets: control: {line}");
+    }
+})?;
+let gate = Gate::new(token.token().clone()).on_event(move |event| match &event {
+    GateEvent::AcceptFailed { retry_in, .. } if !retry_in.is_zero() => drop(report.try_send(format!("{event:?}"))),
+    GateEvent::NoThread { .. } => drop(report.try_send(format!("{event:?}"))),
     _ => {}
 });
 let refusing = gate.clone();
@@ -239,7 +249,7 @@ The client (`mcp [--connect PORT [--control-token T | --control-token-file F]]`,
 
 ```rust
 use craft_mcp::control_auth::{ChannelName, ClientTokenFlags};
-use craft_mcp::remote::{Target, reach_app};
+use craft_mcp::remote::{Target, reach_app_with_variable};
 
 let (tokens, rest) = ClientTokenFlags::take(args)?;
 // … the app's own flags in `rest`: `--connect`, `--headless`, the automation roots …
@@ -247,7 +257,7 @@ if headless || roots.is_some() {
     tokens.refuse_if_chosen("a headless session has no control channel")?;
 }
 let name = ChannelName::new("localsheets")?;
-match reach_app(&name, connect.as_deref(), tokens) {
+match reach_app_with_variable(&name, connect.as_deref(), tokens, variable) {
     Ok(Target::App(remote)) => serve_mcp_with(remote),
     Ok(Target::Headless { why }) => { eprintln!("localsheets: headless ({why})"); serve_mcp_headless() }
     Err(e) if e.nobody_listening() => Err(format!("{e} (start the app with `local-sheets --control PORT`)")),
@@ -255,14 +265,40 @@ match reach_app(&name, connect.as_deref(), tokens) {
 }
 ```
 
+### Keeping the token variable away from child processes
+
+An app with a window starts processes (the file picker, a link opened in the browser, the
+updater's helper), and they inherit its environment, `<APP>_CONTROL_TOKEN` included. So the app
+takes the variable out of its environment at once, in both modes, and hands its value over:
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // First, before any thread: `remove_var` is `unsafe` because another thread could be reading
+    // the environment, which is why this is the app's and not the crate's (`unsafe_code = "forbid"`).
+    let name = ChannelName::new("localsheets")?;
+    let variable = std::env::var_os(name.env_var());
+    // SAFETY: no other thread exists yet.
+    unsafe { std::env::remove_var(name.env_var()) };
+    // … then `ServerToken::establish_with_variable(&name, &listener, flag, variable)` for the
+    // window, or `reach_app_with_variable(&name, connect, tokens, variable)` for `mcp`.
+}
+```
+
+They behave as `establish` and `reach_app` with the variable in the environment (same precedence,
+same errors naming the variable, blank as unset, never sent without `--connect`); those two are
+these with `var_os` of the environment. `ChannelName::token_from_variable` reads a value the same
+way, for an app that needs the token itself. Known limit: on Linux the process's initial
+environment stays readable in `/proc/PID/environ` by the same user, whatever the app removes.
+
 `Remote::lazy_authenticated(addr, source)` (and `connect_authenticated`, which reports a
 `ConnectError`) is the bridge itself, for a client with its own policy;
 `with_handshake_timeout` changes the 30 s the app has to answer the token.
 
 **Tests of an app** never read the user's real profile, variable or port 7979. These read them:
-`reach_app` (profile, variable, 7979), `ClientTokenFlags::source` and `TokenSource::for_app`/
-`Lookup::for_app` (variable and profile), `Lookup::port_files` and `TokenDir::for_user` (profile),
-`ServerToken::establish` (variable and profile). A test turns on the feature `testing` in
+`reach_app` (profile, variable, 7979), `reach_app_with_variable` (profile, 7979),
+`ClientTokenFlags::source` and `TokenSource::for_app`/`Lookup::for_app` (variable and profile),
+`Lookup::port_files` and `TokenDir::for_user` (profile), `ServerToken::establish` (variable and
+profile), `ServerToken::establish_with_variable` (profile). A test turns on the feature `testing` in
 `[dev-dependencies]` (`craft-mcp = { path = "…", features = ["testing"] }`) and uses
 `control_auth::testing::TestTokenDir`, a temporary folder removed on drop:
 

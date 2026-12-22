@@ -5,7 +5,9 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use super::{DEFAULT_ADDR, HANDSHAKE_TIMEOUT, Remote, normalize_addr};
-use crate::control_auth::{ChannelName, ClientTokenFlags, ConnectError, Lookup, TOKEN_FILE_FLAG, TOKEN_FLAG, TokenSource, parse_env_value};
+use crate::control_auth::{
+    ChannelName, ClientTokenFlags, ConnectError, Lookup, TOKEN_FILE_FLAG, TOKEN_FLAG, TokenSource, parse_env_value, with_variable,
+};
 
 /// How long the app at the default port has to answer the token the first time, when nobody named
 /// the port: long enough for an app on a loaded machine (the gate answers on its own thread), short
@@ -41,9 +43,23 @@ pub enum Target {
 ///   removed here (a run starting now may be writing it).
 ///
 /// Refusing a token flag with `--headless` or the automation roots is the app's
-/// ([`ClientTokenFlags::refuse_if_chosen`]).
+/// ([`ClientTokenFlags::refuse_if_chosen`]). An app that keeps the variable from the processes it
+/// starts uses [`reach_app_with_variable`].
 pub fn reach_app(name: &ChannelName, connect: Option<&str>, tokens: ClientTokenFlags) -> Result<Target, ConnectError> {
-    reach_app_in(name, connect, tokens, DEFAULT_ADDR, |var| std::env::var_os(var))
+    reach_app_with_variable(name, connect, tokens, std::env::var_os(name.env_var()))
+}
+
+/// [`reach_app`] with the app's variable given as the app read it
+/// (`std::env::var_os(name.env_var())`) before removing it from its environment. Same precedence
+/// and errors as `reach_app` (the value is still never sent without `--connect`); the variable is
+/// not read from the environment (the user's folders still are).
+pub fn reach_app_with_variable(
+    name: &ChannelName,
+    connect: Option<&str>,
+    tokens: ClientTokenFlags,
+    variable: Option<OsString>,
+) -> Result<Target, ConnectError> {
+    reach_app_in(name, connect, tokens, DEFAULT_ADDR, with_variable(name, variable, |var| std::env::var_os(var)))
 }
 
 /// [`reach_app`] with the default address and the environment given (tests: a free port, never the
