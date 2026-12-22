@@ -17,11 +17,11 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::events::{Events, GateEvent, HandshakeOutcome, emit};
-use super::gate::{Gate, Live, Place};
+use super::gate::{DrainPlace, Gate, Live, Place};
 use super::{AuthLimits, BUSY, BUSY_CONNECTIONS, MAX_AUTH_LINE, Token, check_first_line};
 
 /// How often a connection waiting for its first line looks whether a newer one took its place.
-const EVICTION_CHECK: Duration = Duration::from_millis(100);
+const EVICTION_CHECK: Duration = Duration::from_millis(10);
 
 /// Why a handshake failed. The peer was answered (no id) and the connection closed in every case
 /// but [`HandshakeError::Io`] (when the answer could not be written).
@@ -55,6 +55,7 @@ pub struct Admitted {
     live: Live,
     token: Arc<Token>,
     authenticated: Arc<AtomicUsize>,
+    draining: Arc<AtomicUsize>,
     limits: AuthLimits,
     events: Events,
 }
@@ -67,6 +68,7 @@ impl Admitted {
             live,
             token: Arc::clone(&gate.token),
             authenticated: Arc::clone(&gate.authenticated),
+            draining: Arc::clone(&gate.draining),
             limits: gate.limits,
             events: gate.events.clone(),
         }
@@ -96,7 +98,16 @@ impl Admitted {
     /// [`Admitted::handshake`] without the event. The handshake count ([`Gate::handshakes`]) is
     /// held until the refusal's drain ends, or until the `authenticated` reply is written.
     fn answer(self) -> Result<Authenticated, HandshakeError> {
-        let Self { stream: mut writer, place, live: _live, token, authenticated, limits, events: _ } = self;
+        let Self { stream: mut writer, place, live: _live, token, authenticated, draining, limits, events } = self;
+        let drains = limits.max_handshakes.saturating_sub(limits.max_pending);
+        // A refusal is drained only with a place for it; without one it is answered and closed.
+        let refuse = |reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, why: &str| match DrainPlace::take(&draining, drains) {
+            Some(_held) => refuse_then_close(reader, writer, why, limits.refused_grace),
+            None => {
+                refuse_without_drain(writer, why, limits.refused_grace);
+                emit(&events, GateEvent::ClosedWithoutDrain);
+            }
+        };
         let read = writer.try_clone().map_err(HandshakeError::Io)?;
         let mut reader = BufReader::new(read);
         let deadline = Instant::now().checked_add(limits.timeout).unwrap_or_else(Instant::now);
@@ -109,14 +120,14 @@ impl Admitted {
             Ok(reply) => match AuthenticatedPlace::take(&authenticated, limits.max_authenticated) {
                 Some(held) => (reply, held),
                 None => {
-                    refuse_then_close(&mut reader, &mut writer, BUSY_CONNECTIONS, limits.refused_grace);
+                    refuse(&mut reader, &mut writer, BUSY_CONNECTIONS);
                     return Err(HandshakeError::Busy);
                 }
             },
             Err(e) => {
                 let why = if matches!(e, HandshakeError::Evicted) { BUSY } else { super::REFUSED };
                 if !matches!(e, HandshakeError::Io(_)) {
-                    refuse_then_close(&mut reader, &mut writer, why, limits.refused_grace);
+                    refuse(&mut reader, &mut writer, why);
                 }
                 return Err(e);
             }
@@ -186,6 +197,8 @@ fn finish_without_waiting(reader: &mut BufReader<TcpStream>, mut line: Vec<u8>) 
                 reader.consume(take);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // Nothing more to take without waiting (would block), or the socket failed: what was
+            // read decides, and an incomplete line is the eviction it is.
             Err(_) => ended = true,
         }
     }
@@ -194,6 +207,15 @@ fn finish_without_waiting(reader: &mut BufReader<TcpStream>, mut line: Vec<u8>) 
         return Err(HandshakeError::Evicted);
     }
     String::from_utf8(line).map_err(|_| HandshakeError::Refused)
+}
+
+/// Answer `{"ok":false,"error":why}` (no id) and close at once, without the drain: the peer may
+/// read a reset instead of the line if it sends more.
+fn refuse_without_drain(writer: &mut TcpStream, why: &str, grace: Duration) {
+    // The connection closes either way; a peer that can't read the reason loses nothing.
+    let _ = writer.set_write_timeout(Some(grace.max(Duration::from_millis(1))));
+    let _ = writeln!(writer, "{}", json!({"ok": false, "error": why}));
+    let _ = writer.shutdown(Shutdown::Write);
 }
 
 /// Answer `{"ok":false,"error":why}` (no id) and close politely.

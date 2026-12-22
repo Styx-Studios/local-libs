@@ -8,14 +8,15 @@ use std::time::Duration;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum GateEvent {
-    /// The listener failed to accept; the loop waits `retry_in` (doubling up to a few seconds
-    /// while it keeps failing) before it tries again.
+    /// The listener failed to accept. For a connection that went before it was taken (aborted,
+    /// reset, interrupted) `retry_in` is zero and the loop goes on; otherwise it waits `retry_in`
+    /// (doubling up to 5 s while accepts keep failing) before it tries again.
     AcceptFailed { error: std::io::Error, retry_in: Duration },
     /// No thread could be started for a connection: it was closed (its client sees a busy app).
     NoThread { error: std::io::Error },
-    /// [`super::AuthLimits::max_handshakes`] handshakes were alive: a new connection was closed on
-    /// the accepting thread.
-    TooManyHandshakes,
+    /// A refused connection found no place to drain ([`super::AuthLimits::max_handshakes`]): it
+    /// was answered and closed at once (a flood of connections let go). Frequent under a flood.
+    ClosedWithoutDrain,
     /// A connection waiting for its first line gave its place to a newer one.
     LetGo,
     /// A handshake ended.
