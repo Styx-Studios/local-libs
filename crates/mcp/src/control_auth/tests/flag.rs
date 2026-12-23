@@ -67,7 +67,7 @@ fn an_unknown_option_is_named_without_what_is_stuck_to_it() {
     let secret = secret.as_str();
     for name in ["--control-token", "--control-token-file", "--bogus", "--x2_y", "-t"] {
         for between in ["=", " ", ":", "\t", "\n", "\r\n", ",", "\u{a0}", "é", "\"", "= "] {
-            assert_eq!(option_name(&format!("{name}{between}{secret}")), name, "{between:?}");
+            assert!(option_name(&format!("{name}{between}{secret}")) == name, "{name} {between:?}");
         }
         assert_eq!(option_name(name), name);
     }
@@ -80,7 +80,7 @@ fn a_token_stuck_to_its_flag_with_nothing_between_is_cut_too() {
     assert_eq!(option_name("--control-token-ab+cdefghijklmnopq"), TOKEN_FLAG, "not even its first letters");
     for flag in [TOKEN_FLAG, TOKEN_FILE_FLAG, "-control-token", "--Control-Token"] {
         for between in ["", "-", "_"] {
-            assert_eq!(option_name(&format!("{flag}{between}{secret}")), flag, "{between:?}");
+            assert!(option_name(&format!("{flag}{between}{secret}")) == flag, "{flag} {between:?}");
         }
     }
 }
@@ -100,6 +100,6 @@ fn an_argument_that_is_no_option_is_named_only_when_too_short_to_be_a_token() {
     assert_eq!(option_name("serve"), "serve");
     assert_eq!(option_name("serve:now"), "serve");
     for arg in [test_token().as_str(), "sixteen+bytes/ab", "\u{2014}control-token 0123456789"] {
-        assert_eq!(option_name(arg), NOT_SHOWN);
+        assert!(option_name(arg) == NOT_SHOWN, "shown, {} bytes long", arg.len());
     }
 }
