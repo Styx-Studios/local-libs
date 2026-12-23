@@ -115,3 +115,11 @@ fn the_values_offered_by_hand_are_ones_this_build_takes() {
         assert!(env::named_backends(value, enabled).is_some(), "{value:?} of {offered:?}");
     }
 }
+
+#[test]
+fn every_line_goes_through_the_apps_catalog() {
+    let english = FailureText::default();
+    let FailureText { title, summary, tried, driver, by_hand, chosen, record } = english.clone().translated(|source| format!("[{source}]"));
+    let expected = [&english.title, &english.summary, &english.tried, &english.driver, &english.by_hand, &english.chosen, &english.record];
+    assert_eq!([title, summary, tried, driver, by_hand, chosen, record], expected.map(|source| format!("[{source}]")));
+}
