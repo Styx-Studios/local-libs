@@ -354,6 +354,7 @@ fn the_window_hook_reaches_the_second_start_and_runs_once() {
         WINDOWS_BUILD,
         |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, mut options, _| {
+            assert!(windows.len() < 2, "a third start");
             loop_hook_seen.borrow_mut().push(options.event_loop_builder.is_some());
             assert!(!options.persist_window, "the other options are kept");
             let hook = options.window_builder.take().expect("the window hook is lost");
@@ -379,6 +380,7 @@ fn an_app_without_a_window_hook_gets_none() {
         WINDOWS_BUILD,
         |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, options, _| {
+            assert!(seen.len() < 2, "a third start");
             seen.push(options.window_builder.is_some());
             Err(graphics_error("always"))
         },
