@@ -2,7 +2,7 @@
 //! here: no window opens.
 
 use super::{
-    launch::{Attempt, Failure, Launch, start},
+    launch::{Attempt, Failure, Launch, exit_code, start},
     record::Record,
     *,
 };
@@ -13,6 +13,7 @@ use eframe::{
 };
 use std::{
     cell::{Cell, RefCell},
+    process::ExitCode,
     rc::Rc,
 };
 
@@ -268,7 +269,7 @@ fn told(launch: Launch, script: &[Step]) -> Vec<(String, String)> {
     let mut said = Vec::new();
     let mut steps = script.iter();
     let options = NativeOptions { viewport: ViewportBuilder::default().with_title("Test App"), ..Default::default() };
-    let result = launch.run_with(
+    let (result, told) = launch.run_with(
         options,
         Box::new(|_| Ok(Box::new(Blank))),
         WINDOWS_BUILD,
@@ -286,6 +287,7 @@ fn told(launch: Launch, script: &[Step]) -> Vec<(String, String)> {
         |title, body| said.push((title.to_owned(), body.to_owned())),
     );
     assert_eq!(result.is_ok(), matches!(script.last(), Some(Step::Runs)), "the error is returned whether or not it is told");
+    assert_eq!(told, !said.is_empty(), "the caller knows whether the error was said");
     said
 }
 
@@ -307,4 +309,19 @@ fn the_person_is_told_in_the_apps_words() {
     let text = FailureText { title: "O {app} não abriu".into(), ..Default::default() };
     let said = told(Launch::new("test-app").failure_text(text), &[Step::NoGraphics, Step::NoGraphics]);
     assert_eq!(said[0].0, "O Test App não abriu");
+}
+
+#[test]
+fn an_error_is_said_once_and_always_leaves_a_failure() {
+    let failed = || Err(graphics_error("no luck"));
+    for (result, told, code, expected) in [
+        (Ok(()), false, ExitCode::SUCCESS, ""),
+        (failed(), true, ExitCode::FAILURE, ""),
+        // A graphics error after the app was created is nobody's yet.
+        (failed(), false, ExitCode::FAILURE, "Error: WGPU error: Adapter selection failed: no luck\n"),
+    ] {
+        let mut stderr = Vec::new();
+        assert_eq!(exit_code(&result, told, &mut stderr), code, "{result:?} {told}");
+        assert_eq!(String::from_utf8_lossy(&stderr), expected, "{result:?} {told}");
+    }
 }

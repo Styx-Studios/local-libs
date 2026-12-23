@@ -14,7 +14,13 @@ use eframe::{
     egui_wgpu::WgpuSetup,
     wgpu::{AdapterInfo, Backends, Dx12Compiler, Instance},
 };
-use std::{cell::RefCell, io::IsTerminal, path::PathBuf, rc::Rc};
+use std::{
+    cell::RefCell,
+    io::{IsTerminal, Write},
+    path::PathBuf,
+    process::ExitCode,
+    rc::Rc,
+};
 
 /// Opens the app's window, in the place of [`configure`](super::configure) and `eframe::run_native`:
 ///
@@ -79,6 +85,18 @@ impl Launch {
     /// The second start needs eframe to come back from the first: leave `run_and_return` on, its
     /// default (without it, eframe itself ends the process when a start fails).
     pub fn run(self, options: NativeOptions, creator: AppCreator<'_>) -> eframe::Result {
+        self.run_here(options, creator).0
+    }
+
+    /// [`Self::run`] for the end of a `main` that returns an [`ExitCode`]. An error [`Self::run`] would
+    /// return unsaid goes to stderr; one the person was already told is not said again, as it is by
+    /// a `main` that returns the error itself.
+    pub fn run_to_exit_code(self, options: NativeOptions, creator: AppCreator<'_>) -> ExitCode {
+        let (result, told) = self.run_here(options, creator);
+        exit_code(&result, told, &mut std::io::stderr())
+    }
+
+    fn run_here(self, options: NativeOptions, creator: AppCreator<'_>) -> (eframe::Result, bool) {
         let automated = self.automated;
         let tell = |title: &str, body: &str| {
             let place = notice::place(cfg!(windows), std::io::stderr().is_terminal(), automated);
@@ -88,7 +106,7 @@ impl Launch {
     }
 
     /// [`Self::run`] with the backends this build has, the configuration, eframe and the telling
-    /// (title and body) passed in.
+    /// (title and body) passed in. Also returns whether the person was told of the error.
     pub(super) fn run_with<'app>(
         self,
         options: NativeOptions,
@@ -97,16 +115,27 @@ impl Launch {
         configure: impl FnOnce(&mut NativeOptions, &Record) -> Option<Choice>,
         open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
         tell: impl FnOnce(&str, &str),
-    ) -> eframe::Result {
+    ) -> (eframe::Result, bool) {
         // What the person knows the app by: `app_name` may be an id.
         let title = options.viewport.title.clone().unwrap_or_else(|| self.app_name.clone());
         let record = Rc::new(Record::start(self.record, &self.app_name));
         let (result, failure) = start(&self.app_name, options, creator, enabled, |options| configure(options, &record), open, &record);
-        if let Some(failure) = failure {
-            tell(&notice::filled(&self.text.title, &title, enabled), &notice::body(&self.text, &title, enabled, &failure, record.path()));
+        if let Some(failure) = &failure {
+            tell(&notice::filled(&self.text.title, &title, enabled), &notice::body(&self.text, &title, enabled, failure, record.path()));
         }
-        result
+        (result, failure.is_some())
     }
+}
+
+/// The exit code of `result`, with its error written to `stderr` unless the person was `told` of it.
+pub(super) fn exit_code(result: &eframe::Result, told: bool, stderr: &mut dyn Write) -> ExitCode {
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    if !told && let Err(unwritten) = writeln!(stderr, "Error: {error}") {
+        log::warn!("graphics: stderr did not take the error ({unwritten}): {error}");
+    }
+    ExitCode::FAILURE
 }
 
 /// [`configure`](super::configure), with what it finds in the record.
