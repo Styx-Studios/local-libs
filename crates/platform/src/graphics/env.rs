@@ -1,6 +1,6 @@
 //! `WGPU_BACKEND`, read so that a value naming no backend counts as no choice at all.
 
-use eframe::wgpu::{Backends, Instance};
+use eframe::wgpu::Backends;
 
 const VARIABLE: &str = "WGPU_BACKEND";
 
@@ -10,20 +10,19 @@ pub(super) fn given(choice: Option<Backends>) -> Option<Backends> {
     choice.filter(|backends| !backends.is_empty())
 }
 
-/// The backends `WGPU_BACKEND` asks for; `None` when it isn't set, or names no backend this build
-/// has (a warning says so).
-pub(super) fn backends_from_env() -> Option<Backends> {
-    let value = std::env::var_os(VARIABLE)?;
-    let chosen = named_backends(&value.to_string_lossy(), Instance::enabled_backend_features());
-    if chosen.is_none() {
-        log::warn!("graphics: {VARIABLE} names no backend this build has; ignored");
-    }
-    chosen
+/// What `WGPU_BACKEND` is set to, if it is.
+pub(super) fn value() -> Option<String> {
+    std::env::var_os(VARIABLE).map(|value| value.to_string_lossy().into_owned())
 }
 
-/// Whether `WGPU_BACKEND` is set, to anything.
-pub(super) fn is_set() -> bool {
-    std::env::var_os(VARIABLE).is_some()
+/// The backends the `value` of `WGPU_BACKEND` asks for in a build that has `enabled`; `None` when
+/// it isn't set, or names no backend of the build (a warning says so).
+pub(super) fn asked(value: Option<&str>, enabled: Backends) -> Option<Backends> {
+    let asked = named_backends(value?, enabled);
+    if asked.is_none() {
+        log::warn!("graphics: {VARIABLE} names no backend this build has; ignored");
+    }
+    asked
 }
 
 /// The backends of `enabled` that `value` (a comma-separated list) names, whatever else it says.
