@@ -3,6 +3,7 @@
 //! [`Updater::show`] each frame, and acts on the [`Action`] it returns, so every app gets the same
 //! handling of failures, dropped workers, repaints and quitting.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -75,6 +76,8 @@ pub struct Updater {
     pending_deadline: Option<i64>,
     /// The waiting update was scheduled by another window of the app: this one only shows it.
     observing: bool,
+    /// See [`Updater::set_restart_args`].
+    restart_args: Vec<OsString>,
 }
 
 /// What the card says while an installed update waits for the app to close. On Windows nothing is
@@ -129,7 +132,18 @@ impl Updater {
             lock_tried: false,
             pending_deadline: None,
             observing: false,
+            restart_args: Vec::new(),
         }
+    }
+
+    /// The arguments the app is started again with after an update (none unless set). The updater
+    /// never reads the process's own: the app decides which of them still hold, and may set them
+    /// again whenever that changes. They count from the moment the user accepts an update.
+    ///
+    /// Give absolute paths: the new process may start in another folder. Don't put a secret here
+    /// that wasn't on the original command line: any program of this user can read a command line.
+    pub fn set_restart_args(&mut self, args: Vec<OsString>) {
+        self.restart_args = args;
     }
 
     /// Reads a failed update's error from `paths` instead of the app's own folders (tests).
@@ -519,9 +533,9 @@ impl Updater {
         prompt.status_message = None;
         let (tx, rx) = channel();
         let (app, version, ctx, release) = (self.app, self.version.clone(), ctx.clone(), prompt.release.clone());
-        let (worker_release, stop) = (release.clone(), Arc::clone(&self.stop));
+        let (worker_release, stop, restart_args) = (release.clone(), Arc::clone(&self.stop), self.restart_args.clone());
         let spawned = std::thread::Builder::new().name("self-update".into()).spawn(move || {
-            let run = || install(app, &installed, worker_release, &version, &stop);
+            let run = || install(app, &installed, worker_release, &version, &stop, &restart_args);
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("the update failed unexpectedly".into()));
             let _ = tx.send(outcome);
@@ -537,7 +551,14 @@ impl Updater {
     }
 }
 
-fn install(app: &'static App, installed: &self_update::Install, mut release: Release, version: &str, stop: &Stop) -> Result<(), String> {
+fn install(
+    app: &'static App,
+    installed: &self_update::Install,
+    mut release: Release,
+    version: &str,
+    stop: &Stop,
+    restart_args: &[OsString],
+) -> Result<(), String> {
     stop.check()?;
     let http = Http::new(&format!("{}/Update", app.name)).map_err(|e| format!("could not initialize HTTP: {e}"))?;
     if release.assets.is_empty()
@@ -547,7 +568,8 @@ fn install(app: &'static App, installed: &self_update::Install, mut release: Rel
     }
     let paths = Paths::for_app(app).map_err(|e| format!("could not find paths: {e}"))?;
     let platform = Platform::current().ok_or("unsupported platform for self update")?;
-    self_update::update(app, installed, &release, platform, &http, &paths, stop, &mut |_| {}, &|| cancel_unless_scheduled(stop), Some(version))
+    let last = || cancel_unless_scheduled(stop);
+    self_update::update(app, installed, &release, platform, &http, &paths, stop, &mut |_| {}, &last, Some(version), restart_args)
 }
 
 /// The last moment the user can still call the update off: after the download, before the
@@ -616,6 +638,7 @@ mod tests {
                 &mut |_| {},
                 &|| Ok(()),
                 Some("99.0.0"),
+                &[],
             )
             .unwrap_err();
             assert!(error.contains("has no"), "{}: {error}", app.id);
