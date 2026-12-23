@@ -2,7 +2,8 @@
 //! here: no window opens.
 
 use super::{
-    launch::{Attempt, Configured, Failure, Launch, Second, configured, exit_code, only_warp_again, second_start, start},
+    launch::{Attempt, Configured, Failure, Launch, Second, configured, exit_code, second_start, start},
+    order_tests::info,
     record::Record,
     *,
 };
@@ -10,6 +11,7 @@ use eframe::{
     AppCreator, CreationContext, Error, Frame,
     egui::{self, ViewportBuilder},
     egui_wgpu::WgpuError,
+    wgpu::{AdapterInfo, Backend},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -128,8 +130,8 @@ fn a_start_that_works_is_the_only_one() {
 #[test]
 fn a_graphics_error_before_the_app_starts_once_more_on_other_graphics() {
     for (found, first, second) in [
-        // DirectX 12 failed on the GPU: OpenGL's, and WARP when it is there.
-        (&[GPU, WARP][..], Backends::DX12, Backends::DX12 | Backends::GL),
+        // No adapter was picked here (that takes real ones): DirectX 12 has nothing for the window.
+        (&[GPU, WARP][..], Backends::DX12, Backends::GL),
         (&[GPU], Backends::DX12, Backends::GL),
         (&[], Backends::GL, Backends::DX12),
         // Both were there and what drew was OpenGL's GPU: WARP alone is still to try.
@@ -163,35 +165,49 @@ fn there_is_never_a_third_start() {
 }
 
 #[test]
-fn an_app_that_picks_the_adapter_is_not_shown_the_same_gpu_twice() {
-    let choice = |backends, found: &[Dx12Adapter]| Choice { backends, basis: Basis::Probed(found.to_vec()) };
-    let second = |backends| Some(Second { backends, without_dx12_gpu: false });
-    assert_eq!(second_start(&choice(Backends::DX12, &[GPU, WARP]), true), second(Backends::GL));
-    assert_eq!(second_start(&choice(Backends::DX12 | Backends::GL, &[WARP]), true), second(Backends::DX12));
-    let ours = second_start(&choice(Backends::DX12, &[GPU, WARP]), false);
-    assert_eq!(ours, Some(Second { backends: Backends::DX12 | Backends::GL, without_dx12_gpu: true }));
-}
-
-#[test]
-fn warp_is_not_tried_twice() {
-    let both = Backends::DX12 | Backends::GL;
-    for (picked_warp, second, expected) in
-        [(true, Backends::DX12, true), (false, Backends::DX12, false), (true, both, false), (false, both, false), (true, Backends::GL, false)]
-    {
-        assert_eq!(only_warp_again(picked_warp, second), expected, "{picked_warp} {second:?}");
+fn the_second_start_has_what_the_first_left_to_try() {
+    let gpu = info("Some GPU", 1, 2, DeviceType::DiscreteGpu);
+    let gl = AdapterInfo { backend: Backend::Gl, ..gpu.clone() };
+    let warp = info("Microsoft Basic Render Driver", 0x1414, 0x8c, DeviceType::Cpu);
+    let weak = Dx12Adapter { meets_limits: false, ..GPU };
+    let (dx12, both) = (Backends::DX12, Backends::DX12 | Backends::GL);
+    let second = |backends| Some(Second { backends, without: None });
+    let without_gpu = Some(Second { backends: both, without: Some(gpu.clone()) });
+    for (first, found, app_selects, picked, expected) in [
+        // DirectX 12 has another GPU, or WARP.
+        (dx12, &[GPU, GPU, WARP][..], false, Some(&gpu), without_gpu.clone()),
+        (dx12, &[GPU, GPU], false, Some(&gpu), without_gpu.clone()),
+        (dx12, &[GPU, WARP], false, Some(&gpu), without_gpu),
+        // Or nothing that could draw.
+        (dx12, &[GPU], false, Some(&gpu), second(Backends::GL)),
+        (dx12, &[GPU, weak], false, Some(&gpu), second(Backends::GL)),
+        (dx12, &[GPU, WARP], false, None, second(Backends::GL)),
+        // The app's own selector could pick the same one again.
+        (dx12, &[GPU, GPU, WARP], true, Some(&gpu), second(Backends::GL)),
+        (both, &[WARP], false, Some(&gl), second(dx12)),
+        (both, &[WARP], true, Some(&gl), second(dx12)),
+        (both, &[WARP], false, None, second(dx12)),
+        (both, &[WARP], false, Some(&warp), None),
+        (both, &[WARP], true, Some(&warp), None),
+        (Backends::GL, &[], false, Some(&gl), second(dx12)),
+    ] {
+        let choice = Choice { backends: first, basis: Basis::Probed(found.to_vec()) };
+        assert_eq!(second_start(&choice, app_selects, picked), expected, "{first:?}, {found:?}, {app_selects}, {picked:?}");
+    }
+    for basis in [Basis::Override, Basis::NoDx12Graphics] {
+        assert_eq!(second_start(&Choice { backends: Backends::GL, basis }, false, Some(&gl)), None);
     }
 }
 
-/// The two starts with real adapters in the hands of their selectors, those of DirectX 12: what
-/// each picks, for a machine where the probe `found` that.
+/// The two starts with this machine's DirectX 12 adapters in the hands of their selectors, where the
+/// probe `found` that: the backends of each, and what its selector picks among the adapters of them.
 #[cfg(windows)]
-fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions)) -> Vec<Result<DeviceType, String>> {
+fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions)) -> Vec<(Backends, Result<DeviceType, String>)> {
     let mut options = NativeOptions::default();
     configure_app(&mut options);
     let adapters = order_tests::dx12_adapters(&NativeOptions::default());
-    // The first start sees WARP alone where the probe found no GPU.
+    // WARP alone where the probe found no GPU.
     let gpu = found.iter().any(|adapter| adapter.device_type != DeviceType::Cpu);
-    let warp: Vec<_> = adapters.iter().filter(|adapter| adapter.get_info().device_type == DeviceType::Cpu).cloned().collect();
     let mut picks = Vec::new();
     let _ = start(
         "Test App",
@@ -201,9 +217,11 @@ fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions))
         |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| found.to_vec()),
         |_, options, _| {
             assert!(picks.len() < 2, "a third start");
-            let select = order_tests::selector(&options).expect("the order");
-            let pick = select(if gpu { &adapters } else { &warp }, None);
-            picks.push(pick.map(|adapter| adapter.get_info().device_type));
+            let backends = backends_of(&options);
+            let listed = |info: AdapterInfo| backends.contains(info.backend.into()) && (gpu || info.device_type == DeviceType::Cpu);
+            let listed: Vec<_> = adapters.iter().filter(|adapter| listed(adapter.get_info())).cloned().collect();
+            let pick = order_tests::selector(&options).expect("the order")(&listed, None);
+            picks.push((backends, pick.map(|adapter| adapter.get_info().device_type)));
             Err(graphics_error("the adapter does not draw"))
         },
         &no_record(),
@@ -213,11 +231,21 @@ fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions))
 
 #[cfg(windows)]
 #[test]
-fn the_second_start_passes_over_the_dx12_gpu_and_never_repeats_warp() {
-    let picks = picked(&[GPU, WARP], |_| {});
-    assert_eq!(picks.len(), 2, "{picks:?}");
-    assert_eq!(picks[1], Ok(DeviceType::Cpu), "only a machine with a DirectX 12 GPU can fail this: {picks:?}");
-    assert_eq!(picked(&[WARP], |_| {}), [Ok(DeviceType::Cpu)], "WARP failed, and is all there is");
+fn the_adapter_that_failed_is_not_picked_again() {
+    let usable = probe_dx12(&NativeOptions::default());
+    let picks = picked(&usable, |_| {});
+    let gpus = usable.iter().filter(|adapter| adapter.device_type != DeviceType::Cpu && adapter.meets_limits).count();
+    match gpus {
+        // The build machines: WARP alone, in the first start.
+        0 => assert_eq!(picks, [(Backends::DX12 | Backends::GL, Ok(DeviceType::Cpu))]),
+        1 => {
+            assert_eq!(picks.len(), 2, "{picks:?}");
+            assert_ne!(picks[0].1, Ok(DeviceType::Cpu));
+            assert_eq!(picks[1], (Backends::DX12 | Backends::GL, Ok(DeviceType::Cpu)));
+        }
+        _ => assert!(picks.len() == 2 && picks[1].0 == Backends::DX12 | Backends::GL, "{picks:?}"),
+    }
+    assert_eq!(picked(&[WARP], |_| {}), [(Backends::DX12 | Backends::GL, Ok(DeviceType::Cpu))], "WARP failed, and is all there is");
 }
 
 /// The way of `examples/no_graphics.rs`.
@@ -229,8 +257,9 @@ fn an_apps_own_selector_is_used_in_both_starts() {
             create.native_adapter_selector = Some(std::sync::Arc::new(|_, _| Err("the app's".into())));
         }
     };
-    for found in [&[GPU, WARP][..], &[WARP]] {
-        assert_eq!(picked(found, refuses), [Err("the app's".into()), Err("the app's".into())], "{found:?}");
+    let both = Backends::DX12 | Backends::GL;
+    for (found, starts) in [(&[GPU, WARP][..], [Backends::DX12, Backends::GL]), (&[WARP], [both, Backends::DX12])] {
+        assert_eq!(picked(found, refuses), starts.map(|backends| (backends, Err("the app's".into()))), "{found:?}");
     }
 }
 

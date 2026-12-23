@@ -1,14 +1,14 @@
 //! The order of the adapters, and the selector that brings it to eframe.
 
 use super::{
-    order::{Candidate, Order},
+    order::{Candidate, Order, same},
     *,
 };
 use eframe::wgpu::{AdapterInfo, Backend, PowerPreference};
 use std::sync::Arc;
 
 const fn candidate(backend: Backend, device_type: DeviceType, meets_limits: bool) -> Candidate {
-    Candidate { backend, device_type, software: matches!(device_type, DeviceType::Cpu), meets_limits, draws_window: true }
+    Candidate { backend, device_type, software: matches!(device_type, DeviceType::Cpu), meets_limits, draws_window: true, failed: false }
 }
 
 const DX12_DISCRETE: Candidate = candidate(Backend::Dx12, DeviceType::DiscreteGpu, true);
@@ -24,7 +24,7 @@ const GL_SOFTWARE: Candidate = candidate(Backend::Gl, DeviceType::Cpu, true);
 const PREFERENCES: [PowerPreference; 3] = [PowerPreference::HighPerformance, PowerPreference::LowPower, PowerPreference::None];
 
 fn pick(adapters: &[Candidate], preference: PowerPreference) -> Option<Candidate> {
-    Order { preference, without_dx12_gpu: false }.pick(adapters).map(|place| adapters[place])
+    Order { preference }.pick(adapters).map(|place| adapters[place])
 }
 
 #[test]
@@ -100,17 +100,45 @@ fn the_order_follows_the_power_preference_of_the_setup() {
     }
 }
 
+/// An adapter by what tells it apart, on DirectX 12.
+pub(super) fn info(name: &str, vendor: u32, device: u32, device_type: DeviceType) -> AdapterInfo {
+    AdapterInfo { name: name.into(), vendor, device, ..AdapterInfo::new(device_type, Backend::Dx12) }
+}
+
 #[test]
-fn after_dx12_failed_on_the_gpu_opengl_goes_first_and_then_warp() {
-    for (adapters, expected) in [
-        (&[DX12_DISCRETE, DX12_INTEGRATED, WARP, GL][..], Some(3)),
-        (&[DX12_INTEGRATED, WARP, GL_SOFTWARE], Some(1)),
-        (&[DX12_INTEGRATED, WARP], Some(1)),
-        (&[DX12_INTEGRATED], None),
+fn after_a_failure_everything_but_that_adapter_is_left_in_the_same_order() {
+    let intel = info("Intel(R) UHD Graphics 630", 0x8086, 0x3e9b, DeviceType::IntegratedGpu);
+    let nvidia = info("NVIDIA GeForce GTX 1650", 0x10de, 0x1f91, DeviceType::DiscreteGpu);
+    let warp = info("Microsoft Basic Render Driver", 0x1414, 0x8c, DeviceType::Cpu);
+    let intel_gl = AdapterInfo { backend: Backend::Gl, ..intel.clone() };
+    let all = [&warp, &intel_gl, &nvidia, &intel];
+    // The adapters left, the ones that fail being taken away one by one.
+    for (adapters, failed, expected) in [
+        (&all[..], &nvidia, Some(&intel)),
+        (&all, &intel, Some(&nvidia)),
+        (&[&warp, &intel_gl, &intel], &intel, Some(&intel_gl)),
+        (&[&warp, &nvidia], &nvidia, Some(&warp)),
+        (&[&warp], &warp, None),
     ] {
+        let candidates: Vec<_> = adapters.iter().map(|info| Candidate::new(info, true, true, Some(failed))).collect();
         for preference in PREFERENCES {
-            assert_eq!(Order { preference, without_dx12_gpu: true }.pick(adapters), expected, "{adapters:?}, {preference:?}");
+            let picked = Order { preference }.pick(&candidates).map(|place| adapters[place]);
+            assert_eq!(picked, expected, "without {}, {preference:?}", failed.name);
         }
+    }
+}
+
+#[test]
+fn an_adapter_is_known_again_by_what_it_is() {
+    let gpu = info("Some GPU", 1, 2, DeviceType::DiscreteGpu);
+    assert!(same(&gpu, &AdapterInfo { driver: "another instance may say it otherwise".into(), ..gpu.clone() }));
+    for other in [
+        info("Some GPU", 9, 2, DeviceType::DiscreteGpu),
+        info("Some GPU", 1, 9, DeviceType::DiscreteGpu),
+        info("Other GPU", 1, 2, DeviceType::DiscreteGpu),
+        AdapterInfo { backend: Backend::Gl, ..gpu.clone() },
+    ] {
+        assert!(!same(&gpu, &other), "{other:?}");
     }
 }
 
@@ -125,7 +153,7 @@ fn a_backend_the_app_added_is_still_an_adapter() {
 #[test]
 fn warp_behind_the_opengl_layer_is_software() {
     let named =
-        |name: &str, device_type| Candidate::new(&AdapterInfo { name: name.into(), ..AdapterInfo::new(device_type, Backend::Gl) }, true, true);
+        |name: &str, device_type| Candidate::new(&AdapterInfo { name: name.into(), ..AdapterInfo::new(device_type, Backend::Gl) }, true, true, None);
     assert!(named("D3D12 (Microsoft Basic Render Driver)", DeviceType::Other).software);
     assert!(named("llvmpipe (LLVM 15.0.7, 256 bits)", DeviceType::Cpu).software);
     assert!(!named("D3D12 (Intel(R) UHD Graphics 630)", DeviceType::IntegratedGpu).software);

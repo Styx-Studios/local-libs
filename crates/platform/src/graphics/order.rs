@@ -8,10 +8,7 @@ use eframe::{
     egui_wgpu::WgpuSetupCreateNew,
     wgpu::{Adapter, AdapterInfo, Backend, DeviceType, PowerPreference, Surface},
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, OnceLock};
 
 /// What the order looks at in an adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,21 +21,31 @@ pub(super) struct Candidate {
     pub meets_limits: bool,
     /// Whether it can draw on the window.
     pub draws_window: bool,
+    /// Whether it is the one an earlier start failed on.
+    pub failed: bool,
 }
 
 impl Candidate {
-    pub fn new(info: &AdapterInfo, meets_limits: bool, draws_window: bool) -> Self {
+    /// `without` is the adapter an earlier start failed on, if one did.
+    pub fn new(info: &AdapterInfo, meets_limits: bool, draws_window: bool, without: Option<&AdapterInfo>) -> Self {
         // OpenGL tells no device type, so wgpu guesses it from the name: WARP behind Microsoft's
         // OpenGL-on-DirectX 12 layer comes out as `Other`.
         let software = info.device_type == DeviceType::Cpu || info.name.to_lowercase().contains("microsoft basic render");
-        Self { backend: info.backend, device_type: info.device_type, software, meets_limits, draws_window }
+        Self {
+            backend: info.backend,
+            device_type: info.device_type,
+            software,
+            meets_limits,
+            draws_window,
+            failed: without.is_some_and(|failed| same(failed, info)),
+        }
     }
 
     /// The lower goes first; `None` can't draw the window. DirectX 12 on a GPU, OpenGL on a GPU,
     /// WARP, and then whatever else an app put in the instance. `preference` only decides between
     /// two GPUs of the same kind, in wgpu's own order.
     pub fn rank(&self, preference: PowerPreference) -> Option<(u8, u8)> {
-        if !self.meets_limits || !self.draws_window {
+        if !self.meets_limits || !self.draws_window || self.failed {
             return None;
         }
         let kind = match (self.backend, self.software) {
@@ -63,22 +70,18 @@ impl Candidate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Order {
     pub preference: PowerPreference,
-    /// For a second start, after DirectX 12 failed on the GPU: only OpenGL's GPU and WARP are left.
-    pub without_dx12_gpu: bool,
 }
 
 impl Order {
     /// The order for `create` as it is now.
     pub fn of(create: &WgpuSetupCreateNew) -> Self {
-        Self { preference: create.power_preference, without_dx12_gpu: false }
+        Self { preference: create.power_preference }
     }
 
     /// The place in `adapters` of the one that goes first by [`Candidate::rank`]; the one listed first
     /// on a tie.
     pub fn pick(&self, adapters: &[Candidate]) -> Option<usize> {
-        let failed = |adapter: &Candidate| self.without_dx12_gpu && adapter.backend == Backend::Dx12 && !adapter.software;
-        let left = adapters.iter().enumerate().filter(|(_, adapter)| !failed(adapter));
-        let ranks = left.filter_map(|(place, adapter)| Some((adapter.rank(self.preference)?, place)));
+        let ranks = adapters.iter().enumerate().filter_map(|(place, adapter)| Some((adapter.rank(self.preference)?, place)));
         ranks.min().map(|(_, place)| place)
     }
 }
@@ -87,22 +90,28 @@ impl Order {
 /// preference and the device descriptor are the ones `create` has now.
 pub(super) fn install(create: &mut WgpuSetupCreateNew) {
     if create.native_adapter_selector.is_none() {
-        put(create, Order::of(create));
+        put(create, None);
     }
 }
 
-/// Changes the order [`install`] left in `create` to one that passes over the GPUs of DirectX 12.
-pub(super) fn leave_dx12_gpu_out(create: &mut WgpuSetupCreateNew) {
-    put(create, Order { without_dx12_gpu: true, ..Order::of(create) });
+/// Changes the order [`install`] left in `create` to one that passes over `failed`.
+pub(super) fn leave_out(create: &mut WgpuSetupCreateNew, failed: AdapterInfo) {
+    put(create, Some(failed));
 }
 
-fn put(create: &mut WgpuSetupCreateNew, order: Order) {
-    let descriptor = Arc::clone(&create.device_descriptor);
+/// Whether `a` and `b`, each listed by an instance of its own, are one adapter. Two cards of the same
+/// model are one here: Windows gives wgpu nothing to tell them apart by.
+pub(super) fn same(a: &AdapterInfo, b: &AdapterInfo) -> bool {
+    (a.backend, a.vendor, a.device, &a.name) == (b.backend, b.vendor, b.device, &b.name)
+}
+
+fn put(create: &mut WgpuSetupCreateNew, without: Option<AdapterInfo>) {
+    let (descriptor, order) = (Arc::clone(&create.device_descriptor), Order::of(create));
     create.native_adapter_selector = Some(Arc::new(move |adapters: &[Adapter], surface: Option<&Surface<'_>>| {
         let candidate = |adapter: &Adapter| {
             let meets_limits = meets_limits(&descriptor(adapter).required_limits, &adapter.limits());
             let draws_window = surface.is_none_or(|surface| adapter.is_surface_supported(surface));
-            Candidate::new(&adapter.get_info(), meets_limits, draws_window)
+            Candidate::new(&adapter.get_info(), meets_limits, draws_window, without.as_ref())
         };
         let candidates: Vec<_> = adapters.iter().map(candidate).collect();
         let picked = order.pick(&candidates).and_then(|place| adapters.get(place));
@@ -110,17 +119,21 @@ fn put(create: &mut WgpuSetupCreateNew, order: Order) {
     }));
 }
 
-/// Whether the selector of `create`, whoever's it is, has picked WARP: known once a start used it.
-pub(super) fn watch_for_warp(create: &mut WgpuSetupCreateNew) -> Arc<AtomicBool> {
-    let picked_warp = Arc::new(AtomicBool::new(false));
+/// What the selector of `create`, whoever's it is, picks: there once a start used it.
+pub(super) fn watch(create: &mut WgpuSetupCreateNew) -> Arc<OnceLock<AdapterInfo>> {
+    let picked = Arc::new(OnceLock::new());
     if let Some(select) = create.native_adapter_selector.take() {
-        let picked = Arc::clone(&picked_warp);
+        let watched = Arc::clone(&picked);
         create.native_adapter_selector = Some(Arc::new(move |adapters: &[Adapter], surface: Option<&Surface<'_>>| {
             let adapter = select(adapters, surface)?;
-            let info = adapter.get_info();
-            picked.store(info.backend == Backend::Dx12 && info.device_type == DeviceType::Cpu, Ordering::Relaxed);
+            watched.get_or_init(|| adapter.get_info());
             Ok(adapter)
         }));
     }
-    picked_warp
+    picked
+}
+
+/// Whether `info` is WARP, the software adapter of DirectX 12.
+pub(super) fn is_warp(info: &AdapterInfo) -> bool {
+    info.backend == Backend::Dx12 && info.device_type == DeviceType::Cpu
 }
