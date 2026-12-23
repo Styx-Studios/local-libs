@@ -4,25 +4,29 @@
 //! (`{"id": ., "method": ., "params": .}`) and one JSON reply per line
 //! (`{"id": ., "ok": true, "result": .}` or `{"id": ., "ok": false, "error": .}`). [`Remote`] speaks
 //! exactly that, reconnecting per call, so an agent that starts before the app catches up once the
-//! app opens its port instead of losing the server for its whole session.
+//! app opens its port instead of losing the server for its whole session. A caller that may stop
+//! waiting uses [`Remote::call_cancellable`].
 //!
 //! [`normalize_addr`] is what `mcp --connect PORT` takes: a bare port becomes loopback, and a host
 //! that isn't loopback is refused. A loopback port is not authentication: an app whose channel
 //! requires a token ([`crate::control_auth`]) is reached with [`Remote::lazy_authenticated`], which
 //! sends the token first on every connection and only to loopback addresses.
 
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
-
-use serde_json::{Value, json};
 
 use crate::control_auth::{
     ClientAuth, ConnectError, ControlStream, Dial, TokenSource, authenticated_connection, connect_failure, loopback_candidates,
 };
-use crate::jsonrpc::read_line_capped;
 
+mod call;
+#[cfg(test)]
+mod call_tests;
 mod reach;
+
+pub use call::CallError;
+pub(crate) use call::{Patience, gave_up};
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use reach::{FirstAnswer, reach_app_in, reach_app_waiting};
@@ -73,13 +77,13 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 /// loopback addresses are tried (for a host name, its IPv4 ones); a failed connection moves on to
 /// the next address, and the token is written on one connection only: a refused or failed
 /// handshake ends the attempt.
-fn connect_with_token(addr: &str, auth: &ClientAuth) -> Result<(BufReader<ControlStream>, ControlStream), ConnectError> {
+fn connect_with_token(addr: &str, auth: &ClientAuth, patience: &mut Patience) -> Result<(BufReader<ControlStream>, ControlStream), ConnectError> {
     let port =
         addr.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).ok_or_else(|| ConnectError::Address(format!("{addr}: no port")))?;
     let token = auth.source.find_token(port)?;
     let candidates = loopback_candidates(addr).map_err(|e| ConnectError::Address(e.to_string()))?;
     let dial = Dial { connect_timeout: CONNECT_TIMEOUT, handshake_timeout: auth.handshake_timeout, reply_timeout: REPLY_TIMEOUT };
-    authenticated_connection(addr, candidates, &token, dial)
+    authenticated_connection(addr, candidates, &token, dial, patience)
 }
 
 /// A running app, reached through its loopback control port. `Debug` never shows a token.
@@ -89,6 +93,8 @@ pub struct Remote {
     /// The token sent first on every connection, for an app whose channel requires one.
     auth: Option<ClientAuth>,
     conn: Option<(BufReader<ControlStream>, ControlStream)>,
+    /// The last call sent was given up, and the app still owes its reply on `conn`.
+    owed: bool,
     next_id: u64,
 }
 
@@ -104,7 +110,7 @@ impl Remote {
     /// An app that may not be running yet: the first call tries, and every call tries again, so an
     /// MCP client that starts before the app works once the app opens its port.
     pub fn lazy(addr: &str) -> Self {
-        Self { addr: addr.to_string(), auth: None, conn: None, next_id: 1 }
+        Self { addr: addr.to_string(), auth: None, conn: None, owed: false, next_id: 1 }
     }
 
     /// An app whose control channel requires a token ([`crate::control_auth`]): like
@@ -153,9 +159,13 @@ impl Remote {
     }
 
     fn reconnect(&mut self) -> Result<(), ConnectError> {
+        self.reconnect_while(&mut Patience::endless())
+    }
+
+    fn reconnect_while(&mut self, patience: &mut Patience) -> Result<(), ConnectError> {
         self.conn = None;
         if let Some(auth) = &self.auth {
-            let conn = connect_with_token(&self.addr, auth)?;
+            let conn = connect_with_token(&self.addr, auth, patience)?;
             self.conn = Some(conn);
             return Ok(());
         }
@@ -176,7 +186,7 @@ impl Remote {
         Err(last.map_or_else(|| ConnectError::Address(format!("cannot resolve {}", self.addr)), connect_failure))
     }
 
-    fn prepare_connection(&mut self) -> Result<(), ConnectError> {
+    fn prepare_connection(&mut self, patience: &mut Patience) -> Result<(), ConnectError> {
         if let Some((_, stream)) = self.conn.as_ref() {
             stream.set_nonblocking(true).map_err(ConnectError::Io)?;
             let probe = stream.peek(&mut [0]);
@@ -190,69 +200,9 @@ impl Remote {
             }
         }
         if self.conn.is_none() {
-            self.reconnect()?;
+            self.reconnect_while(patience)?;
         }
         Ok(())
-    }
-
-    fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
-        let Some((reader, writer)) = self.conn.as_mut() else {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "not connected to the app"));
-        };
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        let mut buf = Vec::new();
-        if !read_line_capped(reader, &mut buf, MAX_REPLY_BYTES)? {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "control channel closed"));
-        }
-        if buf.len() > MAX_REPLY_BYTES {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("control reply longer than {MAX_REPLY_BYTES} bytes")));
-        }
-        String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }
-
-    /// Call one control method. `Ok` carries the `result`, `Err` the error message (with whether the
-    /// operation may have completed, when the connection failed mid-call).
-    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.prepare_connection().map_err(|e| {
-            self.conn = None;
-            format!("the app at {} is not reachable: {e}; `{method}`: nothing was sent", self.addr)
-        })?;
-        let id = self.next_id;
-        self.next_id += 1;
-        let line = json!({"id": id, "method": method, "params": params}).to_string();
-        let v: Value = self
-            .roundtrip(&line)
-            .and_then(|reply| {
-                serde_json::from_str(reply.trim())
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad reply from app: {e}")))
-            })
-            .map_err(|e| {
-                self.conn = None;
-                format!("the app at {}: `{method}` failed: {e}; operation may have completed; inspect state before retrying", self.addr)
-            })?;
-        if v.get("id").is_none() && v.get("ok").and_then(Value::as_bool) == Some(false) {
-            // The app's refusals carry no id (too many connections, a line it would not read): it
-            // ran nothing and closes the connection, so the next call starts a fresh one.
-            self.conn = None;
-            let why = v.get("error").and_then(Value::as_str).unwrap_or("unknown error");
-            return Err(format!("the app at {} refused `{method}`: {why}; nothing was run", self.addr));
-        }
-        if v.get("id") != Some(&json!(id)) {
-            // Not the answer to this call: the stream is desynchronised (or the endpoint faulty), so
-            // the connection is dropped and the next call starts a fresh one.
-            self.conn = None;
-            return Err(format!(
-                "the app at {}: reply id mismatch (expected {id}); connection dropped; operation may have completed; inspect state before retrying",
-                self.addr
-            ));
-        }
-        if v.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(v.get("result").cloned().unwrap_or(Value::Null))
-        } else {
-            Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
-        }
     }
 }
 
@@ -260,6 +210,8 @@ impl Remote {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    use serde_json::{Value, json};
 
     use super::*;
 

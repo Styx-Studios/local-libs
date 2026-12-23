@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::error::excerpt;
 use super::{ConnectError, ControlStream, REFUSED, Token, auth_line};
+use crate::remote::{Patience, gave_up};
 
 /// The addresses a client may send the token to for `addr` (`HOST:PORT`, as
 /// [`crate::remote::normalize_addr`] gives it), in resolver order. An error when none is left.
@@ -137,12 +138,13 @@ pub(crate) fn authenticated_connection(
     addrs: Vec<SocketAddr>,
     token: &Token,
     dial: Dial,
+    patience: &mut Patience,
 ) -> Result<(BufReader<ControlStream>, ControlStream), ConnectError> {
     let stream = authenticate_first(
         label,
         addrs,
         |sa| TcpStream::connect_timeout(sa, dial.connect_timeout),
-        |stream| client_handshake(stream, token, dial.handshake_timeout),
+        |stream| client_handshake(stream, token, dial.handshake_timeout, patience),
     )?;
     stream.set_read_timeout(Some(dial.reply_timeout)).map_err(ConnectError::Io)?;
     let stream = ControlStream::from(stream);
@@ -154,8 +156,8 @@ const MAX_ANSWER: usize = 64 * 1024;
 
 /// Send the `auth` line on a fresh connection and read the app's answer within `timeout` (in all,
 /// not per read). The answer is read a byte at a time, so nothing after it is taken from the
-/// connection.
-pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: Duration) -> Result<(), ConnectError> {
+/// connection. A caller that gives up meanwhile ends it with an [`ConnectError::Io`].
+pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: Duration, patience: &mut Patience) -> Result<(), ConnectError> {
     stream.set_nodelay(true).map_err(ConnectError::Io)?;
     stream.write_all(format!("{}\n", auth_line(0, token)).as_bytes()).and_then(|()| stream.flush()).map_err(dropped)?;
     let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
@@ -165,7 +167,7 @@ pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: D
         if left.is_zero() {
             return Err(ConnectError::TimedOut(timeout));
         }
-        stream.set_read_timeout(Some(left)).map_err(ConnectError::Io)?;
+        stream.set_read_timeout(Some(patience.slice(left))).map_err(ConnectError::Io)?;
         let mut byte = [0u8];
         match stream.read(&mut byte) {
             Ok(0) => {
@@ -174,7 +176,12 @@ pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: D
                 ));
             }
             Ok(_) => answer.push(byte[0]),
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Err(ConnectError::TimedOut(timeout)),
+            // The time is up, or it is time to ask the caller: the top of the loop knows which.
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if patience.over() {
+                    return Err(ConnectError::Io(gave_up()));
+                }
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(dropped(e)),
         }
