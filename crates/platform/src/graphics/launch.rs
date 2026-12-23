@@ -2,8 +2,9 @@
 //! none to draw with.
 
 use super::{
-    Basis, Choice, Dx12Adapter, Platform, configure_build, env, fallback_backends,
+    Basis, Choice, Dx12Adapter, Platform, choose_backends, configure_build, env, fallback_backends,
     notice::{self, FailureText},
+    order,
     probe::find_dx12,
     record::{self, Record},
     set_backends, stderr,
@@ -12,9 +13,16 @@ use eframe::{
     AppCreator, Error, NativeOptions,
     egui::ViewportBuilder,
     egui_wgpu::WgpuSetup,
-    wgpu::{AdapterInfo, Backends, Dx12Compiler, Instance},
+    wgpu::{AdapterInfo, Backends, DeviceType, Dx12Compiler, Instance},
 };
-use std::{cell::RefCell, io::Write, path::PathBuf, process::ExitCode, rc::Rc};
+use std::{
+    cell::RefCell,
+    io::Write,
+    path::PathBuf,
+    process::ExitCode,
+    rc::Rc,
+    sync::{Arc, atomic::Ordering},
+};
 
 /// Opens the app's window, in the place of [`configure`](super::configure) and `eframe::run_native`:
 ///
@@ -24,9 +32,8 @@ use std::{cell::RefCell, io::Write, path::PathBuf, process::ExitCode, rc::Rc};
 /// # }
 /// ```
 ///
-/// A start that fails with a graphics error before the app exists is tried once more: with
-/// [`fallback_backends`], or, when DirectX 12 and OpenGL were both in it, with DirectX 12 alone, which
-/// leaves WARP to draw. When that fails too, the person is told: on stderr, or in a message box on
+/// A start that fails with a graphics error before the app exists is tried once more, on what is left:
+/// after DirectX 12 on a GPU, OpenGL's GPU or else WARP; after OpenGL, DirectX 12; after both, WARP. When that fails too, the person is told: on stderr, or in a message box on
 /// Windows when stderr goes nowhere, as for an app opened from the desktop. The error is returned in
 /// every case, for the exit code; any other error comes back as `run_native` returns it, unsaid.
 #[derive(Clone, Debug)]
@@ -216,6 +223,7 @@ pub(super) fn start<'app>(
     mut open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
     record: &Rc<Record>,
 ) -> (eframe::Result, Option<Failure>) {
+    let app_selects = matches!(&options.wgpu_options.wgpu_setup, WgpuSetup::CreateNew(create) if create.native_adapter_selector.is_some());
     let configured = configure(&mut options);
     let shader_compiler = match &options.wgpu_options.wgpu_setup {
         WgpuSetup::CreateNew(create) if configured.choice.is_some() => {
@@ -226,14 +234,21 @@ pub(super) fn start<'app>(
     };
     record.line(&format!("Backends: {}{shader_compiler}", record::chosen(&configured, instance_backends(&options, enabled))));
     let Configured { choice, chosen_by_user } = configured;
-    let mut second = choice.and_then(|choice| second_backends(&choice)).map(|backends| {
+    let mut second = choice.and_then(|choice| second_start(&choice, app_selects)).map(|Second { backends, without_dx12_gpu }| {
         let window_hook = options.window_builder.take().map(|hook| Rc::new(RefCell::new(Some(WindowHook::Waiting(hook)))));
         let mut again = options.clone();
         options.window_builder = window_hook.as_ref().map(WindowHook::share);
         again.window_builder = window_hook.as_ref().map(WindowHook::share);
         set_backends(&mut again, backends);
+        if let (true, WgpuSetup::CreateNew(create)) = (without_dx12_gpu, &mut again.wgpu_options.wgpu_setup) {
+            order::leave_dx12_gpu_out(create);
+        }
         again
     });
+    let picked_warp = match &mut options.wgpu_options.wgpu_setup {
+        WgpuSetup::CreateNew(create) => order::watch_for_warp(create),
+        WgpuSetup::Existing(_) => Arc::default(),
+    };
     // The app's creator waits here until a start gets as far as creating the app; one that fails
     // before leaves it for the next.
     let waiting = Rc::new(RefCell::new(Some(creator)));
@@ -265,7 +280,8 @@ pub(super) fn start<'app>(
         record.line(&format!("Start {number} failed: {error}"));
         log::error!("graphics: the window did not open with {backends:?}: {error}");
         attempts.push(Attempt { backends, error });
-        let Some(again) = second.take() else {
+        let worth_it = |again: &NativeOptions| !only_warp_again(picked_warp.load(Ordering::Relaxed), instance_backends(again, enabled));
+        let Some(again) = second.take().filter(worth_it) else {
             return (result, Some(Failure { attempts, chosen_by_user }));
         };
         options = again;
@@ -282,14 +298,39 @@ fn ending(error: &Error) -> String {
     }
 }
 
-/// What a second start would use. Nothing when `WGPU_BACKEND` chose, or in a 32-bit build, whose
-/// DirectX 12 fails on every adapter. When both backends were in the first, OpenGL's GPU went before
-/// WARP, and an adapter that is listed can still fail to draw: DirectX 12 alone puts WARP in its place.
-fn second_backends(choice: &Choice) -> Option<Backends> {
-    match choice.basis {
-        Basis::Override | Basis::NoDx12Graphics => None,
-        Basis::Probed(_) => fallback_backends(None, choice.backends).or(Some(Backends::DX12)),
+/// What a second start uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Second {
+    pub backends: Backends,
+    /// The GPUs of DirectX 12 are passed over: one of them just failed.
+    pub without_dx12_gpu: bool,
+}
+
+/// What a second start would use, if there is anything else to try: nothing when `WGPU_BACKEND`
+/// chose, or in a 32-bit build, whose DirectX 12 fails on every adapter.
+///
+/// - After DirectX 12 on a GPU, what the choice would be without that GPU: OpenGL's, else WARP. An
+///   app with an adapter selector of its own (`app_selects`) would be shown the same GPU again, so
+///   there it is OpenGL alone.
+/// - After OpenGL alone, DirectX 12.
+/// - After both, DirectX 12 alone: OpenGL's GPU went before WARP, and an adapter that is listed can
+///   still fail to draw.
+pub(super) fn second_start(choice: &Choice, app_selects: bool) -> Option<Second> {
+    let Basis::Probed(found) = &choice.basis else {
+        return None;
+    };
+    if choice.backends == Backends::DX12 && !app_selects {
+        let software: Vec<_> = found.iter().filter(|adapter| adapter.device_type == DeviceType::Cpu).copied().collect();
+        return Some(Second { backends: choose_backends(None, &software, true), without_dx12_gpu: true });
     }
+    let backends = fallback_backends(None, choice.backends).unwrap_or(Backends::DX12);
+    Some(Second { backends, without_dx12_gpu: false })
+}
+
+/// Whether a second start with `second` would only give WARP again, when it is what the first
+/// `picked_warp` and failed on.
+pub(super) fn only_warp_again(picked_warp: bool, second: Backends) -> bool {
+    picked_warp && second == Backends::DX12
 }
 
 /// The backends of the window's instance, among the ones this build has (`enabled`). Empty for an

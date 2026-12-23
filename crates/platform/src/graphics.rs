@@ -45,10 +45,19 @@
 //! # Use
 //!
 //! [`Launch`] opens the window, in the place of `eframe::run_native`. It configures the options as
-//! above, starts once more when the first start finds no graphics to draw with (on whichever of
-//! DirectX 12 and OpenGL it did not try, or on DirectX 12 alone, for WARP, after both; never after the
-//! app was created, nor when `WGPU_BACKEND` chose), and when nothing opens it tells the person: a
+//! above, starts once more when the first start finds no graphics to draw with (never after the app was
+//! created, nor when `WGPU_BACKEND` chose), and when nothing opens it tells the person: a
 //! release build has no console, so the app would just close. It can keep a small record of each start in a file, for apps with no logger.
+//!
+//! | the first start had         | the second has                                                  |
+//! |-----------------------------|-----------------------------------------------------------------|
+//! | `DX12`, on a GPU            | `DX12 \| GL` without that GPU: an OpenGL GPU, else WARP         |
+//! | `DX12 \| GL`                | `DX12`: WARP; nothing when WARP is what the first one used      |
+//! | `GL`                        | `DX12`                                                          |
+//! | `GL`, in a 32-bit build     | nothing                                                         |
+//! | what `WGPU_BACKEND` chose   | nothing                                                         |
+//!
+//! Without WARP, or in an app with an adapter selector of its own, the first row is `GL` alone.
 //!
 //! An app that has to call eframe itself uses the pieces: [`configure`] on the
 //! `eframe::NativeOptions`, once, before `eframe::run_native`, which returns what it chose
@@ -161,7 +170,7 @@ pub fn choose_backends(backend_override: Option<Backends>, dx12_adapters: &[Dx12
 /// The backends for a second start when the first, with `first`, failed with a graphics error
 /// before the app was created (no adapter, no device, no surface): whichever of DirectX 12 and
 /// OpenGL it did not try. `None` when `WGPU_BACKEND` chose (the user asked for exactly those) or
-/// both were tried ([`Launch`] then tries DirectX 12 alone). Never Vulkan. Only for an app that
+/// both were tried. [`Launch`] goes further, down to WARP. Never Vulkan. Only for an app that
 /// retries `eframe::run_native` itself.
 pub fn fallback_backends(backend_override: Option<Backends>, first: Backends) -> Option<Backends> {
     if env::given(backend_override).is_some() {
