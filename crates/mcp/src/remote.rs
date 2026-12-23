@@ -47,30 +47,27 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The address `--connect` names: `PORT` (loopback), `HOST:PORT`, or `localhost:PORT`. Anything
-/// that isn't a loopback host is refused: this channel is a local one.
+/// that isn't a loopback host is refused: this channel is a local one. The error says what is
+/// expected and never repeats what was typed, which may be a token given to the wrong option.
 pub fn normalize_addr(raw: &str) -> Result<String, String> {
+    const FORM: &str = "--connect needs an address: give PORT or HOST:PORT";
+    const PORT: &str = "--connect needs an address with a port: a port is 1 to 65535";
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("--connect needs an address or a port".into());
     }
+    let port_of = |port: &str| port.parse::<u16>().ok().filter(|port| *port != 0).ok_or(PORT);
     if raw.bytes().all(|b| b.is_ascii_digit()) {
-        let port: u16 = raw.parse().map_err(|_| format!("--connect {raw}: a port is 1 to 65535"))?;
-        if port == 0 {
-            return Err(format!("--connect {raw}: a port is 1 to 65535"));
-        }
-        return Ok(format!("127.0.0.1:{port}"));
+        return Ok(format!("127.0.0.1:{}", port_of(raw)?));
     }
-    let (host, port) = raw.rsplit_once(':').ok_or_else(|| format!("--connect {raw}: give PORT or HOST:PORT"))?;
-    let port: u16 = port.parse().map_err(|_| format!("--connect {raw}: a port is 1 to 65535"))?;
-    if port == 0 {
-        return Err(format!("--connect {raw}: a port is 1 to 65535"));
-    }
+    let (host, port) = raw.rsplit_once(':').ok_or(FORM)?;
+    let port = port_of(port)?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     match host {
         "127.0.0.1" | "localhost" => Ok(format!("{host}:{port}")),
         "::1" => Ok(format!("[::1]:{port}")),
-        "" => Err(format!("--connect {raw}: give PORT or HOST:PORT")),
-        other => Err(format!("--connect {raw}: the control channel is loopback only, not {other}")),
+        "" => Err(FORM.into()),
+        _ => Err("--connect needs an address on this machine (127.0.0.1, localhost or [::1]): the control channel is loopback only".into()),
     }
 }
 
@@ -274,6 +271,21 @@ mod tests {
         for bad in ["0", "99999", "192.168.1.5:7979", "example.com:80", "7979:80", ":7979", ""] {
             assert!(normalize_addr(bad).is_err(), "{bad}");
         }
+    }
+
+    /// What was typed in place of the address may be a token given to the wrong option.
+    #[test]
+    fn a_refused_address_is_never_repeated() {
+        for bad in
+            ["s3cret", "s3cret:7979", "7979:s3cret", "s3cret:s3cret", "[s3cret]:80", "127.0.0.1:s3cret", ":s3cret", "99999", "s3cret.example:80"]
+        {
+            let e = normalize_addr(bad).unwrap_err();
+            assert!(!e.contains("s3cret") && !e.contains("99999"), "{bad}: {e}");
+            assert!(e.starts_with("--connect needs an address"), "{bad}: {e}");
+        }
+        assert!(normalize_addr("7979:80").unwrap_err().contains("loopback only"));
+        assert!(normalize_addr("x").unwrap_err().contains("give PORT or HOST:PORT"));
+        assert!(normalize_addr("127.0.0.1:x").unwrap_err().contains("a port is 1 to 65535"));
     }
 
     /// A one-connection stand-in for the app: one request, one reply.

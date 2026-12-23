@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::super::client::ClientAuth;
-use super::super::{AuthLimits, ChannelName, Lookup, ServerToken, TokenDir, TokenSource};
+use super::super::{AuthLimits, ChannelName, ConnectError, Lookup, ServerToken, TokenDir, TokenSource};
 use super::gate::{serve, serve_on};
 use super::{TempDir, test_token};
 use crate::remote::Remote;
@@ -40,6 +40,27 @@ fn the_named_file_wins_then_the_variable_then_the_file_of_the_port() {
     assert_eq!(lookup(Some("  "), None, Some(dir.clone())).token_for_port(41).unwrap(), by_port);
     let e = lookup(None, None, Some(dir)).token_for_port(42).unwrap_err();
     assert!(e.contains("LOCALTEST_CONTROL_TOKEN") && e.contains("control-42.token"), "{e}");
+}
+
+/// `--control-token-file TOKEN`: the two flags mixed up. A name that could not be a token (too
+/// short), and a file that is there, are still named.
+#[test]
+fn a_token_given_as_the_file_is_not_repeated() {
+    let token = test_token();
+    let e = lookup(None, Some(PathBuf::from(token.as_str())), None).find_token(7979).unwrap_err();
+    assert!(matches!(e, ConnectError::BadToken(_)), "{e:?}");
+    for said in [e.to_string(), format!("{e:?}")] {
+        assert!(!said.contains(token.as_str()) && said.contains("--control-token-file") && said.contains("goes in --control-token)"), "{said}");
+    }
+    let short = lookup(None, Some(PathBuf::from("missing.token")), None).find_token(7979).unwrap_err().to_string();
+    assert!(short.contains("missing.token"), "{short}");
+    let tmp = TempDir::new("client-file-is-there");
+    let there = tmp.path().join("a-file-with-a-long-name.token");
+    let missing = lookup(None, Some(there.clone()), None).find_token(7979).unwrap_err().to_string();
+    assert!(missing.contains("a-file-with-a-long-name.token"), "its folder is there: {missing}");
+    std::fs::write(&there, "short").unwrap();
+    let said = lookup(None, Some(there), None).find_token(7979).unwrap_err().to_string();
+    assert!(said.contains("a-file-with-a-long-name.token"), "{said}");
 }
 
 #[test]

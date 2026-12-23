@@ -1,11 +1,11 @@
 //! The client side: where the token comes from.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::token_file::{read_token_file, refuse_link};
-use super::{ChannelName, ConnectError, Token, TokenDir, parse_env_value};
+use super::{ChannelName, ConnectError, TOKEN_FILE_FLAG, TOKEN_FLAG, Token, TokenDir, parse_env_value};
 
 /// Where a client finds the token of the app it connects to. `Debug` never shows a token. Not
 /// `#[non_exhaustive]`: apps build it and may match it, and a new source must stop their build
@@ -104,7 +104,7 @@ impl TokenSource {
             Self::Lookup(lookup) => lookup,
         };
         if let Some(file) = &lookup.file {
-            return read_token_file(file).map_err(|e| ConnectError::BadToken(format!("no control token in {}: {e}", file.display())));
+            return read_token_file(file).map_err(|e| ConnectError::BadToken(no_token_in(file, &e)));
         }
         match &lookup.env {
             Ok(Some(token)) => return Ok(token.clone()),
@@ -120,6 +120,23 @@ impl TokenSource {
                 lookup.port_files_for(port).join(" or ")
             ))),
         }
+    }
+}
+
+/// Why the file the user named gives no token. The name is left out when it may be the token itself
+/// (`--control-token-file TOKEN`): nothing is there, nor the folder it would be in, and it is long
+/// enough for one.
+fn no_token_in(file: &Path, e: &std::io::Error) -> String {
+    let in_a_folder = file
+        .parent()
+        .is_some_and(|dir| dir.is_dir() && !matches!(dir.components().next_back(), None | Some(Component::RootDir | Component::Prefix(_))));
+    let may_be_a_token = std::fs::symlink_metadata(file).is_err() && !in_a_folder && Token::parse(&file.to_string_lossy()).is_ok();
+    if may_be_a_token {
+        format!(
+            "the file given with {TOKEN_FILE_FLAG} is not there (its name is not shown, as it may be a token: a token itself goes in {TOKEN_FLAG})"
+        )
+    } else {
+        format!("no control token in {}: {e}", file.display())
     }
 }
 
