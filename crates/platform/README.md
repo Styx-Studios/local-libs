@@ -96,8 +96,8 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
 - **`WGPU_BACKEND`** (`dx12`, `gl`, `vulkan`, or a list) still chooses, with no probe, no order and no
   second start. A value that names no backend counts as unset; a list keeps the names it got right.
 - **Second start.** When the first start fails with a graphics error before the app is created, what is
-  left is tried once: after DirectX 12 on a GPU, OpenGL on a GPU or else WARP; after OpenGL, DirectX 12;
-  after both, WARP, unless it is what just failed. An app with an adapter selector of its own keeps it,
+  left is tried once: after DirectX 12 on a GPU, the computer's other GPU on DirectX 12, OpenGL on a GPU
+  or else WARP; after OpenGL, DirectX 12; after both, WARP, unless it is what just failed. An app with an adapter selector of its own keeps it,
   and gets OpenGL alone after DirectX 12. The app's creator runs at most once, and a
   `window_builder` hook is kept (`NativeOptions::clone` drops it). Leave `run_and_return` on.
 - **When nothing opens**, the person is told: what was tried, the errors, and the way out. On stderr

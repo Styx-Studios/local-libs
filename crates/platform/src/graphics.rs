@@ -52,13 +52,14 @@
 //!
 //! | the first start had         | the second has                                                  |
 //! |-----------------------------|-----------------------------------------------------------------|
-//! | `DX12`, on a GPU            | `DX12 \| GL` without that GPU: an OpenGL GPU, else WARP         |
+//! | `DX12`, on a GPU            | `DX12 \| GL` without it: another GPU, an OpenGL one, else WARP  |
 //! | `DX12 \| GL`                | `DX12`: WARP; nothing when WARP is what the first one used      |
 //! | `GL`                        | `DX12`                                                          |
 //! | `GL`, in a 32-bit build     | nothing                                                         |
 //! | what `WGPU_BACKEND` chose   | nothing                                                         |
 //!
-//! Without WARP, or in an app with an adapter selector of its own, the first row is `GL` alone.
+//! The first row is `GL` alone when DirectX 12 has no other adapter, or none that draws on the window,
+//! and in an app with an adapter selector of its own.
 //!
 //! An app that has to call eframe itself uses the pieces: [`configure`] on the
 //! `eframe::NativeOptions`, once, before `eframe::run_native`, which returns what it chose
