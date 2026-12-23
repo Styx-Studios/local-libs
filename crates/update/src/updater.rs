@@ -207,9 +207,10 @@ impl Updater {
         self.begin(ctx, true);
     }
 
-    /// Opens the startup prompt for a release the app found itself.
+    /// Opens the startup prompt for a release the app found itself. Not in test mode
+    /// ([`crate::test_mode`]).
     pub fn offer(&mut self, release: Release) {
-        if self.install.is_none() && !self.installed {
+        if self.install.is_none() && !self.installed && crate::test_mode::dir().is_none() {
             self.prompt = Some(StartupPrompt::new(self.app, release, self.version.clone()));
         }
     }
@@ -231,6 +232,12 @@ impl Updater {
     }
 
     fn begin(&mut self, ctx: &egui::Context, requested: bool) {
+        // Said also by the check at start, which keeps its other failures to the log: a copy that
+        // never updates must not look like one that is up to date.
+        if let Err(off) = crate::test_mode::refuse() {
+            self.status = Status::Failed(sentence(&off));
+            return;
+        }
         if self.install.is_some() || self.installed {
             return;
         }
@@ -559,6 +566,7 @@ fn install(
     stop: &Stop,
     restart_args: &[OsString],
 ) -> Result<(), String> {
+    crate::test_mode::refuse()?;
     stop.check()?;
     let http = Http::new(&format!("{}/Update", app.name)).map_err(|e| format!("could not initialize HTTP: {e}"))?;
     if release.assets.is_empty()
@@ -888,6 +896,45 @@ mod tests {
         assert_eq!(self_update::window_open(&paths), Some(true));
         drop(u);
         assert_eq!(self_update::window_open(&paths), Some(false));
+    }
+
+    /// In test mode neither the check at start nor the button checks, nothing is offered, both
+    /// say why in the status the apps show, and the window's files are in the test folder.
+    #[test]
+    fn in_test_mode_the_status_says_updates_are_off() {
+        use crate::test_mode::tests::{CHILD, files, run_child};
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            run_child("updater::tests::in_test_mode_the_status_says_updates_are_off", temp.path());
+            return;
+        }
+        let ctx = egui::Context::default();
+        let off = |u: &Updater| {
+            let Status::Failed(text) = u.status() else { panic!("{:?}", u.status()) };
+            assert!(text.starts_with("Updates are off") && text.contains(crate::test_mode::TEST_DIR_VAR), "{text}");
+            assert!(u.check.is_none() && u.install.is_none() && !u.prompt_open());
+        };
+        // As an app builds it, with no paths or source of a test's own: first, that these are the test folder's.
+        let root = crate::test_mode::dir().unwrap();
+        assert!(Paths::for_app(&PHOTOCRAFT).unwrap().cache.starts_with(root));
+        let mut u = Updater::new(&PHOTOCRAFT, "0.1.0");
+        u.check_at_start(&ctx);
+        off(&u);
+        u.tick(&ctx);
+        assert_eq!(frame(&mut u, &ctx, true), Action::None);
+        off(&u);
+        u.dismiss_status();
+        assert_eq!(u.status(), &Status::Idle);
+        u.check_now(&ctx);
+        off(&u);
+        u.offer(newer());
+        off(&u);
+        assert_eq!(files(root).len(), 1, "{:?}", files(root));
+        assert!(files(root)[0].ends_with("cache/window.lock"), "{:?}", files(root));
+        // Not even with a source that has a release to offer.
+        let mut u = updater(Ok(Some(newer())));
+        u.check_now(&ctx);
+        off(&u);
     }
 
     #[test]

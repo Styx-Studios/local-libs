@@ -611,6 +611,7 @@ pub fn update(
     running_version: Option<&str>,
     restart_args: &[OsString],
 ) -> Result<(), String> {
+    crate::test_mode::refuse()?;
     // Before the download: an update that could not start the app again is not begun.
     check_restart_args(app, restart_args)?;
     if let Some(running) = running_version {
@@ -1140,11 +1141,19 @@ fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finis
 
 /// Finishes an update when this program was started as the update helper; `args` are its
 /// arguments without the program name. `None` when they don't start with [`FINISH_FLAG`]. The
-/// app is started again even when the step fails: the old copy is then still in place.
+/// app is started again even when the step fails: the old copy is then still in place. In test
+/// mode ([`crate::test_mode`]) it only refuses, and says so in the test folder's log.
 #[cfg(windows)]
 pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     if args.first().is_none_or(|a| a != FINISH_FLAG) {
         return None;
+    }
+    if let Err(off) = crate::test_mode::refuse() {
+        match Paths::for_app(app) {
+            Ok(paths) => refuse(&paths, &off),
+            Err(e) => log::warn!("{off}, and the updater has no folders ({e})"),
+        }
+        return Some(Err(off));
     }
     let Some(HelperArgs { pid, exe, step, sha256, restart_args }) = parse_helper_args(args) else {
         return Some(Err("the update helper's arguments are incomplete".into()));
