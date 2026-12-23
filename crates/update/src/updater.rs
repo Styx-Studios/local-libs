@@ -365,7 +365,13 @@ impl Updater {
         }
     }
 
-    /// Draws the startup prompt and starts what it asks for.
+    /// Draws the startup prompt and starts what it asks for. For an app that never holds unsaved
+    /// work; any other calls [`Self::show_if`].
+    ///
+    /// The card is an [`egui::Modal`] and the app behind it gets no input: an [`egui::Window`] the
+    /// app opens meanwhile (the user closed the window with work unsaved) stays under it until the
+    /// card is answered, while a modal of the app's own goes on top. The strip of an update that
+    /// waits for the app to close is not modal.
     pub fn show(&mut self, ctx: &egui::Context) -> Action {
         self.show_if(ctx, true)
     }
