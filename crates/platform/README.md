@@ -88,7 +88,8 @@ creator)`: delete the first, turn the second into `Launch::new(name).run(options
 - **`WGPU_BACKEND`** (`dx12`, `gl`, `vulkan`, or a list) still chooses, with no probe, no order and no
   second start. A value that names no backend counts as unset; a list keeps the names it got right.
 - **Second start.** When the first start fails with a graphics error before the app is created, the
-  other of DirectX 12 and OpenGL is tried once. The app's creator runs at most once, and a
+  other of DirectX 12 and OpenGL is tried once; after a start that had both, DirectX 12 alone is, so
+  that WARP draws where OpenGL's driver could not. The app's creator runs at most once, and a
   `window_builder` hook is kept (`NativeOptions::clone` drops it). Leave `run_and_return` on.
 - **When nothing opens**, Windows shows a message box: what was tried, the errors, and the way out. With
   a terminal under stderr, in an app opened by automation, and on other systems, the same text goes to
