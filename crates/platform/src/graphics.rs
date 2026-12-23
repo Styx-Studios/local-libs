@@ -33,13 +33,15 @@
 //! DirectX 12 shaders compile with FXC, the compiler that is part of Windows: wgpu's `Auto` loads
 //! whichever `dxcompiler.dll` the DLL search path finds, another program's included, and without
 //! its `dxil.dll` the device is lost before the first frame. `WGPU_BACKEND` (`gl`, `vulkan`…) and
-//! `WGPU_DX12_COMPILER` still choose explicitly, and `WGPU_BACKEND` skips the probe. Other platforms
-//! keep eframe's default.
+//! `WGPU_DX12_COMPILER` still choose explicitly, and `WGPU_BACKEND` skips the probe. A `WGPU_BACKEND`
+//! that names no backend of this build counts as unset, with a warning in the log; a list keeps the
+//! names it got right. Other platforms keep eframe's default.
 //!
 //! Use: `craft_platform::graphics::configure(&mut options)` on the `eframe::NativeOptions`, once,
 //! before `eframe::run_native`. It returns what it chose ([`Choice`]), for a second start with
 //! [`fallback_backends`] and [`set_backends`].
 
+mod env;
 mod probe;
 #[cfg(test)]
 mod probe_tests;
@@ -49,7 +51,7 @@ mod tests;
 use eframe::{
     NativeOptions,
     egui_wgpu::WgpuSetup,
-    wgpu::{Backends, DeviceType, Dx12Compiler},
+    wgpu::{Backends, DeviceType, Dx12Compiler, Instance},
 };
 pub use probe::probe_dx12;
 
@@ -100,7 +102,7 @@ pub struct Choice {
 
 /// The backends to initialize on Windows (the table in the module's documentation).
 ///
-/// An explicit `backend_override` (`WGPU_BACKEND`) always wins. Otherwise DirectX 12 alone, as long
+/// An explicit `backend_override` (`WGPU_BACKEND`) always wins; an empty one is no choice. Otherwise DirectX 12 alone, as long
 /// as `dx12_graphics` and `dx12_adapters` (what [`probe_dx12`] found) has a hardware GPU with
 /// eframe's limits. With WARP alone, OpenGL is added and DirectX 12 stays as the last resort of a
 /// machine with no OpenGL driver either (a virtual machine): with a power preference (eframe's
@@ -109,7 +111,7 @@ pub struct Choice {
 /// With no adapter, or only GPUs short of the limits, OpenGL alone, so a DirectX 12 GPU that would
 /// fail device creation isn't picked over the OpenGL one. Never Vulkan unless asked.
 pub fn choose_backends(backend_override: Option<Backends>, dx12_adapters: &[Dx12Adapter], dx12_graphics: bool) -> Backends {
-    if let Some(backends) = backend_override {
+    if let Some(backends) = env::given(backend_override) {
         return backends;
     }
     if !dx12_graphics {
@@ -130,7 +132,7 @@ pub fn choose_backends(backend_override: Option<Backends>, dx12_adapters: &[Dx12
 /// OpenGL it did not try. `None` when `WGPU_BACKEND` chose (the user asked for exactly those) or
 /// both were tried. Never Vulkan. Only for an app that retries `eframe::run_native` itself.
 pub fn fallback_backends(backend_override: Option<Backends>, first: Backends) -> Option<Backends> {
-    if backend_override.is_some() {
+    if env::given(backend_override).is_some() {
         return None;
     }
     let rest = (Backends::DX12 | Backends::GL).difference(first);
@@ -142,11 +144,12 @@ pub fn fallback_backends(backend_override: Option<Backends>, first: Backends) ->
 /// without `WGPU_BACKEND`, this first probes DirectX 12 ([`probe_dx12`]). `None` off Windows, or
 /// when `options` brings an instance of its own.
 pub fn configure(options: &mut NativeOptions) -> Option<Choice> {
-    configure_for(options, Platform::CURRENT, Backends::from_env(), Dx12Compiler::from_env(), probe_dx12)
+    configure_for(options, Platform::CURRENT, env::backends_from_env(), Dx12Compiler::from_env(), probe_dx12)
 }
 
 /// [`configure`] with the platform, the environment's choices and the probe passed in. Off Windows
-/// nothing changes. On Windows the instance gets `compiler_override`, else FXC, and then the
+/// nothing changes, except that a set with no backend of this build (a `WGPU_BACKEND` nobody knows)
+/// becomes eframe's default. On Windows the instance gets `compiler_override`, else FXC, and then the
 /// backends of [`choose_backends`]; `probe` runs at most once, only when it decides (no
 /// `backend_override`, `dx12_graphics`), and sees `options` with the compiler already set, as the
 /// real probe must. A setup the app supplies itself (`WgpuSetup::Existing`) is left alone.
@@ -157,10 +160,17 @@ pub fn configure_for(
     compiler_override: Option<Dx12Compiler>,
     probe: impl FnOnce(&NativeOptions) -> Vec<Dx12Adapter>,
 ) -> Option<Choice> {
-    let Platform::Windows { dx12_graphics } = platform else {
+    let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup else {
         return None;
     };
-    let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup else {
+    let backend_override = env::given(backend_override);
+    let Platform::Windows { dx12_graphics } = platform else {
+        let backends = &mut create.instance_descriptor.backends;
+        // eframe's default reads `WGPU_BACKEND` itself: undo only what a bad value did to it.
+        if (*backends & Instance::enabled_backend_features()).is_empty() {
+            log::warn!("graphics: no backend of this build in {backends:?}; using eframe's default");
+            *backends = Backends::PRIMARY | Backends::GL;
+        }
         return None;
     };
     // First, so the probe's instance doesn't load a stray `dxcompiler.dll` either.
