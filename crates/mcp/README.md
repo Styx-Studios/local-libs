@@ -326,6 +326,37 @@ first_answer)` (or `Remote::connect_authenticated_within`). It fails with `Timed
 long; later reconnections still have 30 s, and without `--connect` the first answer still has
 1.5 s.
 
+### Giving up a call
+
+`Remote::call` waits for the app: up to 90 s without a byte of the reply. A server that hears
+`notifications/cancelled` (or its transport closing) while a call runs uses `call_cancellable`,
+which asks on the same thread, about every 100 ms, whether to go on; no thread of the app's own is
+needed around the bridge:
+
+```rust
+use craft_mcp::remote::CallError;
+
+match app.call_cancellable(method, params, || token.is_cancelled()) {
+    Ok(result) => Ok(result),
+    // In the queue, or never connected, or refused: the app ran nothing of it, and never will.
+    Err(CallError::NothingRan { given_up, why }) => Err(why),
+    // Sent, and given up (`given_up`) or cut by a failure: it may have run, or may still.
+    Err(CallError::MayHaveRun { given_up, why }) => Err(why),
+    // The app ran it and answered with an error.
+    Err(CallError::Answered(why)) => Err(why),
+}
+```
+
+An app that only passes the message on needs no `match`: `.map_err(|e| e.to_string())` says the
+same as `call` ("nothing was sent", "operation may have completed; inspect state before
+retrying").
+
+- Giving up does not stop the app: it only ends the wait. The app still answers, and the next call
+  first waits for that reply and drops it. That wait is the queue: a call given up there was never
+  sent. So calls keep their order and none gets the reply of another.
+- The bridge never sends a call twice, whatever happened to it.
+- A connection attempt (800 ms for each address) is the only wait that is not interrupted.
+
 **Tests of an app** never read the user's real profile, variable or port 7979. These read them:
 `reach_app` (profile, variable, 7979), `reach_app_with_variable` and `reach_app_within` (profile,
 7979),

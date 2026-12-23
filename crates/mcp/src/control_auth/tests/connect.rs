@@ -12,7 +12,7 @@ use super::super::connect::{Dial, authenticate_first, authenticated_connection, 
 use super::super::{AuthLimits, ConnectError, TokenSource, connect_first, loopback_candidates};
 use super::gate::serve_on;
 use super::test_token;
-use crate::remote::Remote;
+use crate::remote::{Patience, Remote};
 
 fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
@@ -124,7 +124,7 @@ fn a_refused_token_on_the_first_address_never_reaches_the_second() {
     });
     let dial = Dial { connect_timeout: Duration::from_secs(1), handshake_timeout: Duration::from_secs(5), reply_timeout: Duration::from_secs(5) };
 
-    let e = authenticated_connection("two", addrs, &test_token(), dial).unwrap_err();
+    let e = authenticated_connection("two", addrs, &test_token(), dial, &mut Patience::endless()).unwrap_err();
 
     assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
     assert_eq!(second.accept().map(|_| ()).unwrap_err().kind(), ErrorKind::WouldBlock, "the second address got a connection");
