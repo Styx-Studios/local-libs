@@ -21,6 +21,11 @@ pub(super) fn backends_from_env() -> Option<Backends> {
     chosen
 }
 
+/// Whether `WGPU_BACKEND` is set, to anything.
+pub(super) fn is_set() -> bool {
+    std::env::var_os(VARIABLE).is_some()
+}
+
 /// The backends of `enabled` that `value` (a comma-separated list) names, whatever else it says.
 /// `None` when that leaves nothing: wgpu reads such a value as an empty set, and an instance made
 /// from an empty set opens no window.

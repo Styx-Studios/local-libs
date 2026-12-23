@@ -1,0 +1,86 @@
+//! A small file with what one start of the app did about graphics, for an app with no logger: a
+//! driver that takes the process down leaves the last line written.
+
+use super::{
+    Basis, Choice,
+    notice::{names, shortened},
+};
+use eframe::wgpu::{AdapterInfo, Dx12Compiler};
+use std::{
+    cell::Cell,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+/// The record of this start. Without a path, or once a write fails, it writes nothing: it never
+/// stops the app from opening.
+#[derive(Debug)]
+pub(super) struct Record {
+    path: Option<PathBuf>,
+    lost: Cell<bool>,
+}
+
+impl Record {
+    /// Starts the file at `path` over, the folder too if it isn't there yet.
+    pub fn start(path: Option<PathBuf>, app_name: &str) -> Self {
+        let record = Self { path, lost: Cell::new(false) };
+        record.write(|path| {
+            if let Some(folder) = path.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            fs::write(path, format!("Graphics of {app_name} ({} {})\n", std::env::consts::OS, std::env::consts::ARCH))
+        });
+        record
+    }
+
+    /// Adds a line. It is in the file when this returns.
+    pub fn line(&self, text: &str) {
+        // Opened and closed each time: a second copy of the app may start the file over meanwhile.
+        self.write(|path| writeln!(OpenOptions::new().append(true).open(path)?, "{}", shortened(text, 1000)));
+    }
+
+    fn write(&self, write: impl FnOnce(&Path) -> io::Result<()>) {
+        if let Some(path) = self.path()
+            && let Err(why) = write(path)
+        {
+            log::warn!("graphics: this start has no record: {why}");
+            self.lost.set(true);
+        }
+    }
+
+    /// Where the record is, if it is anywhere.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref().filter(|_| !self.lost.get())
+    }
+}
+
+/// `info` in one line: the name, the backend, the kind and the driver of the card, nothing else.
+pub(super) fn adapter(info: &AdapterInfo) -> String {
+    let driver = [&info.driver, &info.driver_info].map(|part| part.trim()).into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    let driver = if driver.is_empty() { driver } else { format!(", driver {driver}") };
+    format!("{} ({}, {:?}{driver})", info.name, names(info.backend.into()), info.device_type)
+}
+
+/// The backends chosen, and from what.
+pub(super) fn chosen(choice: Option<&Choice>) -> String {
+    let Some(Choice { backends, basis }) = choice else {
+        return "eframe's default".into();
+    };
+    let from = match basis {
+        Basis::Override => "WGPU_BACKEND chose",
+        Basis::NoDx12Graphics => "32-bit build",
+        Basis::Probed(found) if found.is_empty() => "DirectX 12 listed no adapter, not even WARP",
+        Basis::Probed(_) => "from what DirectX 12 has here",
+    };
+    format!("{} ({from})", names(*backends))
+}
+
+/// The DirectX 12 shader compiler, without the path `WGPU_DX12_COMPILER` may have.
+pub(super) fn compiler(compiler: &Dx12Compiler) -> &'static str {
+    match compiler {
+        Dx12Compiler::Fxc => "FXC",
+        Dx12Compiler::Auto => "automatic",
+        _ => "DXC",
+    }
+}
