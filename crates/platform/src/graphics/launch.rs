@@ -68,6 +68,9 @@ impl Launch {
     /// person's: an error of the app itself leaves only its kind. Without a path nothing is written,
     /// and a file that can't be written changes nothing else.
     ///
+    /// Every opening writes the same file: in an app that can be open more than once, the next copy to
+    /// open replaces the record a message box may still be pointing at.
+    ///
     /// An app that still moves a settings folder from an old name gives no path while the old folder
     /// waits: making the new one would leave the old with nowhere to go.
     pub fn record_in(mut self, path: impl Into<Option<PathBuf>>) -> Self {
