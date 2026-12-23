@@ -1,0 +1,230 @@
+//! The second start: when it happens, with what, and what survives into it. eframe is a script
+//! here: no window opens.
+
+use super::{
+    launch::{Attempt, Failure, start},
+    *,
+};
+use eframe::{
+    AppCreator, CreationContext, Error, Frame,
+    egui::{self, ViewportBuilder},
+    egui_wgpu::WgpuError,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+struct Blank;
+
+impl eframe::App for Blank {
+    fn ui(&mut self, _: &mut egui::Ui, _: &mut Frame) {}
+}
+
+/// What eframe does with one start.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// No adapter, device or surface: the app is never created.
+    NoGraphics,
+    /// An error of the window system, before the app.
+    NoWindowSystem,
+    /// The app is created, and the window closes normally.
+    Runs,
+    /// The app is created, and a graphics error ends it.
+    DiesLater,
+    /// The app is asked for, and refuses.
+    Refused,
+}
+
+fn graphics_error(text: &str) -> Error {
+    Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError(text.into()))
+}
+
+const GPU: Dx12Adapter = Dx12Adapter { device_type: DeviceType::IntegratedGpu, meets_limits: true };
+const WARP: Dx12Adapter = Dx12Adapter { device_type: DeviceType::Cpu, meets_limits: true };
+const WINDOWS: Platform = Platform::Windows { dx12_graphics: true };
+
+struct Run {
+    result: eframe::Result,
+    failure: Option<Failure>,
+    /// The backends of each start.
+    starts: Vec<Backends>,
+    /// How many times the app's creator ran.
+    created: usize,
+}
+
+fn backends_of(options: &NativeOptions) -> Backends {
+    match &options.wgpu_options.wgpu_setup {
+        WgpuSetup::CreateNew(create) => create.instance_descriptor.backends,
+        WgpuSetup::Existing(_) => Backends::empty(),
+    }
+}
+
+/// Starts an app on `platform` with `WGPU_BACKEND` as `asked` and what the probe `found`; eframe
+/// follows `script`, and a start past its end fails the test.
+fn launch(platform: Platform, asked: Option<Backends>, found: &[Dx12Adapter], script: &[Step]) -> Run {
+    let created = Rc::new(Cell::new(0));
+    let count = Rc::clone(&created);
+    let refuses = script.iter().any(|step| matches!(step, Step::Refused));
+    let creator: AppCreator<'_> = Box::new(move |_| {
+        count.set(count.get() + 1);
+        if refuses { Err("the app's own reason".into()) } else { Ok(Box::new(Blank)) }
+    });
+    let mut starts = Vec::new();
+    let (result, failure) = start(
+        "Test App",
+        NativeOptions::default(),
+        creator,
+        |options| configure_for(options, platform, asked, None, |_| found.to_vec()),
+        |name, options, creator| {
+            assert_eq!(name, "Test App");
+            let step = *script.get(starts.len()).unwrap_or_else(|| panic!("start {} was not expected", starts.len() + 1));
+            starts.push(backends_of(&options));
+            let create = |creator: AppCreator<'_>| creator(&CreationContext::_new_kittest(egui::Context::default())).map(drop);
+            match step {
+                Step::NoGraphics => Err(graphics_error(&format!("no luck {}", starts.len()))),
+                Step::NoWindowSystem => Err(Error::UnsupportedConfiguration("no window system".into())),
+                Step::Runs => create(creator).map_err(Error::AppCreation),
+                Step::Refused => create(creator).map_err(Error::AppCreation),
+                Step::DiesLater => {
+                    create(creator).map_err(Error::AppCreation)?;
+                    Err(graphics_error("lost while running"))
+                }
+            }
+        },
+    );
+    Run { result, failure, starts, created: created.get() }
+}
+
+#[test]
+fn a_start_that_works_is_the_only_one() {
+    let run = launch(WINDOWS, None, &[GPU], &[Step::Runs]);
+    assert!(run.result.is_ok());
+    assert_eq!((run.starts, run.created, run.failure), (vec![Backends::DX12], 1, None));
+}
+
+#[test]
+fn a_graphics_error_before_the_app_starts_once_more_with_the_other_backend() {
+    for (found, first, second) in [(&[GPU][..], Backends::DX12, Backends::GL), (&[], Backends::GL, Backends::DX12)] {
+        let run = launch(WINDOWS, None, found, &[Step::NoGraphics, Step::Runs]);
+        assert!(run.result.is_ok(), "{found:?}: {:?}", run.result);
+        assert_eq!((run.starts, run.created, run.failure), (vec![first, second], 1, None), "{found:?}");
+    }
+}
+
+#[test]
+fn two_failures_say_what_each_start_tried() {
+    let run = launch(WINDOWS, None, &[GPU], &[Step::NoGraphics, Step::NoGraphics]);
+    assert!(run.result.is_err_and(|e| e.to_string().contains("no luck 2")), "the last error is the one returned");
+    assert_eq!((run.starts, run.created), (vec![Backends::DX12, Backends::GL], 0));
+    let attempts = vec![
+        Attempt { backends: Backends::DX12, error: "Adapter selection failed: no luck 1".into() },
+        Attempt { backends: Backends::GL, error: "Adapter selection failed: no luck 2".into() },
+    ];
+    assert_eq!(run.failure, Some(Failure { attempts, chosen_by_user: false }));
+}
+
+#[test]
+fn nothing_is_tried_again_when_there_is_nothing_else_to_try() {
+    let x86 = Platform::Windows { dx12_graphics: false };
+    for (platform, asked, found, first, chosen_by_user) in [
+        // The user asked for exactly that.
+        (WINDOWS, Some(Backends::GL), &[GPU][..], Backends::GL, true),
+        (WINDOWS, Some(Backends::DX12), &[GPU], Backends::DX12, true),
+        // Both were in the first start.
+        (WINDOWS, None, &[WARP], Backends::DX12 | Backends::GL, false),
+        // DirectX 12 fails in every 32-bit build.
+        (x86, None, &[GPU], Backends::GL, false),
+    ] {
+        let run = launch(platform, asked, found, &[Step::NoGraphics]);
+        assert_eq!((run.starts, run.created), (vec![first], 0), "{platform:?} {asked:?} {found:?}");
+        assert!(matches!(run.result, Err(Error::Wgpu(_))));
+        let failure = run.failure.expect("no window, for want of graphics");
+        assert_eq!((failure.attempts.len(), failure.chosen_by_user), (1, chosen_by_user), "{platform:?} {asked:?} {found:?}");
+    }
+}
+
+#[test]
+fn off_windows_there_is_one_start_and_its_backends_are_the_ones_of_this_build() {
+    let run = launch(Platform::Other, None, &[], &[Step::NoGraphics]);
+    assert_eq!((run.starts.len(), run.created), (1, 0));
+    let failure = run.failure.expect("no window, for want of graphics");
+    let tried = failure.attempts[0].backends;
+    assert!(!tried.is_empty() && eframe::wgpu::Instance::enabled_backend_features().contains(tried), "{tried:?}");
+}
+
+#[test]
+fn an_error_that_is_not_about_graphics_is_returned_as_it_is() {
+    let run = launch(WINDOWS, None, &[GPU], &[Step::NoWindowSystem]);
+    assert!(matches!(run.result, Err(Error::UnsupportedConfiguration(_))));
+    assert_eq!((run.starts.len(), run.created, run.failure), (1, 0, None));
+    let run = launch(WINDOWS, None, &[GPU], &[Step::NoGraphics, Step::NoWindowSystem]);
+    assert!(matches!(run.result, Err(Error::UnsupportedConfiguration(_))));
+    assert_eq!((run.starts.len(), run.created, run.failure), (2, 0, None));
+}
+
+#[test]
+fn nothing_starts_again_once_the_app_was_created() {
+    let run = launch(WINDOWS, None, &[GPU], &[Step::DiesLater]);
+    assert!(run.result.is_err_and(|e| e.to_string().contains("lost while running")));
+    assert_eq!((run.starts.len(), run.created, run.failure), (1, 1, None));
+    let run = launch(WINDOWS, None, &[GPU], &[Step::NoGraphics, Step::DiesLater]);
+    assert!(run.result.is_err_and(|e| e.to_string().contains("lost while running")));
+    assert_eq!((run.starts.len(), run.created, run.failure), (2, 1, None));
+    let run = launch(WINDOWS, None, &[GPU], &[Step::Refused]);
+    assert!(run.result.is_err_and(|e| e.to_string().contains("the app's own reason")));
+    assert_eq!((run.starts.len(), run.created, run.failure), (1, 1, None));
+}
+
+/// `NativeOptions::clone` leaves both hooks behind. The window's must reach the second start; the
+/// event loop's is spent on the loop eframe builds once and keeps.
+#[test]
+fn the_window_hook_reaches_the_second_start_and_runs_once() {
+    let (window_hook_ran, loop_hook_seen) = (Rc::new(Cell::new(0)), RefCell::new(Vec::new()));
+    let ran = Rc::clone(&window_hook_ran);
+    let options = NativeOptions {
+        viewport: ViewportBuilder::default().with_title("Hooked").with_app_id("com.example.hooked"),
+        window_builder: Some(Box::new(move |viewport| {
+            ran.set(ran.get() + 1);
+            viewport.with_min_inner_size([321.0, 123.0])
+        })),
+        event_loop_builder: Some(Box::new(|_| {})),
+        persist_window: false,
+        ..Default::default()
+    };
+    let mut windows = Vec::new();
+    let (result, _) = start(
+        "Test App",
+        options,
+        Box::new(|_| Ok(Box::new(Blank))),
+        |options| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
+        |_, mut options, _| {
+            loop_hook_seen.borrow_mut().push(options.event_loop_builder.is_some());
+            assert!(!options.persist_window, "the other options are kept");
+            let hook = options.window_builder.take().expect("the window hook is lost");
+            windows.push(hook(options.viewport));
+            if windows.len() == 1 { Err(graphics_error("first")) } else { Ok(()) }
+        },
+    );
+    assert!(result.is_ok());
+    let expected = ViewportBuilder::default().with_title("Hooked").with_app_id("com.example.hooked").with_min_inner_size([321.0, 123.0]);
+    assert_eq!(windows, vec![expected.clone(), expected]);
+    assert_eq!(window_hook_ran.get(), 1, "an FnOnce hook runs once");
+    assert_eq!(*loop_hook_seen.borrow(), [true, false]);
+}
+
+#[test]
+fn an_app_without_a_window_hook_gets_none() {
+    let mut seen = Vec::new();
+    let (_, _) = start(
+        "Test App",
+        NativeOptions::default(),
+        Box::new(|_| Ok(Box::new(Blank))),
+        |options| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
+        |_, options, _| {
+            seen.push(options.window_builder.is_some());
+            Err(graphics_error("always"))
+        },
+    );
+    assert_eq!(seen, [false, false]);
+}
