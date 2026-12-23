@@ -62,9 +62,7 @@ fn no_dx12_adapter_uses_opengl() {
 
 #[test]
 fn warp_alone_adds_opengl_and_keeps_dx12_as_last_resort() {
-    // With a power preference (eframe's default is `HighPerformance`) wgpu picks any GPU over WARP,
-    // so DirectX 12 is only picked when OpenGL has nothing. `WGPU_POWER_PREF=none` takes the first
-    // adapter listed, and DirectX 12 is listed before OpenGL: WARP then.
+    // The window's order of adapters (`order.rs`) puts any OpenGL GPU before WARP.
     assert_eq!(choose_backends(None, &[WARP], true), Backends::DX12 | Backends::GL);
 }
 
@@ -76,10 +74,18 @@ fn a_usable_hardware_adapter_keeps_dx12_alone() {
 }
 
 #[test]
-fn a_gpu_that_cannot_create_the_device_uses_opengl_alone() {
-    // DX12 | GL would let wgpu pick that GPU over the OpenGL one, and the device would fail.
-    assert_eq!(choose_backends(None, &[WEAK_GPU, WARP], true), Backends::GL);
+fn a_gpu_that_cannot_create_the_device_uses_opengl_and_keeps_warp() {
+    // The window's order of adapters skips that GPU (`order.rs`); without WARP, DirectX 12 has
+    // nothing to offer.
+    assert_eq!(choose_backends(None, &[WEAK_GPU, WARP], true), Backends::DX12 | Backends::GL);
     assert_eq!(choose_backends(None, &[WEAK_GPU], true), Backends::GL);
+}
+
+#[test]
+fn a_machine_with_warp_never_depends_on_opengl_alone() {
+    for adapters in PROBES.into_iter().filter(|found| found.iter().any(|a| a.device_type == DeviceType::Cpu)) {
+        assert!(choose_backends(None, adapters, true).contains(Backends::DX12), "{adapters:?}");
+    }
 }
 
 #[test]

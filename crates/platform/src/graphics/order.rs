@@ -1,0 +1,76 @@
+//! Which adapter of the window's instance draws, when the instance has more than one.
+//!
+//! wgpu orders by device type and never looks at the limits: a DirectX 12 GPU too weak for eframe's
+//! device would win over the OpenGL driver of the same card, and the window would not open.
+
+use super::probe::meets_limits;
+use eframe::{
+    egui_wgpu::WgpuSetupCreateNew,
+    wgpu::{Adapter, AdapterInfo, Backend, DeviceType, PowerPreference, Surface},
+};
+use std::sync::Arc;
+
+/// What the order looks at in an adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub backend: Backend,
+    pub device_type: DeviceType,
+    /// Every frame is drawn on the processor.
+    pub software: bool,
+    /// Whether it can create the device eframe will ask for.
+    pub meets_limits: bool,
+}
+
+impl Candidate {
+    pub fn new(info: &AdapterInfo, meets_limits: bool) -> Self {
+        // OpenGL tells no device type, so wgpu guesses it from the name: WARP behind Microsoft's
+        // OpenGL-on-DirectX 12 layer comes out as `Other`.
+        let software = info.device_type == DeviceType::Cpu || info.name.to_lowercase().contains("microsoft basic render");
+        Self { backend: info.backend, device_type: info.device_type, software, meets_limits }
+    }
+
+    /// The lower goes first; `None` can't draw the window. DirectX 12 on a GPU, OpenGL on a GPU,
+    /// WARP, and then whatever else an app put in the instance. `preference` only decides between
+    /// two GPUs of the same kind, in wgpu's own order.
+    pub fn rank(&self, preference: PowerPreference) -> Option<(u8, u8)> {
+        if !self.meets_limits {
+            return None;
+        }
+        let kind = match (self.backend, self.software) {
+            (Backend::Dx12, false) => 0,
+            (Backend::Gl, false) => 1,
+            (Backend::Dx12, true) => 2,
+            _ => 3,
+        };
+        let device = match (preference, self.device_type) {
+            (PowerPreference::None, _) => 0,
+            (PowerPreference::HighPerformance, DeviceType::DiscreteGpu) | (PowerPreference::LowPower, DeviceType::IntegratedGpu) => 1,
+            (PowerPreference::HighPerformance, DeviceType::IntegratedGpu) | (PowerPreference::LowPower, DeviceType::DiscreteGpu) => 2,
+            (_, DeviceType::Other) => 3,
+            (_, DeviceType::VirtualGpu) => 4,
+            (_, DeviceType::Cpu) => 5,
+        };
+        Some((kind, device))
+    }
+}
+
+/// The first of `adapters` in the order of [`Candidate::rank`]; the one listed first on a tie.
+pub(super) fn first<T>(adapters: impl IntoIterator<Item = (T, Candidate)>, preference: PowerPreference) -> Option<T> {
+    adapters.into_iter().filter_map(|(adapter, c)| Some((c.rank(preference)?, adapter))).min_by_key(|(rank, _)| *rank).map(|(_, adapter)| adapter)
+}
+
+/// Makes eframe pick the window's adapter in this order. An app's own selector stays. The power
+/// preference and the device descriptor are the ones `create` has now.
+pub(super) fn install(create: &mut WgpuSetupCreateNew) {
+    if create.native_adapter_selector.is_some() {
+        return;
+    }
+    let (descriptor, preference) = (Arc::clone(&create.device_descriptor), create.power_preference);
+    create.native_adapter_selector = Some(Arc::new(move |adapters: &[Adapter], surface: Option<&Surface<'_>>| {
+        let candidates = adapters.iter().filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface))).map(|adapter| {
+            let meets = meets_limits(&descriptor(adapter).required_limits, &adapter.limits());
+            (adapter, Candidate::new(&adapter.get_info(), meets))
+        });
+        first(candidates, preference).cloned().ok_or_else(|| format!("none of the {} adapters found can draw the window", adapters.len()))
+    }));
+}
