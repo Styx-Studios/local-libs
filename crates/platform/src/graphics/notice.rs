@@ -65,11 +65,11 @@ pub(super) enum Place {
     Stderr,
 }
 
-/// A message box only on Windows, and only when a person started the app from the desktop: with a
-/// terminal under stderr the text is read there, and a box would leave the program that drives the
-/// app (`automated`) waiting for a click.
-pub(super) fn place(windows: bool, stderr_is_terminal: bool, automated: bool) -> Place {
-    if windows && !stderr_is_terminal && !automated { Place::MessageBox } else { Place::Stderr }
+/// A message box only on Windows, and only when stderr would tell nobody (`stderr_is_lost`): whoever
+/// reads it, a person or a script that keeps it in a file, finds the text there, and a box would
+/// leave the script waiting for a click. So would it the program that drives the app (`automated`).
+pub(super) fn place(windows: bool, stderr_is_lost: bool, automated: bool) -> Place {
+    if windows && stderr_is_lost && !automated { Place::MessageBox } else { Place::Stderr }
 }
 
 /// The whole message, title apart, in a build that has `enabled`.
