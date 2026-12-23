@@ -313,7 +313,8 @@ pub(super) struct Second {
 /// first start failed on, if it got as far as picking one.
 ///
 /// - After DirectX 12 alone, OpenGL, with whatever DirectX 12 has besides `picked`: another GPU, WARP.
-///   When nothing was picked, no adapter of DirectX 12 draws on the window. An app with an adapter
+///   When nothing was picked, no adapter of DirectX 12 draws on the window, and when WARP was, no other
+///   one does: only OpenGL is left. An app with an adapter
 ///   selector of its own (`app_selects`) could pick the same one again, so there it is OpenGL alone.
 /// - After OpenGL alone, DirectX 12.
 /// - After both, DirectX 12 alone: OpenGL's GPU went before WARP, and an adapter that is listed can
@@ -325,7 +326,7 @@ pub(super) fn second_start(choice: &Choice, app_selects: bool, picked: Option<&A
     let gl_alone = Some(Second { backends: Backends::GL, without: None });
     match (choice.backends, picked) {
         (Backends::DX12, None) => gl_alone,
-        (Backends::DX12, Some(_)) if app_selects => gl_alone,
+        (Backends::DX12, Some(picked)) if app_selects || order::is_warp(picked) => gl_alone,
         (Backends::DX12, Some(picked)) => {
             let draws = found.iter().filter(|adapter| adapter.meets_limits || adapter.device_type == DeviceType::Cpu);
             if draws.count() > 1 { Some(Second { backends: Backends::DX12 | Backends::GL, without: Some(picked.clone()) }) } else { gl_alone }
