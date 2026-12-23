@@ -249,10 +249,11 @@ pub(super) fn start<'app>(
     // before leaves it for the next.
     let waiting = Rc::new(RefCell::new(Some(creator)));
     let mut attempts = Vec::new();
+    let mut left_out = None;
     loop {
         let backends = instance_backends(&options, enabled);
         let number = attempts.len() + 1;
-        record.line(&format!("Start {number}: {}", notice::names(backends)));
+        record.line(&record::start(number, backends, left_out.as_ref()));
         let (creator, opened) = (Rc::clone(&waiting), Rc::clone(record));
         let result = open(
             app_name,
@@ -281,9 +282,10 @@ pub(super) fn start<'app>(
             return (result, Some(Failure { attempts, chosen_by_user }));
         };
         set_backends(&mut again, backends);
-        if let (Some(failed), WgpuSetup::CreateNew(create)) = (without, &mut again.wgpu_options.wgpu_setup) {
-            order::leave_out(create, failed);
+        if let (Some(failed), WgpuSetup::CreateNew(create)) = (&without, &mut again.wgpu_options.wgpu_setup) {
+            order::leave_out(create, failed.clone());
         }
+        left_out = without;
         options = again;
         log::warn!("graphics: starting again with {:?}", instance_backends(&options, enabled));
     }

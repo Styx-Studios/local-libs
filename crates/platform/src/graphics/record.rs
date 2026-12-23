@@ -56,6 +56,12 @@ impl Record {
     }
 }
 
+/// The start `number`, on `backends`; `without` is the adapter of theirs that it passes over.
+pub(super) fn start(number: usize, backends: Backends, without: Option<&AdapterInfo>) -> String {
+    let without = without.map(|info| format!(", without {}", adapter(info))).unwrap_or_default();
+    format!("Start {number}: {}{without}", names(backends))
+}
+
 /// `info` in one line: the name, the backend, the kind and the driver of the card, nothing else.
 pub(super) fn adapter(info: &AdapterInfo) -> String {
     let driver = [&info.driver, &info.driver_info].map(|part| part.trim()).into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");

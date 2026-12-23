@@ -3,7 +3,8 @@
 use super::{
     launch::{Configured, Launch, configure_asked, configured},
     launch_tests::{LINUX_BUILD, WINDOWS_BUILD},
-    record::{Record, adapter, chosen, compiler},
+    order_tests::info,
+    record::{Record, adapter, chosen, compiler, start},
     *,
 };
 use eframe::{
@@ -171,6 +172,14 @@ fn an_adapter_is_its_name_kind_and_driver() {
     assert_eq!(adapter(&info), "Intel(R) UHD Graphics 630 (DirectX 12, IntegratedGpu, driver 31.0.101.2140)");
     let info = AdapterInfo { name: "Some GPU".into(), ..AdapterInfo::new(DeviceType::Other, Backend::Gl) };
     assert_eq!(adapter(&info), "Some GPU (OpenGL, Other)");
+}
+
+#[test]
+fn a_start_says_which_adapter_it_passes_over() {
+    let failed = AdapterInfo { driver: "31.0".into(), ..info("Some GPU", 1, 2, DeviceType::DiscreteGpu) };
+    let both = Backends::DX12 | Backends::GL;
+    assert_eq!(start(2, both, Some(&failed)), "Start 2: DirectX 12, OpenGL, without Some GPU (DirectX 12, DiscreteGpu, driver 31.0)");
+    assert_eq!(start(1, both, None), "Start 1: DirectX 12, OpenGL");
 }
 
 #[test]
