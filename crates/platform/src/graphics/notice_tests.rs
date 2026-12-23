@@ -65,6 +65,8 @@ Updating the video driver, from the maker of the graphics card or through Window
 #[test]
 fn a_choice_of_the_user_is_what_the_message_tells_them_to_undo() {
     let message = body(&FailureText::default(), "Local App", WINDOWS_BUILD, &failure(&[(Backends::GL, "no adapter")], true), None);
+    assert!(message.starts_with("Local App did not open: the chosen graphics could not draw its window.\n"), "{message}");
+    assert!(!message.contains("none of the graphics drivers"), "the others were not tried: {message}");
     assert!(message.contains("Remove it and open Local App again"), "{message}");
     assert!(!message.contains("To choose the graphics by hand"), "{message}");
     assert!(!message.contains("this file"), "no record, no path: {message}");
@@ -75,8 +77,10 @@ fn an_apps_own_text_replaces_every_line() {
     let own = FailureText {
         title: "O {app} não abriu".into(),
         summary: "resumo do {app}".into(),
+        summary_chosen: "resumo da escolha".into(),
         tried: "tentativas".into(),
         driver: "driver".into(),
+        driver_elsewhere: "sistema".into(),
         by_hand: "à mão: {backends}".into(),
         chosen: "escolhido".into(),
         record: "registro".into(),
@@ -87,7 +91,9 @@ fn an_apps_own_text_replaces_every_line() {
     assert_eq!(message, format!("resumo do Local Keys\n\ntentativas\n- DirectX 12: erro\n\ndriver\n\nà mão: {by_hand}\n\nregistro\narquivo.log"));
     assert_eq!(filled(&own.title, "Local Keys", WINDOWS_BUILD), "O Local Keys não abriu");
     let chosen = body(&own, "Local Keys", WINDOWS_BUILD, &failure(&[(Backends::DX12, "erro")], true), None);
-    assert!(chosen.ends_with("\n\nescolhido"), "{chosen}");
+    assert_eq!(chosen, "resumo da escolha\n\ntentativas\n- DirectX 12: erro\n\ndriver\n\nescolhido");
+    let linux = body(&own, "Local Keys", LINUX_BUILD, &failure(&[(LINUX_BUILD, "erro")], false), None);
+    assert_eq!(linux, "resumo do Local Keys\n\ntentativas\n- Vulkan, OpenGL: erro\n\nsistema\n\nà mão: vulkan, gl");
 }
 
 #[test]
@@ -105,7 +111,7 @@ fn backends_have_the_names_people_know() {
     assert_eq!(names(Backends::DX12 | Backends::GL), "DirectX 12, OpenGL");
     assert_eq!(names(Backends::VULKAN | Backends::GL), "Vulkan, OpenGL");
     assert_eq!(names(Backends::METAL), "Metal");
-    assert_eq!(names(Backends::empty()), "default", "an app that brings its own instance");
+    assert_eq!(names(Backends::empty()), "the app's own instance");
 }
 
 #[test]
@@ -119,21 +125,44 @@ fn the_values_offered_by_hand_are_ones_the_build_takes() {
 }
 
 #[test]
-fn no_system_gets_a_message_with_a_blank_in_it() {
-    let enabled = eframe::wgpu::Instance::enabled_backend_features();
-    for enabled in [WINDOWS_BUILD, LINUX_BUILD, MAC_BUILD, enabled] {
-        assert!(!filled("{backends}", "", enabled).is_empty(), "{enabled:?}: nothing to choose by hand");
-        for tried in [enabled, Backends::empty()] {
-            let message = body(&FailureText::default(), "Local App", enabled, &failure(&[(tried, "no adapter")], false), None);
-            assert!(!message.contains("- -") && !message.contains("- :") && !message.contains("{"), "{message}");
+fn each_system_gets_the_way_out_that_it_has() {
+    let message = |enabled, tried, by_user| body(&FailureText::default(), "Local App", enabled, &failure(&[(tried, "no adapter")], by_user), None);
+    for (enabled, windows) in [(WINDOWS_BUILD, true), (LINUX_BUILD, false), (MAC_BUILD, false)] {
+        for by_user in [false, true] {
+            let message = message(enabled, enabled, by_user);
+            assert_eq!(message.contains("Windows"), windows, "{message}");
+            assert_eq!(message.contains("Updating the system usually solves this"), !windows, "{message}");
         }
     }
+    let by_hand = "To choose the graphics by hand";
+    assert!(message(WINDOWS_BUILD, Backends::DX12, false).contains(by_hand));
+    assert!(message(LINUX_BUILD, LINUX_BUILD, false).contains(by_hand));
+    let mac = message(MAC_BUILD, MAC_BUILD, false);
+    assert!(!mac.contains("WGPU_BACKEND"), "Metal is all there is, and it failed: {mac}");
+}
+
+#[test]
+fn an_apps_own_instance_is_not_a_choice_of_backends() {
+    for enabled in [WINDOWS_BUILD, LINUX_BUILD, MAC_BUILD] {
+        let message = body(&FailureText::default(), "Local App", enabled, &failure(&[(Backends::empty(), "no adapter")], false), None);
+        assert!(message.contains("\n\nWhat was tried:\n- no adapter\n\n"), "{message}");
+        assert!(!message.contains("WGPU_BACKEND") && !message.contains("default"), "{message}");
+    }
+}
+
+#[test]
+fn this_build_has_something_to_offer() {
+    let enabled = eframe::wgpu::Instance::enabled_backend_features();
+    assert!(!filled("{backends}", "", enabled).is_empty(), "{enabled:?}");
 }
 
 #[test]
 fn every_line_goes_through_the_apps_catalog() {
     let english = FailureText::default();
-    let FailureText { title, summary, tried, driver, by_hand, chosen, record } = english.clone().translated(|source| format!("[{source}]"));
-    let expected = [&english.title, &english.summary, &english.tried, &english.driver, &english.by_hand, &english.chosen, &english.record];
-    assert_eq!([title, summary, tried, driver, by_hand, chosen, record], expected.map(|source| format!("[{source}]")));
+    let FailureText { title, summary, summary_chosen, tried, driver, driver_elsewhere, by_hand, chosen, record } =
+        english.clone().translated(|source| format!("[{source}]"));
+    let translated = [title, summary, summary_chosen, tried, driver, driver_elsewhere, by_hand, chosen, record];
+    let FailureText { title, summary, summary_chosen, tried, driver, driver_elsewhere, by_hand, chosen, record } = english;
+    let sources = [title, summary, summary_chosen, tried, driver, driver_elsewhere, by_hand, chosen, record];
+    assert_eq!(translated, sources.map(|source| format!("[{source}]")));
 }

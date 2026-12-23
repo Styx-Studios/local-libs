@@ -163,7 +163,10 @@ fn configure_in_a_child() {
     let folder = Folder::new();
     let record = Record::start(Some(folder.file()), "child");
     let mut recorded = NativeOptions::default();
-    assert_eq!(configure_recorded(&mut recorded, &record), choice);
+    let configured = configure_recorded(&mut recorded, &record);
+    assert_eq!(configured.choice, choice);
+    let on_windows = if cfg!(windows) { matches!(case.as_str(), "backend" | "compiler") } else { case == "backend" };
+    assert_eq!(configured.chosen_by_user, on_windows, "{case}");
     assert_eq!(instance_of(&recorded).map(|(b, _)| b), instance_of(&options).map(|(b, _)| b));
     let written = std::fs::read_to_string(folder.file()).expect("the record");
     // The "compiler" case asks for DirectX 12, which only a Windows build has. What each value does on

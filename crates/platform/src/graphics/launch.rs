@@ -107,7 +107,7 @@ impl Launch {
         options: NativeOptions,
         creator: AppCreator<'app>,
         enabled: Backends,
-        configure: impl FnOnce(&mut NativeOptions, &Record) -> Option<Choice>,
+        configure: impl FnOnce(&mut NativeOptions, &Record) -> Configured,
         open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
         tell: impl FnOnce(&str, &str),
     ) -> (eframe::Result, bool) {
@@ -133,8 +133,32 @@ pub(super) fn exit_code(result: &eframe::Result, told: bool, stderr: &mut dyn Wr
     ExitCode::FAILURE
 }
 
+/// What the configuration left for the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Configured {
+    /// What [`configure`](super::configure) returns: nothing off Windows.
+    pub choice: Option<Choice>,
+    /// The instance has what `WGPU_BACKEND` asked for, on any system.
+    pub chosen_by_user: bool,
+}
+
+/// `configure_build`, and whether the backends `asked` of it (by `WGPU_BACKEND`) are the ones the
+/// window gets. Off Windows it is eframe's default that reads the variable, and an app may have
+/// put others in its place.
+pub(super) fn configured(
+    options: &mut NativeOptions,
+    platform: Platform,
+    enabled: Backends,
+    asked: Option<Backends>,
+    compiler: Option<Dx12Compiler>,
+    probe: impl FnOnce(&NativeOptions) -> Vec<Dx12Adapter>,
+) -> Configured {
+    let choice = configure_build(options, platform, enabled, asked, compiler, probe);
+    Configured { choice, chosen_by_user: asked == Some(instance_backends(options, enabled)) }
+}
+
 /// [`configure`](super::configure), with what it finds in the record.
-pub(super) fn configure_recorded(options: &mut NativeOptions, record: &Record) -> Option<Choice> {
+pub(super) fn configure_recorded(options: &mut NativeOptions, record: &Record) -> Configured {
     let enabled = Instance::enabled_backend_features();
     configure_asked(options, Platform::CURRENT, enabled, env::value().as_deref(), Dx12Compiler::from_env(), find_dx12, record)
 }
@@ -149,12 +173,12 @@ pub(super) fn configure_asked(
     compiler: Option<Dx12Compiler>,
     find: impl FnOnce(&NativeOptions) -> Vec<(AdapterInfo, Dx12Adapter)>,
     record: &Record,
-) -> Option<Choice> {
+) -> Configured {
     let asked = env::asked(value, enabled);
     if asked.is_none() && value.is_some() {
         record.line("WGPU_BACKEND names no backend this build has: ignored");
     }
-    configure_build(options, platform, enabled, asked, compiler, |options| {
+    configured(options, platform, enabled, asked, compiler, |options| {
         record.line("Looking for DirectX 12 adapters");
         let found = find(options).into_iter().map(|(info, found)| {
             let limits = if found.meets_limits { "has" } else { "does not have" };
@@ -188,20 +212,20 @@ pub(super) fn start<'app>(
     mut options: NativeOptions,
     creator: AppCreator<'app>,
     enabled: Backends,
-    configure: impl FnOnce(&mut NativeOptions) -> Option<Choice>,
+    configure: impl FnOnce(&mut NativeOptions) -> Configured,
     mut open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
     record: &Rc<Record>,
 ) -> (eframe::Result, Option<Failure>) {
-    let choice = configure(&mut options);
+    let configured = configure(&mut options);
     let shader_compiler = match &options.wgpu_options.wgpu_setup {
-        WgpuSetup::CreateNew(create) if choice.is_some() => {
+        WgpuSetup::CreateNew(create) if configured.choice.is_some() => {
             let compiler = record::compiler(&create.instance_descriptor.backend_options.dx12.shader_compiler);
             format!("; DirectX 12 shader compiler: {compiler}")
         }
         _ => String::new(),
     };
-    record.line(&format!("Backends: {}{shader_compiler}", record::chosen(choice.as_ref())));
-    let chosen_by_user = choice.as_ref().is_some_and(|choice| choice.basis == Basis::Override);
+    record.line(&format!("Backends: {}{shader_compiler}", record::chosen(&configured, instance_backends(&options, enabled))));
+    let Configured { choice, chosen_by_user } = configured;
     let mut second = choice.and_then(|choice| second_backends(&choice)).map(|backends| {
         let window_hook = options.window_builder.take().map(|hook| Rc::new(RefCell::new(Some(WindowHook::Waiting(hook)))));
         let mut again = options.clone();

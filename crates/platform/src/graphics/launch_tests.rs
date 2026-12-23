@@ -2,7 +2,7 @@
 //! here: no window opens.
 
 use super::{
-    launch::{Attempt, Failure, Launch, exit_code, start},
+    launch::{Attempt, Configured, Failure, Launch, configured, exit_code, start},
     record::Record,
     *,
 };
@@ -86,12 +86,17 @@ fn launch_build(platform: Platform, enabled: Backends, asked: Option<Backends>, 
         if refuses { Err("the app's own reason".into()) } else { Ok(Box::new(Blank)) }
     });
     let mut starts = Vec::new();
+    let mut options = NativeOptions::default();
+    if let (WgpuSetup::CreateNew(create), Some(asked)) = (&mut options.wgpu_options.wgpu_setup, asked) {
+        // `WGPU_BACKEND` is read by eframe's default too, and off Windows only there.
+        create.instance_descriptor.backends = asked;
+    }
     let (result, failure) = start(
         "Test App",
-        NativeOptions::default(),
+        options,
         creator,
         enabled,
-        |options| configure_build(options, platform, enabled, asked, None, |_| found.to_vec()),
+        |options| configured(options, platform, enabled, asked, None, |_| found.to_vec()),
         |name, options, creator| {
             assert_eq!(name, "Test App");
             let step = *script.get(starts.len()).unwrap_or_else(|| panic!("start {} was not expected", starts.len() + 1));
@@ -162,6 +167,7 @@ fn nothing_is_tried_again_when_there_is_nothing_else_to_try() {
         // The user asked for exactly that.
         (WINDOWS, Some(Backends::GL), &[GPU][..], Backends::GL, true),
         (WINDOWS, Some(Backends::DX12), &[GPU], Backends::DX12, true),
+        (Platform::Other, Some(Backends::GL), &[], Backends::GL, true),
         // DirectX 12 fails in every 32-bit build.
         (x86, None, &[GPU], Backends::GL, false),
     ] {
@@ -182,6 +188,49 @@ fn off_windows_there_is_one_start_and_its_backends_are_the_ones_of_that_build() 
         assert_eq!(failure.attempts.iter().map(|a| a.backends).collect::<Vec<_>>(), [enabled]);
         assert!(!failure.chosen_by_user);
     }
+}
+
+/// What the options are to `Launch` in an app that brings an instance of its own (which would take
+/// a real device here): nothing chosen, and no backends to see.
+#[test]
+fn an_apps_own_instance_is_tried_once() {
+    let mut starts = 0;
+    let own_instance = |options: &mut NativeOptions| {
+        set_backends(options, Backends::empty());
+        Configured { choice: None, chosen_by_user: false }
+    };
+    let (result, failure) = start(
+        "Test App",
+        NativeOptions::default(),
+        Box::new(|_| Ok(Box::new(Blank))),
+        WINDOWS_BUILD,
+        own_instance,
+        |_, _, _| {
+            starts += 1;
+            assert_eq!(starts, 1, "a second start");
+            Err(graphics_error("no luck"))
+        },
+        &no_record(),
+    );
+    assert!(result.is_err());
+    let attempts = vec![Attempt { backends: Backends::empty(), error: "Adapter selection failed: no luck".into() }];
+    assert_eq!(failure, Some(Failure { attempts, chosen_by_user: false }));
+}
+
+#[test]
+fn the_user_chose_only_what_the_instance_has() {
+    let by_user = |platform, enabled, asked, instance: Backends| {
+        let mut options = NativeOptions::default();
+        set_backends(&mut options, instance);
+        configured(&mut options, platform, enabled, asked, None, |_| vec![GPU]).chosen_by_user
+    };
+    let (gl, vulkan) = (Backends::GL, Backends::VULKAN);
+    assert!(by_user(Platform::Other, LINUX_BUILD, Some(gl), gl));
+    assert!(by_user(Platform::Other, LINUX_BUILD, Some(gl), gl | Backends::DX12), "the rest is not in the build");
+    assert!(!by_user(Platform::Other, LINUX_BUILD, Some(gl), vulkan), "the app put another in its place");
+    assert!(!by_user(Platform::Other, LINUX_BUILD, None, LINUX_BUILD));
+    assert!(by_user(WINDOWS, WINDOWS_BUILD, Some(gl), LINUX_BUILD));
+    assert!(!by_user(WINDOWS, WINDOWS_BUILD, None, gl));
 }
 
 #[test]
@@ -229,7 +278,7 @@ fn the_window_hook_reaches_the_second_start_and_runs_once() {
         options,
         Box::new(|_| Ok(Box::new(Blank))),
         WINDOWS_BUILD,
-        |options| configure_build(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
+        |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, mut options, _| {
             loop_hook_seen.borrow_mut().push(options.event_loop_builder.is_some());
             assert!(!options.persist_window, "the other options are kept");
@@ -254,7 +303,7 @@ fn an_app_without_a_window_hook_gets_none() {
         NativeOptions::default(),
         Box::new(|_| Ok(Box::new(Blank))),
         WINDOWS_BUILD,
-        |options| configure_build(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
+        |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, options, _| {
             seen.push(options.window_builder.is_some());
             Err(graphics_error("always"))
@@ -273,7 +322,7 @@ fn told(launch: Launch, script: &[Step]) -> Vec<(String, String)> {
         options,
         Box::new(|_| Ok(Box::new(Blank))),
         WINDOWS_BUILD,
-        |options, _| configure_build(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
+        |options, _| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, _, creator| match steps.next() {
             Some(Step::NoGraphics) => Err(graphics_error("no luck")),
             Some(Step::NoWindowSystem) => Err(Error::UnsupportedConfiguration("no window system".into())),
@@ -306,7 +355,8 @@ fn the_person_is_told_only_when_no_start_found_graphics() {
 
 #[test]
 fn the_person_is_told_in_the_apps_words() {
-    let text = FailureText { title: "O {app} não abriu".into(), ..Default::default() };
+    let mut text = FailureText::default();
+    text.title = "O {app} não abriu".into();
     let said = told(Launch::new("test-app").failure_text(text), &[Step::NoGraphics, Step::NoGraphics]);
     assert_eq!(said[0].0, "O Test App não abriu");
 }
