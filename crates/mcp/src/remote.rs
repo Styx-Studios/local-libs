@@ -26,7 +26,7 @@ mod call_tests;
 mod reach;
 
 pub use call::CallError;
-pub(crate) use call::{Patience, gave_up};
+pub(crate) use call::{Patience, wait_for_bytes};
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use reach::{FirstAnswer, reach_app_in, reach_app_waiting};
@@ -95,6 +95,8 @@ pub struct Remote {
     conn: Option<(BufReader<ControlStream>, ControlStream)>,
     /// The last call sent was given up, and the app still owes its reply on `conn`.
     owed: bool,
+    /// A call is running, or was when its caller's callback panicked.
+    mid_call: bool,
     next_id: u64,
 }
 
@@ -110,7 +112,7 @@ impl Remote {
     /// An app that may not be running yet: the first call tries, and every call tries again, so an
     /// MCP client that starts before the app works once the app opens its port.
     pub fn lazy(addr: &str) -> Self {
-        Self { addr: addr.to_string(), auth: None, conn: None, owed: false, next_id: 1 }
+        Self { addr: addr.to_string(), auth: None, conn: None, owed: false, mid_call: false, next_id: 1 }
     }
 
     /// An app whose control channel requires a token ([`crate::control_auth`]): like
