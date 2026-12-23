@@ -5,6 +5,51 @@ the release's `SHA256SUMS.txt`), the startup prompt, the download checked agains
 the restart helper that installs once the app has closed. Source of truth: this folder in
 `local-libs`; the apps carry mirrored copies (see the repository's README).
 
+## In an app
+
+Once per frame, `tick(ctx)` and then the card, whose answer the app acts on (`Action::Close`: close as
+if the user had asked, so its own "save before closing?" still runs; `Action::OpenUrl`: open it):
+
+- An app that can hold unsaved work calls `show_if(ctx, can_start)`, with `can_start` false while it
+  does. `show(ctx)` is `show_if(ctx, true)`: with it the update is scheduled first, and a close the
+  user then cancels leaves the helper waiting for an app that stays open.
+- The cards are `egui::Modal`: the app behind them gets no pointer and no keyboard. A dialog the app
+  opens while a card is up should be an `egui::Modal` too, which goes on top; an `egui::Window` stays
+  under the card until it is answered.
+
+## Restart arguments
+
+The updated app is started with no arguments unless the app chose some with
+`Updater::set_restart_args(args)`, on every platform and after a failed Windows update too. The crate
+never reads the process's own arguments: only the app knows which still hold (a file to reopen, yes;
+a one-off command, no).
+
+- Give absolute paths. The new process may start in another folder.
+- Don't put a secret there that wasn't on the original command line: other programs of the same user
+  can read a process's command line. The helper's log records only how many arguments there were.
+- Arguments that can't be passed on are an error before the download, never cut: more than about
+  24,000 characters on Windows (its limit for the whole command line is 32,767), or a first argument
+  that is the helper's own `--finish-update`.
+
+## Test mode
+
+`CRAFT_UPDATE_TEST_DIR=<absolute path of a folder that exists>` is for running the real program in a
+window test. Any other value (relative, not there, a file) counts as not set, and updates work as
+usual, so create the folder first.
+
+- **Off:** checking, offering, downloading and installing, at start, by the button and in the Windows
+  helper (`--finish-update` refuses and starts nothing). On Linux an AppImage doesn't write its menu
+  entry either.
+- **Moved** to `<folder>/<the app's folder name>`: the waiting update, the downloads, the helper's log
+  and the window lock, a portable copy's included. A test window and a real one don't see each other.
+- **Visible:** the check at start and Check for Updates both leave `Status::Failed` with a sentence that
+  names the variable, in the place where the app shows that status.
+
+It works in a release build, unlike `CRAFT_UPDATE_DEV` and the pretend versions, because the window
+test runs the published program. It can only turn updates off: it takes no address, version or file,
+and whoever can set a user's environment can already stop the updates (a proxy that leads nowhere).
+What it adds to that is a sentence that says so.
+
 ## For an app's tests
 
 - An `Updater` built in a test must get its own folders: `Updater::new(..).with_paths(Paths::under(tempdir))`.
