@@ -46,8 +46,9 @@
 //!
 //! [`Launch`] opens the window, in the place of `eframe::run_native`. It configures the options as
 //! above, starts once more when the first start finds no graphics to draw with (never after the app was
-//! created, nor when `WGPU_BACKEND` chose), and when nothing opens it tells the person: a
-//! release build has no console, so the app would just close. It can keep a small record of each start in a file, for apps with no logger.
+//! created, nor when `WGPU_BACKEND` chose), and when nothing opens it tells the person: a release build
+//! has no console, so the app would just close. It can keep a small record of each start in a file, for
+//! apps with no logger.
 //!
 //! | the first start had         | the second has                                                  |
 //! |-----------------------------|-----------------------------------------------------------------|
