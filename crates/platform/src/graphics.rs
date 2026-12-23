@@ -70,6 +70,9 @@ mod probe_tests;
 mod record;
 #[cfg(test)]
 mod record_tests;
+mod stderr;
+#[cfg(test)]
+mod stderr_tests;
 #[cfg(test)]
 mod tests;
 

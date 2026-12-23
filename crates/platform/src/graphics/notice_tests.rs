@@ -14,12 +14,12 @@ fn failure(attempts: &[(Backends, &str)], chosen_by_user: bool) -> Failure {
 }
 
 #[test]
-fn the_box_appears_only_to_a_person_at_a_windows_desktop() {
+fn the_box_appears_only_on_windows_where_stderr_tells_nobody() {
     for windows in [true, false] {
-        for terminal in [true, false] {
+        for lost in [true, false] {
             for automated in [true, false] {
-                let expected = if windows && !terminal && !automated { Place::MessageBox } else { Place::Stderr };
-                assert_eq!(place(windows, terminal, automated), expected, "windows {windows}, terminal {terminal}, automated {automated}");
+                let expected = if windows && lost && !automated { Place::MessageBox } else { Place::Stderr };
+                assert_eq!(place(windows, lost, automated), expected, "windows {windows}, stderr lost {lost}, automated {automated}");
             }
         }
     }

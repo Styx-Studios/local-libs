@@ -6,7 +6,7 @@ use super::{
     notice::{self, FailureText},
     probe::find_dx12,
     record::{self, Record},
-    set_backends,
+    set_backends, stderr,
 };
 use eframe::{
     AppCreator, Error, NativeOptions,
@@ -14,13 +14,7 @@ use eframe::{
     egui_wgpu::WgpuSetup,
     wgpu::{AdapterInfo, Backends, Dx12Compiler, Instance},
 };
-use std::{
-    cell::RefCell,
-    io::{IsTerminal, Write},
-    path::PathBuf,
-    process::ExitCode,
-    rc::Rc,
-};
+use std::{cell::RefCell, io::Write, path::PathBuf, process::ExitCode, rc::Rc};
 
 /// Opens the app's window, in the place of [`configure`](super::configure) and `eframe::run_native`:
 ///
@@ -32,8 +26,8 @@ use std::{
 ///
 /// A start that fails with a graphics error before the app exists is tried once more: with
 /// [`fallback_backends`], or, when DirectX 12 and OpenGL were both in it, with DirectX 12 alone, which
-/// leaves WARP to draw. When that fails too, the person is told: a message box on Windows, stderr
-/// elsewhere and wherever a box would be wrong ([`Launch::automated`]). The error is returned in
+/// leaves WARP to draw. When that fails too, the person is told: on stderr, or in a message box on
+/// Windows when stderr goes nowhere, as for an app opened from the desktop. The error is returned in
 /// every case, for the exit code; any other error comes back as `run_native` returns it, unsaid.
 #[derive(Clone, Debug)]
 #[must_use = "`run` opens the window"]
@@ -51,8 +45,9 @@ impl Launch {
     }
 
     /// Whether a program opened the app and drives it (a control channel): it reads stderr and the
-    /// exit code, and nobody is there to close a message box. A terminal under stderr has the same
-    /// effect, and `run` sees it by itself.
+    /// exit code, and nobody is there to close a message box. A terminal, a file or a pipe under
+    /// stderr has the same effect, and `run` sees it by itself: this is for a program that gives the
+    /// app no stderr.
     pub fn automated(mut self, automated: bool) -> Self {
         self.automated = automated;
         self
@@ -99,7 +94,7 @@ impl Launch {
     fn run_here(self, options: NativeOptions, creator: AppCreator<'_>) -> (eframe::Result, bool) {
         let automated = self.automated;
         let tell = |title: &str, body: &str| {
-            let place = notice::place(cfg!(windows), std::io::stderr().is_terminal(), automated);
+            let place = notice::place(cfg!(windows), stderr::is_lost(), automated);
             notice::tell(place, title, body, notice::message_box, &mut std::io::stderr());
         };
         self.run_with(options, creator, Instance::enabled_backend_features(), configure_recorded, eframe::run_native, tell)

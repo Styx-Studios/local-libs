@@ -71,7 +71,7 @@ rendering still depends on the window manager and requires visible acceptance te
 
 ```rust
 craft_platform::graphics::Launch::new(APP_ID)                         // run_native's app name
-    .automated(control.is_some())                                     // opened by a program: no message box
+    .automated(control.is_some())                                     // driven by a program: no message box
     .record_in(config_dir.join("graphics.log"))                       // a PathBuf or an Option of one
     .failure_text(FailureText::default().translated(|s| tr(s).into())) // the message in the app's language
     .run_to_exit_code(options, Box::new(move |cc| Ok(Box::new(App::new(cc)))))
@@ -95,9 +95,11 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   other of DirectX 12 and OpenGL is tried once; after a start that had both, DirectX 12 alone is, so
   that WARP draws where OpenGL's driver could not. The app's creator runs at most once, and a
   `window_builder` hook is kept (`NativeOptions::clone` drops it). Leave `run_and_return` on.
-- **When nothing opens**, Windows shows a message box: what was tried, the errors, and the way out. With
-  a terminal under stderr, in an app opened by automation, and on other systems, the same text goes to
-  stderr. The exit code is a failure either way. Any other error is printed to stderr by
+- **When nothing opens**, the person is told: what was tried, the errors, and the way out. On stderr
+  when it leads somewhere (a terminal, a file, a pipe), so a script gets the text and the exit code and
+  never waits for a click; in a message box on Windows when it doesn't: the Explorer, the Start menu, the
+  autostart, the restart after an update. `automated` keeps the box away from a program that drives the
+  app and gives it no stderr. The exit code is a failure either way. Any other error is printed to stderr by
   `run_to_exit_code`, and comes back from `run` as eframe gives it. The message names the app by its window title.
 - **The record** is written over at each opening, line by line, so a driver that takes the process down
   leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start and its

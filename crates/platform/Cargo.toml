@@ -19,7 +19,7 @@ egui = ["dep:egui"]
 # `graphics`: the backends the app's window may use (on Windows: never Vulkan, OpenGL only where
 # DirectX 12 has no usable GPU), the second start when they fail, and what the person is told when
 # nothing opens.
-eframe = ["dep:eframe", "dep:log", "dep:rfd"]
+eframe = ["dep:eframe", "dep:log", "dep:rfd", "dep:winapi-util"]
 
 [dependencies]
 egui = { workspace = true, optional = true }
@@ -34,6 +34,9 @@ log = { version = "0.4", optional = true }
 # for its file dialogs: no feature of it, so an app gains nothing it did not build.
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.17", default-features = false, optional = true }
+# Whether stderr goes anywhere (`GetFileType`, behind a safe function). Already in every app, through
+# walkdir and same-file.
+winapi-util = { version = "0.1.11", optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
 zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
