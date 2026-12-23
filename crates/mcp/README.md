@@ -99,7 +99,9 @@ Two refusals say `busy` instead (below); every refusal has no id.
   `SYSTEM`. It is not "only you".
 - **The file's life**: the app keeps the `ServerToken` in its own state, which the main thread
   drops on the way out, and gives the `Gate` a clone of the token. Dropping it removes the file,
-  unless another instance has since rewritten it. No destructor runs when the process is killed,
+  unless another instance has since rewritten it: the file is read again first, and only one that
+  still holds this token goes. Between that look and the removal there is an instant, so the token
+  is dropped before the accept loop: while the port is held, nobody else writes that file. No destructor runs when the process is killed,
   when the session ends under it, when it leaves by `std::process::exit`, nor on a panic in an app
   that compiles with `panic = "abort"`: the file then stays until the next server on the same port
   replaces it (or, with a chosen token, removes it). An exit path that skips destructors calls
@@ -248,7 +250,11 @@ let channel = gate.spawn(listener, move |mut reader, mut writer| {
     // A line it will not run: `refusing.refuse_and_close(&mut reader, &mut writer, "request line too long")`.
     serve_requests(&refusing, &mut reader, &mut writer);
 })?;
-run_the_app(); // returns when the window closes; then `channel` and `token` are dropped
+run_the_app(); // returns when the window closes
+// The file first, while the port is still this app's: no other instance can have written its own
+// there yet. (In a struct, fields drop in the order they are declared: the token above the channel.)
+drop(token);
+drop(channel);
 // An exit path that skips destructors (`std::process::exit`) calls `token.remove_file()` first.
 ```
 
