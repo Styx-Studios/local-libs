@@ -61,7 +61,8 @@ same ideas. Its engine already enforces the automation roots process-wide, so it
 - The folders must exist when given; links are followed; a Windows device name (`NUL`) or an
   alternate data stream (`x.svg:evil`) is refused.
 - `mcp --connect PORT` takes a bare port (loopback), `HOST:PORT`, or `localhost:PORT`; a host that
-  isn't loopback is refused.
+  isn't loopback is refused. The error (`remote::normalize_addr`) says what is expected and never
+  repeats what was typed, which may be a token given to the wrong option.
 - `mcp` without `--connect` drives the app at the default port (7979) when this app's file for that
   port is there, and is otherwise headless, saying why (table below). `--control-token` and
   `--control-token-file` need `--connect`. `remote::reach_app` is that decision.
@@ -204,7 +205,9 @@ Two refusals say `busy` instead (below); every refusal has no id.
   answered appears only as an excerpt of at most 200 characters, control characters replaced, and
   not at all when it holds 8 or more characters in a row of the token that was sent, in any letter
   case (an echo of the token, whole or cut; fewer characters, or ones spread apart, are not looked
-  for). Neither `Display` nor `Debug` shows the token itself.
+  for). Neither `Display` nor `Debug` shows the token itself. A `--control-token-file` that is not
+  there, nor the folder it would be in, is not named when the name is long enough to be a token
+  (the two flags mixed up).
 
 The server, in the app:
 
