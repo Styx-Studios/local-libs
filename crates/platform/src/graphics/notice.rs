@@ -40,6 +40,24 @@ impl Default for FailureText {
     }
 }
 
+impl FailureText {
+    /// Every line through `tr`, the app's lookup of an English source text in its catalogs: the
+    /// lines of [`Self::default`] are the keys.
+    #[must_use]
+    pub fn translated(self, tr: impl Fn(&str) -> String) -> Self {
+        let Self { title, summary, tried, driver, by_hand, chosen, record } = self;
+        Self {
+            title: tr(&title),
+            summary: tr(&summary),
+            tried: tr(&tried),
+            driver: tr(&driver),
+            by_hand: tr(&by_hand),
+            chosen: tr(&chosen),
+            record: tr(&record),
+        }
+    }
+}
+
 /// Where the person is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Place {
