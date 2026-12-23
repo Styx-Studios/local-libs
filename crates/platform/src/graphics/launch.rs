@@ -1,14 +1,18 @@
 //! Opening the window: the backends, eframe, and a second start on the other backend when the first
 //! finds no graphics to draw with.
 
-use super::{Basis, Choice, configure, fallback_backends, set_backends};
+use super::{
+    Basis, Choice, configure, fallback_backends,
+    notice::{self, FailureText},
+    set_backends,
+};
 use eframe::{
     AppCreator, Error, NativeOptions,
     egui::ViewportBuilder,
     egui_wgpu::WgpuSetup,
     wgpu::{Backends, Instance},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, io::IsTerminal, rc::Rc};
 
 /// Opens the app's window, in the place of [`configure`] and `eframe::run_native`:
 ///
@@ -19,17 +23,35 @@ use std::{cell::RefCell, rc::Rc};
 /// ```
 ///
 /// A start that fails with a graphics error before the app exists is tried once more with
-/// [`fallback_backends`]. Everything else comes back as `run_native` returns it.
+/// [`fallback_backends`]. When that fails too, the person is told: a message box on Windows, stderr
+/// elsewhere and wherever a box would be wrong ([`Launch::automated`]). The error is returned in
+/// every case, for the exit code; any other error comes back as `run_native` returns it, unsaid.
 #[derive(Clone, Debug)]
 #[must_use = "`run` opens the window"]
 pub struct Launch {
     app_name: String,
+    automated: bool,
+    text: FailureText,
 }
 
 impl Launch {
     /// `app_name` is `eframe::run_native`'s: eframe keeps the app's state under it.
     pub fn new(app_name: impl Into<String>) -> Self {
-        Self { app_name: app_name.into() }
+        Self { app_name: app_name.into(), automated: false, text: FailureText::default() }
+    }
+
+    /// Whether a program opened the app and drives it (a control channel): it reads stderr and the
+    /// exit code, and nobody is there to close a message box. A terminal under stderr needs no
+    /// telling: no box appears then either.
+    pub fn automated(mut self, automated: bool) -> Self {
+        self.automated = automated;
+        self
+    }
+
+    /// The message in the app's language, in the place of the English one.
+    pub fn failure_text(mut self, text: FailureText) -> Self {
+        self.text = text;
+        self
     }
 
     /// Configures `options` ([`configure`]), opens the window and returns when it closes, as
@@ -38,7 +60,29 @@ impl Launch {
     /// The second start needs eframe to come back from the first: leave `run_and_return` on, its
     /// default (without it, eframe itself ends the process when a start fails).
     pub fn run(self, options: NativeOptions, creator: AppCreator<'_>) -> eframe::Result {
-        start(&self.app_name, options, creator, configure, eframe::run_native).0
+        let automated = self.automated;
+        self.run_with(options, creator, configure, eframe::run_native, |title, body| {
+            let place = notice::place(cfg!(windows), std::io::stderr().is_terminal(), automated);
+            notice::tell(place, title, body, notice::message_box, &mut std::io::stderr());
+        })
+    }
+
+    /// [`Self::run`] with the configuration, eframe and the telling (title and body) passed in.
+    pub(super) fn run_with<'app>(
+        self,
+        options: NativeOptions,
+        creator: AppCreator<'app>,
+        configure: impl FnOnce(&mut NativeOptions) -> Option<Choice>,
+        open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
+        tell: impl FnOnce(&str, &str),
+    ) -> eframe::Result {
+        // What the person knows the app by: `app_name` may be an id.
+        let title = options.viewport.title.clone().unwrap_or_else(|| self.app_name.clone());
+        let (result, failure) = start(&self.app_name, options, creator, configure, open);
+        if let Some(failure) = failure {
+            tell(&notice::filled(&self.text.title, &title), &notice::body(&self.text, &title, &failure, None));
+        }
+        result
     }
 }
 

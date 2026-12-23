@@ -2,7 +2,7 @@
 //! here: no window opens.
 
 use super::{
-    launch::{Attempt, Failure, start},
+    launch::{Attempt, Failure, Launch, start},
     *,
 };
 use eframe::{
@@ -227,4 +227,49 @@ fn an_app_without_a_window_hook_gets_none() {
         },
     );
     assert_eq!(seen, [false, false]);
+}
+
+/// What [`Launch`] says when the starts of `script` go as they do: each title and body.
+fn told(launch: Launch, script: &[Step]) -> Vec<(String, String)> {
+    let mut said = Vec::new();
+    let mut steps = script.iter();
+    let options = NativeOptions { viewport: ViewportBuilder::default().with_title("Test App"), ..Default::default() };
+    let result = launch.run_with(
+        options,
+        Box::new(|_| Ok(Box::new(Blank))),
+        |options| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
+        |_, _, creator| match steps.next() {
+            Some(Step::NoGraphics) => Err(graphics_error("no luck")),
+            Some(Step::NoWindowSystem) => Err(Error::UnsupportedConfiguration("no window system".into())),
+            Some(Step::DiesLater) => {
+                creator(&CreationContext::_new_kittest(egui::Context::default())).map_err(Error::AppCreation)?;
+                Err(graphics_error("lost while running"))
+            }
+            Some(Step::Runs) => Ok(()),
+            step => panic!("not in this test: {step:?}"),
+        },
+        |title, body| said.push((title.to_owned(), body.to_owned())),
+    );
+    assert_eq!(result.is_ok(), matches!(script.last(), Some(Step::Runs)), "the error is returned whether or not it is told");
+    said
+}
+
+#[test]
+fn the_person_is_told_only_when_no_start_found_graphics() {
+    let said = told(Launch::new("test-app"), &[Step::NoGraphics, Step::NoGraphics]);
+    assert_eq!(said.len(), 1, "once, after the last start");
+    assert_eq!(said[0].0, "Test App could not start", "the window's title, not the id");
+    assert!(said[0].1.contains("- DirectX 12: ") && said[0].1.contains("- OpenGL: "), "{}", said[0].1);
+    for script in
+        [&[Step::Runs][..], &[Step::NoGraphics, Step::Runs], &[Step::NoWindowSystem], &[Step::DiesLater], &[Step::NoGraphics, Step::DiesLater]]
+    {
+        assert_eq!(told(Launch::new("test-app"), script), [], "{script:?}");
+    }
+}
+
+#[test]
+fn the_person_is_told_in_the_apps_words() {
+    let text = FailureText { title: "O {app} não abriu".into(), ..Default::default() };
+    let said = told(Launch::new("test-app").failure_text(text), &[Step::NoGraphics, Step::NoGraphics]);
+    assert_eq!(said[0].0, "O Test App não abriu");
 }
