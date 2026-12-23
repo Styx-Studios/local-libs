@@ -376,7 +376,10 @@ profile), `ServerToken::establish_with_variable` (profile). A test turns on the 
   takes the time for the first answer);
 - the app's own binary as a child: `tmp.isolate(&mut command, &name)` (`USERPROFILE`, `HOME` and
   `XDG_RUNTIME_DIR` inside the folder, `<APP>_CONTROL_TOKEN` removed); it writes its token to
-  `tmp.child_tokens(&name)`. The app's own settings folders are the app's to isolate.
+  `tmp.child_tokens(&name)`. The app's own settings folders are the app's to isolate;
+- a stand-in app, for the client's side: `control_auth::testing::accept_within(&listener, within)`
+  in place of `listener.accept()`, so a client that never connects fails the test (`TimedOut`)
+  instead of holding the run for ever.
 
 ## Deliberate limits
 

@@ -13,6 +13,7 @@ mod reach;
 mod serve;
 mod server_token;
 mod support;
+mod testing;
 mod variable;
 
 use std::path::{Path, PathBuf};
