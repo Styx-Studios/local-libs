@@ -70,12 +70,16 @@ rendering still depends on the window manager and requires visible acceptance te
 `graphics::Launch` opens the window, in the place of `eframe::run_native`:
 
 ```rust
-craft_platform::graphics::Launch::new(APP_ID)                         // run_native's app name
+craft_platform::graphics::Launch::new(APP.name)                       // the name `run_native` had, unchanged
     .automated(control.is_some())                                     // driven by a program: no message box
     .record_in(config_dir.join("graphics.log"))                       // a PathBuf or an Option of one
     .failure_text(FailureText::default().translated(|s| tr(s).into())) // the message in the app's language
     .run_to_exit_code(options, Box::new(move |cc| Ok(Box::new(App::new(cc)))))
 ```
+
+The name is the one the app already gives `eframe::run_native`, not its id for the desktop
+(`with_app_id`): eframe finds the app's saved state by it when the window has no id, so a new one would
+leave that state behind.
 
 `run_to_exit_code` ends a `fn main() -> ExitCode`. `run` takes the same arguments and returns the
 `eframe::Result`; a `main` that returns that makes Rust print the error once more under the message.
