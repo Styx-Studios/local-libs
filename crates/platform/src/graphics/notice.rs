@@ -93,9 +93,9 @@ pub(super) fn body(text: &FailureText, app: &str, enabled: Backends, failure: &F
     let tried = format!("{}{}", text.tried, tried.collect::<String>());
     let summary = if failure.chosen_by_user { &text.summary_chosen } else { &text.summary };
     let driver = if is_windows(enabled) { &text.driver } else { &text.driver_elsewhere };
-    // `WGPU_BACKEND` is no way out with a single backend, the one that failed, nor in an app that
-    // brings an instance of its own.
-    let to_choose = by_hand(enabled).len() > 1 && !failure.attempts.iter().any(|attempt| attempt.backends.is_empty());
+    // `WGPU_BACKEND` is no way out in an app that brings an instance of its own.
+    let own_instance = failure.attempts.iter().any(|attempt| attempt.backends.is_empty());
+    let to_choose = !own_instance && worth_choosing(enabled, failure);
     let way_out = if failure.chosen_by_user { Some(&text.chosen) } else { to_choose.then_some(&text.by_hand) };
     let parts = [Some(summary), Some(&tried), Some(driver), way_out];
     let mut body = parts.into_iter().flatten().map(|part| filled(part, app, enabled)).collect::<Vec<_>>().join("\n\n");
@@ -124,20 +124,31 @@ fn is_windows(enabled: Backends) -> bool {
     enabled.contains(Backends::DX12)
 }
 
-/// The values of `WGPU_BACKEND` worth trying by hand in a build that has `enabled`, the safest
-/// first: on Windows that leaves Vulkan for last.
-fn by_hand(enabled: Backends) -> Vec<&'static str> {
-    let values = if is_windows(enabled) {
-        [(Backends::DX12, "dx12"), (Backends::GL, "gl"), (Backends::VULKAN, "vulkan")]
-    } else {
-        [(Backends::METAL, "metal"), (Backends::VULKAN, "vulkan"), (Backends::GL, "gl")]
-    };
-    values.into_iter().filter(|(backend, _)| enabled.contains(*backend)).map(|(_, value)| value).collect()
+/// The values of `WGPU_BACKEND` to offer in a build that has `enabled`, the safest first. On
+/// Windows only what this crate would use itself: a message never sends anybody to Vulkan, whose
+/// driver may take the process down. Elsewhere eframe's default already has Vulkan, and wgpu tends to
+/// pick it: OpenGL is the one more likely to help.
+fn by_hand(enabled: Backends) -> Vec<(Backends, &'static str)> {
+    let mut values = vec![(Backends::DX12, "dx12"), (Backends::METAL, "metal"), (Backends::GL, "gl")];
+    if !is_windows(enabled) {
+        values.push((Backends::VULKAN, "vulkan"));
+    }
+    values.retain(|(backend, _)| enabled.contains(*backend));
+    values
+}
+
+/// Whether there is a choice to offer after `failure`. On Windows each start had an order of its own
+/// and used what it could of its backends, so only the ones in none of them are left; elsewhere the
+/// only start left the choice among them all to wgpu, and another one may work.
+fn worth_choosing(enabled: Backends, failure: &Failure) -> bool {
+    let tried = failure.attempts.iter().fold(Backends::empty(), |tried, attempt| tried | attempt.backends);
+    let left = |backend: &Backends| !is_windows(enabled) || !tried.contains(*backend);
+    by_hand(enabled).iter().filter(|(backend, _)| left(backend)).count() > 1
 }
 
 /// `text` with its `{app}` and `{backends}` filled in.
 pub(super) fn filled(text: &str, app: &str, enabled: Backends) -> String {
-    text.replace("{app}", app).replace("{backends}", &by_hand(enabled).join(", "))
+    text.replace("{app}", app).replace("{backends}", &by_hand(enabled).into_iter().map(|(_, value)| value).collect::<Vec<_>>().join(", "))
 }
 
 /// `backends` as people know them. An app that brings an instance of its own has none here: which
