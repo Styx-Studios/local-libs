@@ -108,7 +108,11 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   app that still moves a settings folder from an old name gives no path while the old folder waits.
 
 The strings of `FailureText::default()` are the keys for the app's catalogs. `{app}` and `{backends}`
-are filled in after the translation.
+are filled in after the translation. An app that wants other words changes the fields of a default:
+the struct may gain lines, so it can't be written out whole.
+
+An app that brings a wgpu instance of its own (`WgpuSetup::Existing`) gets the message and the record,
+with no choice of backends, no second start and no word about `WGPU_BACKEND`.
 
 The requirement, for the README of each app: "Windows 10 version 1709 or later, 64-bit; without DirectX
 12 and without OpenGL 3.3, the window is drawn by the CPU."

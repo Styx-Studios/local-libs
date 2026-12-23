@@ -6,19 +6,26 @@ use eframe::wgpu::Backends;
 use std::{io::Write, path::Path};
 
 /// What the person reads when no graphics could open the window. English by default; an app with
-/// other languages gives its own. `{app}` stands for the window's title and `{backends}` for the
-/// values `WGPU_BACKEND` takes on this system, in any of them.
+/// other languages passes it through its catalogs ([`Self::translated`]), and one with other words
+/// changes the lines of a [`Self::default`]. `{app}` stands for the window's title and `{backends}`
+/// for the values `WGPU_BACKEND` takes on this system, in any of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FailureText {
     /// The title of the message box.
     pub title: String,
     /// The first line: the app did not open.
     pub summary: String,
+    /// In the place of `summary` when `WGPU_BACKEND` is what chose the graphics that failed: the
+    /// others were not tried.
+    pub summary_chosen: String,
     /// Before the list of what was tried, each with its error (in English, wgpu's own words).
     pub tried: String,
-    /// The way out that usually works: a new video driver.
+    /// The way out that usually works on Windows: a new video driver.
     pub driver: String,
-    /// How to choose the graphics by hand.
+    /// The same on the other systems, whose updates bring the driver.
+    pub driver_elsewhere: String,
+    /// How to choose the graphics by hand, where there is more than one to choose from.
     pub by_hand: String,
     /// In the place of `by_hand` when `WGPU_BACKEND` is what chose the graphics that failed.
     pub chosen: String,
@@ -31,8 +38,10 @@ impl Default for FailureText {
         Self {
             title: "{app} could not start".into(),
             summary: "{app} did not open: none of the graphics drivers of this computer could draw its window.".into(),
+            summary_chosen: "{app} did not open: the chosen graphics could not draw its window.".into(),
             tried: "What was tried:".into(),
             driver: "Updating the video driver, from the maker of the graphics card or through Windows Update, usually solves this.".into(),
+            driver_elsewhere: "Updating the system usually solves this: the video driver comes with it.".into(),
             by_hand: "To choose the graphics by hand, set the environment variable WGPU_BACKEND to one of {backends} and open {app} again.".into(),
             chosen: "The environment variable WGPU_BACKEND chose these graphics, so nothing else was tried. Remove it and open {app} again.".into(),
             record: "The details are in this file:".into(),
@@ -45,12 +54,14 @@ impl FailureText {
     /// lines of [`Self::default`] are the keys.
     #[must_use]
     pub fn translated(self, tr: impl Fn(&str) -> String) -> Self {
-        let Self { title, summary, tried, driver, by_hand, chosen, record } = self;
+        let Self { title, summary, summary_chosen, tried, driver, driver_elsewhere, by_hand, chosen, record } = self;
         Self {
             title: tr(&title),
             summary: tr(&summary),
+            summary_chosen: tr(&summary_chosen),
             tried: tr(&tried),
             driver: tr(&driver),
+            driver_elsewhere: tr(&driver_elsewhere),
             by_hand: tr(&by_hand),
             chosen: tr(&chosen),
             record: tr(&record),
@@ -74,9 +85,20 @@ pub(super) fn place(windows: bool, stderr_is_lost: bool, automated: bool) -> Pla
 
 /// The whole message, title apart, in a build that has `enabled`.
 pub(super) fn body(text: &FailureText, app: &str, enabled: Backends, failure: &Failure, record: Option<&Path>) -> String {
-    let tried: String = failure.attempts.iter().map(|a| format!("\n- {}: {}", names(a.backends), one_line(&a.error))).collect();
-    let way_out = if failure.chosen_by_user { &text.chosen } else { &text.by_hand };
-    let mut body = [&text.summary, &format!("{}{tried}", text.tried), &text.driver, way_out].map(|part| filled(part, app, enabled)).join("\n\n");
+    let tried = failure.attempts.iter().map(|attempt| match attempt.backends {
+        // The app's own instance has no name a person would know.
+        backends if backends.is_empty() => format!("\n- {}", one_line(&attempt.error)),
+        backends => format!("\n- {}: {}", names(backends), one_line(&attempt.error)),
+    });
+    let tried = format!("{}{}", text.tried, tried.collect::<String>());
+    let summary = if failure.chosen_by_user { &text.summary_chosen } else { &text.summary };
+    let driver = if is_windows(enabled) { &text.driver } else { &text.driver_elsewhere };
+    // `WGPU_BACKEND` is no way out with a single backend, the one that failed, nor in an app that
+    // brings an instance of its own.
+    let to_choose = by_hand(enabled).len() > 1 && !failure.attempts.iter().any(|attempt| attempt.backends.is_empty());
+    let way_out = if failure.chosen_by_user { Some(&text.chosen) } else { to_choose.then_some(&text.by_hand) };
+    let parts = [Some(summary), Some(&tried), Some(driver), way_out];
+    let mut body = parts.into_iter().flatten().map(|part| filled(part, app, enabled)).collect::<Vec<_>>().join("\n\n");
     if let Some(path) = record {
         body.push_str(&format!("\n\n{}\n{}", filled(&text.record, app, enabled), path.display()));
     }
@@ -97,24 +119,29 @@ pub(super) fn shortened(text: &str, longest: usize) -> String {
     }
 }
 
+/// Whether a build that has `enabled` is a Windows one: only there does wgpu have DirectX 12.
+fn is_windows(enabled: Backends) -> bool {
+    enabled.contains(Backends::DX12)
+}
+
 /// The values of `WGPU_BACKEND` worth trying by hand in a build that has `enabled`, the safest
-/// first: on Windows (the only build with DirectX 12) that leaves Vulkan for last.
-fn by_hand(enabled: Backends) -> String {
-    let values = if enabled.contains(Backends::DX12) {
+/// first: on Windows that leaves Vulkan for last.
+fn by_hand(enabled: Backends) -> Vec<&'static str> {
+    let values = if is_windows(enabled) {
         [(Backends::DX12, "dx12"), (Backends::GL, "gl"), (Backends::VULKAN, "vulkan")]
     } else {
         [(Backends::METAL, "metal"), (Backends::VULKAN, "vulkan"), (Backends::GL, "gl")]
     };
-    values.into_iter().filter(|(backend, _)| enabled.contains(*backend)).map(|(_, value)| value).collect::<Vec<_>>().join(", ")
+    values.into_iter().filter(|(backend, _)| enabled.contains(*backend)).map(|(_, value)| value).collect()
 }
 
 /// `text` with its `{app}` and `{backends}` filled in.
 pub(super) fn filled(text: &str, app: &str, enabled: Backends) -> String {
-    text.replace("{app}", app).replace("{backends}", &by_hand(enabled))
+    text.replace("{app}", app).replace("{backends}", &by_hand(enabled).join(", "))
 }
 
-/// `backends` as people know them. An app that brings an instance of its own names none: what drew
-/// is whatever that app set up.
+/// `backends` as people know them. An app that brings an instance of its own has none here: which
+/// they are, only that app knows.
 pub(super) fn names(backends: Backends) -> String {
     let known = [
         (Backends::DX12, "DirectX 12"),
@@ -125,7 +152,7 @@ pub(super) fn names(backends: Backends) -> String {
         (Backends::NOOP, "no-op"),
     ];
     let names: Vec<_> = known.into_iter().filter(|(backend, _)| backends.contains(*backend)).map(|(_, name)| name).collect();
-    if names.is_empty() { "default".into() } else { names.join(", ") }
+    if names.is_empty() { "the app's own instance".into() } else { names.join(", ") }
 }
 
 /// Says `title` and `body` at `place`: `show` is the message box, `stderr` the standard error.

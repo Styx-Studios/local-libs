@@ -1,7 +1,7 @@
 //! The file a start leaves: what is in it, when it is written, and what happens when it can't be.
 
 use super::{
-    launch::{Launch, configure_asked},
+    launch::{Configured, Launch, configure_asked, configured},
     launch_tests::{LINUX_BUILD, WINDOWS_BUILD},
     record::{Record, adapter, chosen},
     *,
@@ -68,7 +68,7 @@ fn open(path: Option<PathBuf>, outcomes: Vec<Option<Error>>) -> Option<String> {
         Box::new(|_| Ok(Box::new(Blank))),
         WINDOWS_BUILD,
         |options, record| {
-            configure_build(options, Platform::Windows { dx12_graphics: true }, WINDOWS_BUILD, None, None, |_| {
+            configured(options, Platform::Windows { dx12_graphics: true }, WINDOWS_BUILD, None, None, |_| {
                 record.line("the probe");
                 vec![GPU]
             })
@@ -175,17 +175,21 @@ fn an_adapter_is_its_name_kind_and_driver() {
 
 #[test]
 fn the_decision_says_where_it_came_from() {
-    let of = |backends, basis| chosen(Some(&Choice { backends, basis }));
-    assert_eq!(of(Backends::GL, Basis::Override), "OpenGL (WGPU_BACKEND chose)");
-    assert_eq!(of(Backends::GL, Basis::NoDx12Graphics), "OpenGL (32-bit build)");
-    assert_eq!(of(Backends::GL, Basis::Probed(vec![])), "OpenGL (DirectX 12 listed no adapter, not even WARP)");
-    assert_eq!(of(Backends::DX12, Basis::Probed(vec![GPU])), "DirectX 12 (from what DirectX 12 has here)");
-    assert_eq!(chosen(None), "eframe's default");
+    let of = |backends, choice: Option<Basis>, chosen_by_user| {
+        chosen(&Configured { choice: choice.map(|basis| Choice { backends, basis }), chosen_by_user }, backends)
+    };
+    assert_eq!(of(Backends::GL, Some(Basis::Override), true), "OpenGL (WGPU_BACKEND chose)");
+    assert_eq!(of(Backends::GL, Some(Basis::NoDx12Graphics), false), "OpenGL (32-bit build)");
+    assert_eq!(of(Backends::GL, Some(Basis::Probed(vec![])), false), "OpenGL (DirectX 12 listed no adapter, not even WARP)");
+    assert_eq!(of(Backends::DX12, Some(Basis::Probed(vec![GPU])), false), "DirectX 12 (from what DirectX 12 has here)");
+    assert_eq!(of(Backends::GL, None, true), "OpenGL (WGPU_BACKEND chose)", "off Windows");
+    assert_eq!(of(LINUX_BUILD, None, false), "Vulkan, OpenGL (eframe's default)");
+    assert_eq!(of(Backends::empty(), None, false), "the app's own instance");
 }
 
 /// What the configuration leaves in the record and in the instance, on a system whose build has
 /// `enabled`, with `WGPU_BACKEND` set to `value`.
-fn configured(platform: Platform, enabled: Backends, value: Option<&str>) -> (String, Option<Choice>, Backends) {
+fn asked(platform: Platform, enabled: Backends, value: Option<&str>) -> (String, Configured, Backends) {
     let folder = Folder::new();
     let record = Record::start(Some(folder.file()), "test-app");
     let mut options = NativeOptions::default();
@@ -194,12 +198,12 @@ fn configured(platform: Platform, enabled: Backends, value: Option<&str>) -> (St
         create.instance_descriptor.backends = Backends::from_comma_list(value);
     }
     let gpu = || (AdapterInfo { name: "Some GPU".into(), ..AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Dx12) }, GPU);
-    let choice = configure_asked(&mut options, platform, enabled, value, None, |_| vec![gpu()], &record);
+    let configured = configure_asked(&mut options, platform, enabled, value, None, |_| vec![gpu()], &record);
     let backends = match &options.wgpu_options.wgpu_setup {
         WgpuSetup::CreateNew(create) => create.instance_descriptor.backends & enabled,
         WgpuSetup::Existing(_) => Backends::empty(),
     };
-    (read(&folder.file()).replacen(&header(), "", 1), choice, backends)
+    (read(&folder.file()).replacen(&header(), "", 1), configured, backends)
 }
 
 const IGNORED: &str = "WGPU_BACKEND names no backend this build has: ignored\n";
@@ -216,23 +220,24 @@ fn wgpu_backend_on_windows() {
         (Some("xyz"), IGNORED.to_owned() + PROBED, Backends::DX12, false),
         (Some("metal"), IGNORED.to_owned() + PROBED, Backends::DX12, false),
     ] {
-        let (record, choice, instance) = configured(windows, WINDOWS_BUILD, value);
+        let (record, configured, instance) = asked(windows, WINDOWS_BUILD, value);
         assert_eq!((record, instance), (written, backends), "{value:?}");
-        assert_eq!(choice.map(|c| c.basis == Basis::Override), Some(chose), "{value:?}");
+        assert_eq!(configured.choice.map(|c| c.basis == Basis::Override), Some(chose), "{value:?}");
+        assert_eq!(configured.chosen_by_user, chose, "{value:?}");
     }
 }
 
 #[test]
 fn wgpu_backend_on_linux() {
-    for (value, written, backends) in [
-        (None, "", LINUX_BUILD),
-        (Some("gl"), "", Backends::GL),
-        (Some("gl,dx12"), "", Backends::GL),
+    for (value, written, backends, chosen_by_user) in [
+        (None, "", LINUX_BUILD, false),
+        (Some("gl"), "", Backends::GL, true),
+        (Some("gl,dx12"), "", Backends::GL, true),
         // Linux has no DirectX 12: the same as a name nobody knows, and the window still opens.
-        (Some("dx12"), IGNORED, LINUX_BUILD),
-        (Some("xyz"), IGNORED, LINUX_BUILD),
+        (Some("dx12"), IGNORED, LINUX_BUILD, false),
+        (Some("xyz"), IGNORED, LINUX_BUILD, false),
     ] {
-        let (record, choice, instance) = configured(Platform::Other, LINUX_BUILD, value);
-        assert_eq!((record.as_str(), choice, instance), (written, None, backends), "{value:?}");
+        let (record, configured, instance) = asked(Platform::Other, LINUX_BUILD, value);
+        assert_eq!((record.as_str(), configured, instance), (written, Configured { choice: None, chosen_by_user }, backends), "{value:?}");
     }
 }

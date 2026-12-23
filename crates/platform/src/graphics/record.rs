@@ -2,10 +2,11 @@
 //! driver that takes the process down leaves the last line written.
 
 use super::{
-    Basis, Choice,
+    Basis,
+    launch::Configured,
     notice::{names, shortened},
 };
-use eframe::wgpu::{AdapterInfo, Dx12Compiler};
+use eframe::wgpu::{AdapterInfo, Backends, Dx12Compiler};
 use std::{
     cell::Cell,
     fs::{self, OpenOptions},
@@ -62,18 +63,25 @@ pub(super) fn adapter(info: &AdapterInfo) -> String {
     format!("{} ({}, {:?}{driver})", info.name, names(info.backend.into()), info.device_type)
 }
 
-/// The backends chosen, and from what.
-pub(super) fn chosen(choice: Option<&Choice>) -> String {
-    let Some(Choice { backends, basis }) = choice else {
-        return "eframe's default".into();
+/// The `backends` of the window's instance, and what they were chosen from.
+pub(super) fn chosen(Configured { choice, chosen_by_user }: &Configured, backends: Backends) -> String {
+    let from = match choice.as_ref().map(|choice| &choice.basis) {
+        // Nobody chose here.
+        _ if backends.is_empty() => return names(backends),
+        _ if *chosen_by_user => "WGPU_BACKEND chose",
+        None => "eframe's default",
+        Some(basis) => from(basis),
     };
-    let from = match basis {
+    format!("{} ({from})", names(backends))
+}
+
+fn from(basis: &Basis) -> &'static str {
+    match basis {
         Basis::Override => "WGPU_BACKEND chose",
         Basis::NoDx12Graphics => "32-bit build",
         Basis::Probed(found) if found.is_empty() => "DirectX 12 listed no adapter, not even WARP",
         Basis::Probed(_) => "from what DirectX 12 has here",
-    };
-    format!("{} ({from})", names(*backends))
+    }
 }
 
 /// The DirectX 12 shader compiler, without the path `WGPU_DX12_COMPILER` may have.
