@@ -596,6 +596,7 @@ fn detect(_app: &App, _exe: &Path) -> Option<Install> {
 /// Downloads `release` for `platform`, puts it in place and starts the helper that relaunches
 /// it once this process has exited. On success the caller must quit promptly. `last` is called
 /// once the download is ready and returns when the app may replace itself and restart.
+/// `restart_args` are what the new version is started with (see [`check_restart_args`]).
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     app: &App,
@@ -608,7 +609,10 @@ pub fn update(
     phase: &mut dyn FnMut(JobPhase),
     last: &dyn Fn() -> Result<(), String>,
     running_version: Option<&str>,
+    restart_args: &[OsString],
 ) -> Result<(), String> {
+    // Before the download: an update that could not start the app again is not begun.
+    check_restart_args(app, restart_args)?;
     if let Some(running) = running_version {
         // Compare the effective version: an explicit pretend version also exercises installation.
         // Without that opt-in, a build from source requires a strictly higher release.
@@ -638,7 +642,7 @@ pub fn update(
         if let Err(e) = write_pending(paths, crate::now() + i64::try_from(CLOSE_WAIT.as_secs()).unwrap_or(i64::MAX)) {
             return unmark_unless_scheduled(paths, Err(e));
         }
-        return unmark_unless_scheduled(paths, relaunch_after_exit(app, std::process::id(), paths, &[exe.as_os_str()]));
+        return unmark_unless_scheduled(paths, relaunch_after_exit(app, std::process::id(), paths, &relaunch_command(exe, restart_args)));
     }
     let (asset, _) = pick_asset(release, &[app.id], platform, &[install.kind()])
         .ok_or_else(|| format!("{} {} has no {} for {}", app.name, release.version_label(), install.kind().label(), platform.label()))?;
@@ -669,20 +673,20 @@ pub fn update(
                 let placed = install::macos::install_dmg(app, &file, Some(&existing), None, false, paths, &install::macos::Expect::release(release));
                 let _ = std::fs::remove_file(&file);
                 let placed = placed?;
-                relaunch_after_exit(app, pid, paths, &[Path::new("/usr/bin/open").as_os_str(), placed.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &relaunch_bundle_command(&placed, restart_args))
             }
             #[cfg(target_os = "linux")]
             Install::AppImage(path) => {
                 replace_appimage(&file, path)?;
                 let _ = std::fs::remove_file(&file);
-                relaunch_after_exit(app, pid, paths, &[path.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &relaunch_command(path, restart_args))
             }
             #[cfg(target_os = "linux")]
             Install::Package(kind, exe) => {
                 let result = install::linux::install_package(*kind, &file, &sha256, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_after_exit(app, pid, paths, &[exe.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &relaunch_command(exe, restart_args))
             }
             #[cfg(target_os = "linux")]
             Install::Flatpak => {
@@ -696,10 +700,10 @@ pub fn update(
                 let result = install::linux::install_flatpak_bundle(&file, &sha256, system, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_flatpak_after_exit(app, paths)
+                relaunch_flatpak_after_exit(app, paths, restart_args)
             }
             #[cfg(windows)]
-            Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?, &sha256),
+            Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?, &sha256, restart_args),
             #[cfg(windows)]
             Install::Portable(exe) => {
                 exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
@@ -710,6 +714,7 @@ pub fn update(
                     exe,
                     &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
                     &sha256,
+                    restart_args,
                 )
             }
             #[cfg(windows)]
@@ -722,6 +727,7 @@ pub fn update(
                     exe,
                     &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
                     &sha256,
+                    restart_args,
                 )
             }
             #[cfg(unix)]
@@ -729,7 +735,7 @@ pub fn update(
                 let result = replace_standalone(app, &file, exe);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_after_exit(app, pid, paths, &[exe.as_os_str()])
+                relaunch_after_exit(app, pid, paths, &relaunch_command(exe, restart_args))
             }
             #[allow(unreachable_patterns)]
             _ => {
@@ -814,6 +820,73 @@ fn replace_standalone(app: &App, tarball: &Path, exe: &Path) -> Result<(), Strin
         let _ = std::fs::remove_file(&staged);
         format!("could not replace {}: {e}", exe.display())
     })
+}
+
+/// Refuses, before anything is downloaded, arguments the app could not be started again with: they
+/// are passed on whole or the update doesn't start, never cut.
+fn check_restart_args(app: &App, args: &[OsString]) -> Result<(), String> {
+    // As its first argument the new version would take it for the helper's own (see [`finish`]).
+    if args.first().is_some_and(|first| first == FINISH_FLAG) {
+        return Err(format!("{} can't be started again with {FINISH_FLAG}, so it wasn't updated", app.name));
+    }
+    #[cfg(windows)]
+    if command_line_units(args) > MAX_RESTART_UNITS {
+        return Err(format!(
+            "{0} was opened with more files or options than Windows lets an update pass on, so it wasn't updated. Close {0}, open it without them, then update again",
+            app.name
+        ));
+    }
+    Ok(())
+}
+
+/// The most `args` may take of the helper's command line, in UTF-16 units. Windows allows 32,767
+/// for the whole line; the rest is for the helper's own paths.
+#[cfg(windows)]
+const MAX_RESTART_UNITS: usize = 24_000;
+
+/// What `args` take of a Windows command line, in UTF-16 units: each with the space before it and
+/// the quotes and backslashes `std::process::Command` adds to keep it one argument.
+#[cfg(windows)]
+fn command_line_units(args: &[OsString]) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    let (quote, backslash) = (u16::from(b'"'), u16::from(b'\\'));
+    args.iter()
+        .map(|arg| {
+            let quoted = arg.is_empty() || arg.encode_wide().any(|c| c == u16::from(b' ') || c == u16::from(b'\t'));
+            let (mut units, mut run) = (1, 0);
+            for c in arg.encode_wide() {
+                units += 1;
+                if c == backslash {
+                    run += 1;
+                } else {
+                    if c == quote {
+                        units += run + 1;
+                    }
+                    run = 0;
+                }
+            }
+            if quoted { units + run + 2 } else { units }
+        })
+        .sum()
+}
+
+/// `program` started again with `args`, for the Unix helper, whose shell runs it as `"$@"`: no
+/// argument is ever read as shell text.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn relaunch_command<'a>(program: &'a Path, args: &'a [OsString]) -> Vec<&'a std::ffi::OsStr> {
+    std::iter::once(program.as_os_str()).chain(args.iter().map(OsString::as_os_str)).collect()
+}
+
+/// A macOS bundle opened again with `args`: what follows `--args` goes to the app, and `open`
+/// reads none of it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn relaunch_bundle_command<'a>(bundle: &'a Path, args: &'a [OsString]) -> Vec<&'a std::ffi::OsStr> {
+    let mut command = vec![std::ffi::OsStr::new("/usr/bin/open"), bundle.as_os_str()];
+    if !args.is_empty() {
+        command.push(std::ffi::OsStr::new("--args"));
+        command.extend(args.iter().map(OsString::as_os_str));
+    }
+    command
 }
 
 /// Starts `sh`, which waits for `pid` to exit and then runs `command`. Detached, so it outlives us.
@@ -908,7 +981,7 @@ fn flatpak_host_pid() -> Option<u32> {
 
 /// Starts a host helper that waits for this Flatpak instance to exit, then relaunches it via Flatpak on the host.
 #[cfg(target_os = "linux")]
-fn relaunch_flatpak_after_exit(app: &App, paths: &Paths) -> Result<(), String> {
+fn relaunch_flatpak_after_exit(app: &App, paths: &Paths, restart_args: &[OsString]) -> Result<(), String> {
     let host_pid = flatpak_host_pid();
     let instance_id = flatpak_instance_id();
     // Each wait clause polls until the old process is gone, then execs the relaunch command.
@@ -935,7 +1008,7 @@ fn relaunch_flatpak_after_exit(app: &App, paths: &Paths) -> Result<(), String> {
         (None, None) => return Err(format!("{} is updated; quit and reopen it to start the new version", app.name)),
     };
     let script = format!("({wait_clause}) &");
-    process::spawn_detached(flatpak_restart_command(app, &script, &target_arg, &pending_file(paths), &window_lock_file(paths)))
+    process::spawn_detached(flatpak_restart_command(app, &script, &target_arg, &pending_file(paths), &window_lock_file(paths), restart_args))
         .map_err(|e| format!("couldn't schedule the Flatpak restart ({e})"))
 }
 
@@ -945,14 +1018,16 @@ fn relaunch_flatpak_after_exit(app: &App, paths: &Paths) -> Result<(), String> {
 const FLATPAK_AFTER_WAIT: &str =
     r#"[ -e "$p" ] || exit 1; rm -f -- "$p"; command -v flock >/dev/null 2>&1 || exit 0; flock -n "$lock" true 2>/dev/null || exit 0; exec "$@""#;
 
+/// `restart_args` follow the app's id: `flatpak run` reads no option after it.
 #[cfg(target_os = "linux")]
-fn flatpak_restart_command(app: &App, script: &str, target: &str, pending: &Path, lock: &Path) -> std::process::Command {
+fn flatpak_restart_command(app: &App, script: &str, target: &str, pending: &Path, lock: &Path, restart_args: &[OsString]) -> std::process::Command {
     let app_id = app.bundle_id();
     // flatpak run reapplies persistent overrides; removing inherited variables alone is insufficient.
     let global_unset = format!("--unset-env={PRETEND_VAR}");
     let app_unset = format!("--unset-env={}", pretend_var(app));
     let mut cmd = process::command("flatpak-spawn");
     cmd.args(["--host", "sh", "-c", script, "sh", target]).arg(pending).arg(lock).args(["flatpak", "run", &global_unset, &app_unset, &app_id]);
+    cmd.args(restart_args);
     clear_pretend_version(&mut cmd, app);
     cmd
 }
@@ -972,32 +1047,58 @@ enum Finish {
 }
 
 /// The helper's arguments: [`FINISH_FLAG`], the process id to wait for, the exe to start
-/// afterwards, the SHA-256 the download was checked against, then the step.
+/// afterwards, the SHA-256 the download was checked against, the step, and, when there are any,
+/// [`RESTART_ARGS`] and the arguments to start the exe with.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn helper_args(pid: u32, exe: &Path, finish: &Finish, sha256: &str) -> Vec<OsString> {
+fn helper_args(pid: u32, exe: &Path, finish: &Finish, sha256: &str, restart_args: &[OsString]) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![FINISH_FLAG.into(), pid.to_string().into(), exe.into(), sha256.into()];
     match finish {
         Finish::Msi(msi) => args.extend(["msi".into(), msi.into()]),
         Finish::Portable { zip, tmp } => args.extend(["portable".into(), zip.into(), tmp.into()]),
     }
+    if !restart_args.is_empty() {
+        args.push(RESTART_ARGS.into());
+        args.extend_from_slice(restart_args);
+    }
     args
+}
+
+/// Ends the helper's own arguments: whatever follows is the app's, even when it reads like one of
+/// the helper's. The step before it has a fixed length, so it is found by its place, not searched.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RESTART_ARGS: &str = "--";
+
+/// What [`helper_args`] says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct HelperArgs {
+    pid: u32,
+    exe: PathBuf,
+    step: Finish,
+    sha256: String,
+    restart_args: Vec<OsString>,
 }
 
 /// Reads [`helper_args`] back.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_helper_args(args: &[OsString]) -> Option<(u32, PathBuf, Finish, String)> {
+fn parse_helper_args(args: &[OsString]) -> Option<HelperArgs> {
     let [flag, pid, exe, sha256, step @ ..] = args else { return None };
     if flag != FINISH_FLAG {
         return None;
     }
     let pid = pid.to_str()?.parse().ok()?;
     let sha256 = sha256.to_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?.to_string();
-    let finish = match step {
-        [kind, msi] if kind == "msi" => Finish::Msi(msi.into()),
-        [kind, zip, tmp] if kind == "portable" => Finish::Portable { zip: zip.into(), tmp: tmp.into() },
+    let (step, rest) = match step {
+        [kind, msi, rest @ ..] if kind == "msi" => (Finish::Msi(msi.into()), rest),
+        [kind, zip, tmp, rest @ ..] if kind == "portable" => (Finish::Portable { zip: zip.into(), tmp: tmp.into() }, rest),
         _ => return None,
     };
-    Some((pid, exe.into(), finish, sha256))
+    let restart_args = match rest {
+        [] => Vec::new(),
+        [separator, args @ ..] if separator == RESTART_ARGS => args.to_vec(),
+        _ => return None,
+    };
+    Some(HelperArgs { pid, exe: exe.into(), step, sha256, restart_args })
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1020,10 +1121,10 @@ const HELPER_DIR: &str = "launcher-update-helper";
 const PORTABLE_STAGING: &str = "launcher-update";
 
 /// Copies this program into the cache and starts the copy as the update helper, which waits for
-/// `pid` to exit, does `finish` and starts `exe`. Run from the cache, the helper doesn't hold the
+/// `pid` to exit, does `finish` and starts `exe` with `restart_args`. Run from the cache, the helper doesn't hold the
 /// installed exe that the step replaces.
 #[cfg(windows)]
-fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finish, sha256: &str) -> Result<(), String> {
+fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finish, sha256: &str, restart_args: &[OsString]) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| format!("couldn't find this program ({e})"))?;
     let dir = paths.cache.join(HELPER_DIR);
     // The previous update's copy, when it's still there.
@@ -1032,7 +1133,7 @@ fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finis
     let helper = dir.join(program.file_name().ok_or("this program has no file name")?);
     std::fs::copy(&program, &helper).map_err(|e| format!("couldn't schedule the update ({e})"))?;
     let mut cmd = process::command(&helper);
-    cmd.args(helper_args(pid, exe, finish, sha256));
+    cmd.args(helper_args(pid, exe, finish, sha256, restart_args));
     clear_pretend_version(&mut cmd, app);
     process::spawn_detached(cmd).map_err(|e| format!("couldn't schedule the update ({e})"))
 }
@@ -1045,7 +1146,9 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     if args.first().is_none_or(|a| a != FINISH_FLAG) {
         return None;
     }
-    let Some((pid, exe, step, sha256)) = parse_helper_args(args) else { return Some(Err("the update helper's arguments are incomplete".into())) };
+    let Some(HelperArgs { pid, exe, step, sha256, restart_args }) = parse_helper_args(args) else {
+        return Some(Err("the update helper's arguments are incomplete".into()));
+    };
     let Ok(me) = std::env::current_exe() else { return Some(Err("the update helper couldn't find itself".into())) };
     let paths = match Paths::for_exe(app, &exe) {
         Ok(paths) => paths,
@@ -1092,16 +1195,35 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     if window_open(&paths) != Some(false) {
         return Some(done);
     }
-    let started = signed_like(app, &me, &exe)
-        .and_then(|()| process::spawn_detached(std::process::Command::new(&exe)).map_err(|e| format!("couldn't start {} ({e})", exe.display())));
+    let started = signed_like(app, &me, &exe).and_then(|()| start_again(&exe, &restart_args));
     match &started {
-        Ok(()) => helper_log(&paths, &format!("started {} again", app.name)),
+        Ok(()) => helper_log(&paths, &started_line(app, restart_args.len())),
         Err(e) => {
             helper_log(&paths, &format!("couldn't start the app again: {e}"));
             record_failure(&paths, e);
         }
     }
     Some(done.and(started))
+}
+
+/// Starts `exe` with the arguments the app asked to be started again with. The error, which goes
+/// to the log and to the next start, names only the program.
+#[cfg(windows)]
+fn start_again(exe: &Path, restart_args: &[OsString]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(restart_args);
+    process::spawn_detached(cmd).map_err(|e| format!("couldn't start {} ({e})", exe.display()))
+}
+
+/// The log's line for a started app: how many arguments it got, never which (they may hold a
+/// person's folders, or a token).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn started_line(app: &App, arguments: usize) -> String {
+    match arguments {
+        0 => format!("started {} again", app.name),
+        1 => format!("started {} again with 1 argument", app.name),
+        n => format!("started {} again with {n} arguments", app.name),
+    }
 }
 
 /// Finishes an update on non-Windows platforms (no-op helper).
@@ -1553,11 +1675,11 @@ mod tests {
             Finish::Portable { zip: PathBuf::from(r"D:\Tools\x 1.zip"), tmp: PathBuf::from(r"D:\Tools\ArtCraftLauncherData\cache\launcher-update") };
         for finish in [msi, portable] {
             let sha = "0123456789abcdefABCDEF".repeat(3)[..64].to_string();
-            let args = helper_args(4242, exe, &finish, &sha);
+            let args = helper_args(4242, exe, &finish, &sha, &[]);
             assert_eq!(args.first().map(OsString::as_os_str), Some(std::ffi::OsStr::new(FINISH_FLAG)));
-            assert_eq!(parse_helper_args(&args), Some((4242, exe.to_path_buf(), finish, sha)));
+            let read = HelperArgs { pid: 4242, exe: exe.to_path_buf(), step: finish, sha256: sha, restart_args: Vec::new() };
+            assert_eq!(parse_helper_args(&args), Some(read));
         }
-        const SHA: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
         let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
         assert!(parse_helper_args(&os(&[FINISH_FLAG, "4242", "launcher.exe", SHA, "msi", "a.msi"])).is_some());
         for bad in [
@@ -1577,6 +1699,173 @@ mod tests {
         ] {
             assert_eq!(parse_helper_args(&bad), None, "{bad:?}");
         }
+    }
+
+    const SHA: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// Arguments an app may ask to be started again with, the awkward ones included.
+    fn awkward_args() -> Vec<OsString> {
+        let mut args: Vec<OsString> =
+            [r"C:\Users\Ann Lee\My notes\", r#"say "hi" \" there"#, "--", FINISH_FLAG, "msi", "", "$(touch /tmp/x) `id` ; %PATH% & 'q'", "ção"]
+                .map(OsString::from)
+                .to_vec();
+        #[cfg(windows)]
+        args.push(std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]));
+        #[cfg(unix)]
+        args.push(std::os::unix::ffi::OsStringExt::from_vec(vec![b'a', 0xFF, b'b']));
+        args
+    }
+
+    /// The app's own arguments reach the helper whole, and none is read as the helper's.
+    #[test]
+    fn the_helper_hands_the_apps_arguments_on_untouched() {
+        let exe = Path::new(r"C:\Program Files\Local Writer\localwriter.exe");
+        for step in [Finish::Msi("a.msi".into()), Finish::Portable { zip: "a.zip".into(), tmp: "staging".into() }] {
+            let read = parse_helper_args(&helper_args(7, exe, &step, SHA, &awkward_args())).expect("the helper's arguments");
+            assert_eq!(read, HelperArgs { pid: 7, exe: exe.to_path_buf(), step: step.clone(), sha256: SHA.into(), restart_args: awkward_args() });
+            // Without the separator nothing after the step is the app's.
+            let mut args = helper_args(7, exe, &step, SHA, &[]);
+            args.push("--control".into());
+            assert_eq!(parse_helper_args(&args), None);
+        }
+    }
+
+    /// The same through a real Windows command line: a child reads what the helper would.
+    #[cfg(windows)]
+    #[test]
+    fn the_apps_arguments_survive_a_windows_command_line() {
+        const CHILD: &str = "CRAFT_UPDATE_RESTART_ARGS_CHILD";
+        // The test runner only takes Unicode arguments.
+        let sent: Vec<OsString> = awkward_args().into_iter().filter(|a| a.to_str().is_some()).collect();
+        let step = Finish::Msi(r"C:\Users\Ann Lee\a.msi".into());
+        if std::env::var_os(CHILD).is_some() {
+            let args: Vec<OsString> = std::env::args_os().skip_while(|a| a != FINISH_FLAG).collect();
+            assert_eq!(parse_helper_args(&args).map(|read| read.restart_args), Some(sent));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "self_update::tests::the_apps_arguments_survive_a_windows_command_line", "--"])
+            .args(helper_args(7, Path::new(r"C:\a b\app.exe"), &step, SHA, &sent))
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// On Unix the program and its arguments are the helper's `"$@"`; `open` gets them after `--args`.
+    #[test]
+    fn the_unix_restart_keeps_each_argument_whole() {
+        let args = awkward_args();
+        let app = Path::new("/opt/local writer/localwriter");
+        let command = relaunch_command(app, &args);
+        assert_eq!((command[0], &command[1..]), (app.as_os_str(), &args.iter().map(OsString::as_os_str).collect::<Vec<_>>()[..]));
+        assert_eq!(relaunch_command(app, &[]), [app.as_os_str()]);
+
+        let bundle = Path::new("/Applications/Local Writer.app");
+        let command = relaunch_bundle_command(bundle, &args);
+        assert_eq!(command[..3], ["/usr/bin/open", "/Applications/Local Writer.app", "--args"].map(std::ffi::OsStr::new));
+        assert_eq!(command[3..], args.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+        assert_eq!(relaunch_bundle_command(bundle, &[]), ["/usr/bin/open", "/Applications/Local Writer.app"].map(std::ffi::OsStr::new));
+    }
+
+    /// The Unix helper's shell starts the app with its arguments, none of them read as shell text.
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_helper_starts_the_app_with_its_arguments() {
+        if crate::process::capture("sh", &["-c", "command -v flock"], std::time::Duration::from_secs(5)).is_none() {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        write_pending(&paths, crate::now() + 600).unwrap();
+        let out = dir.path().join("got");
+        let program = dir.path().join("my app");
+        std::fs::write(&program, format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n", out.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let args = awkward_args();
+        let status = helper_command(
+            &crate::suite::LAUNCHER,
+            gone.id(),
+            CLOSE_WAIT,
+            &pending_file(&paths),
+            &window_lock_file(&paths),
+            &helper_log_file(&paths),
+            &relaunch_command(&program, &args),
+        )
+        .status()
+        .unwrap();
+        assert!(status.success(), "{status}");
+        let expected: Vec<u8> = args.iter().flat_map(|a| a.as_bytes().iter().copied().chain([0])).collect();
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+        assert!(!helper_log_file(&paths).exists(), "the arguments are nobody's to log");
+    }
+
+    /// `flatpak run` gets them after the app's id, where it reads no options.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_flatpak_restart_passes_the_arguments_after_the_apps_id() {
+        let app = &crate::suite::LOCALWRITER;
+        let args = awkward_args();
+        let cmd = flatpak_restart_command(app, "exec \"$@\"", "123", Path::new("/tmp/pending"), Path::new("/tmp/window.lock"), &args);
+        let got: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        let id = got.iter().position(|a| *a == app.bundle_id().as_str()).expect("the app's id");
+        assert_eq!(got[id + 1..], args.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+    }
+
+    /// The helper's log and its errors say how many arguments, never which.
+    #[test]
+    fn the_helpers_log_never_holds_the_arguments() {
+        let app = &crate::suite::LOCALWRITER;
+        assert_eq!(started_line(app, 0), "started Local Writer again");
+        assert_eq!(started_line(app, 1), "started Local Writer again with 1 argument");
+        assert_eq!(started_line(app, 3), "started Local Writer again with 3 arguments");
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let error = start_again(&dir.path().join("missing.exe"), &["--control-token".into(), "s3cret".into()]).unwrap_err();
+            assert!(error.contains("missing.exe") && !error.contains("s3cret") && !error.contains("--control"), "{error}");
+        }
+    }
+
+    /// Arguments that can't be passed on whole stop the update before the download, and say so.
+    #[test]
+    fn arguments_that_cannot_be_passed_on_are_refused_not_cut() {
+        let app = &crate::suite::LOCALWRITER;
+        assert_eq!(check_restart_args(app, &[]), Ok(()));
+        // Only as the first one would the new version take it for the helper's flag.
+        assert_eq!(check_restart_args(app, &["--control".into(), FINISH_FLAG.into()]), Ok(()));
+        let helper = check_restart_args(app, &[FINISH_FLAG.into(), "1".into()]).unwrap_err();
+        assert!(helper.contains(FINISH_FLAG), "{helper}");
+        let files = |n: usize| (0..n).map(|i| OsString::from(format!(r"C:\Users\Ann Lee\Pictures\{i:05}.png"))).collect::<Vec<_>>();
+        assert_eq!(check_restart_args(app, &files(100)), Ok(()));
+        let many = check_restart_args(app, &files(2000));
+        if cfg!(windows) {
+            let error = many.unwrap_err();
+            assert!(error.contains("wasn't updated") && !error.contains("Ann Lee"), "{error}");
+        } else {
+            assert_eq!(many, Ok(()));
+        }
+    }
+
+    /// The length counted is the one Windows gets, and the longest list let through still starts.
+    #[cfg(windows)]
+    #[test]
+    fn the_command_line_length_counts_quotes_and_backslashes() {
+        let units = |a: &str| command_line_units(&[OsString::from(a)]);
+        assert_eq!(units("abc"), 4); // ` abc`
+        assert_eq!(units(""), 3); // ` ""`
+        assert_eq!(units("a b"), 6); // ` "a b"`
+        assert_eq!(units(r"a b\"), 8); // ` "a b\\"`
+        assert_eq!(units(r"a\b"), 4); // ` a\b`
+        assert_eq!(units(r#"a\"b"#), 7); // ` a\\\"b`
+        let longest = OsString::from("x".repeat(MAX_RESTART_UNITS - 1));
+        assert_eq!(check_restart_args(&crate::suite::LOCALWRITER, std::slice::from_ref(&longest)), Ok(()));
+        // As long as this command line is, `whoami` is started (it then refuses its argument).
+        assert_eq!(start_again(&system_program("whoami.exe"), &[longest]), Ok(()));
     }
 
     /// Arguments that aren't the helper's leave the launcher to start as usual.
@@ -2197,7 +2486,7 @@ mod tests {
     #[test]
     fn flatpak_restart_unsets_persistent_pretend_version_overrides() {
         for app in &crate::suite::SUITE {
-            let cmd = flatpak_restart_command(app, "exec \"$@\"", "123", Path::new("/tmp/pending"), Path::new("/tmp/window.lock"));
+            let cmd = flatpak_restart_command(app, "exec \"$@\"", "123", Path::new("/tmp/pending"), Path::new("/tmp/window.lock"), &[]);
             let args: Vec<_> = cmd.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
             let expected = [
                 "flatpak".to_string(),
@@ -2832,9 +3121,20 @@ mod tests {
         let unreadable = Release { tag: "nightly".into(), ..Release::default() };
         let readable = Release { tag: "v9.0.0".into(), version: version::parse("9.0.0"), ..Release::default() };
         for (release, running) in [(&unreadable, "0.1.0"), (&readable, "not a version")] {
-            let error =
-                update(&crate::suite::LAUNCHER, &install, release, platform, &http, &paths, &Stop::default(), &mut |_| (), &|| Ok(()), Some(running))
-                    .unwrap_err();
+            let error = update(
+                &crate::suite::LAUNCHER,
+                &install,
+                release,
+                platform,
+                &http,
+                &paths,
+                &Stop::default(),
+                &mut |_| (),
+                &|| Ok(()),
+                Some(running),
+                &[],
+            )
+            .unwrap_err();
             assert!(error.contains("couldn't tell whether"), "{running}: {error}");
         }
     }
@@ -2861,7 +3161,7 @@ mod tests {
         let install = Install::AppImage(dir.path().join("launcher.AppImage"));
         use crate::{Arch, Os};
         let platform = Platform { os: Os::Linux, arch: Arch::X64 };
-        let result = update(&crate::suite::LAUNCHER, &install, &release, platform, &http, &paths, &stop, &mut phase, &last, Some("0.2.0"));
+        let result = update(&crate::suite::LAUNCHER, &install, &release, platform, &http, &paths, &stop, &mut phase, &last, Some("0.2.0"), &[]);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("is not newer than currently running version"));
     }
@@ -2879,7 +3179,7 @@ mod tests {
         use crate::{Arch, Os};
         let platform = Platform { os: Os::Linux, arch: Arch::X64 };
         let running = Some("0.2.0-integration.20261029.f5b3f123");
-        let result = update(&crate::suite::LAUNCHER, &install, &release, platform, &http, &paths, &stop, &mut phase, &last, running);
+        let result = update(&crate::suite::LAUNCHER, &install, &release, platform, &http, &paths, &stop, &mut phase, &last, running, &[]);
         assert!(result.unwrap_err().contains("is not newer than currently running version"));
     }
 
