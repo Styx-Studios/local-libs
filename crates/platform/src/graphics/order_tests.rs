@@ -1,7 +1,7 @@
 //! The order of the adapters, and the selector that brings it to eframe.
 
 use super::{
-    order::{Candidate, Order, same},
+    order::{Candidate, Order, is_warp, same},
     *,
 };
 use eframe::wgpu::{AdapterInfo, Backend, PowerPreference};
@@ -125,6 +125,16 @@ fn after_a_failure_everything_but_that_adapter_is_left_in_the_same_order() {
             let picked = Order { preference }.pick(&candidates).map(|place| adapters[place]);
             assert_eq!(picked, expected, "without {}, {preference:?}", failed.name);
         }
+    }
+}
+
+#[test]
+fn warp_is_directx_12_and_software() {
+    let gpu = info("Some GPU", 1, 2, DeviceType::DiscreteGpu);
+    let warp = info("Microsoft Basic Render Driver", 0x1414, 0x8c, DeviceType::Cpu);
+    let gl = |info: &AdapterInfo| AdapterInfo { backend: Backend::Gl, ..info.clone() };
+    for (adapter, expected) in [(&warp, true), (&gpu, false), (&gl(&warp), false), (&gl(&gpu), false)] {
+        assert_eq!(is_warp(adapter), expected, "{} on {:?}", adapter.name, adapter.backend);
     }
 }
 

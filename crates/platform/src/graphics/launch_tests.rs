@@ -169,6 +169,7 @@ fn the_second_start_has_what_the_first_left_to_try() {
     let gpu = info("Some GPU", 1, 2, DeviceType::DiscreteGpu);
     let gl = AdapterInfo { backend: Backend::Gl, ..gpu.clone() };
     let warp = info("Microsoft Basic Render Driver", 0x1414, 0x8c, DeviceType::Cpu);
+    let gl_software = AdapterInfo { backend: Backend::Gl, ..warp.clone() };
     let weak = Dx12Adapter { meets_limits: false, ..GPU };
     let (dx12, both) = (Backends::DX12, Backends::DX12 | Backends::GL);
     let second = |backends| Some(Second { backends, without: None });
@@ -190,6 +191,7 @@ fn the_second_start_has_what_the_first_left_to_try() {
         (both, &[WARP], false, Some(&gl), second(dx12)),
         (both, &[WARP], true, Some(&gl), second(dx12)),
         (both, &[WARP], false, None, second(dx12)),
+        (both, &[WARP], false, Some(&gl_software), second(dx12)),
         (both, &[WARP], false, Some(&warp), None),
         (both, &[WARP], true, Some(&warp), None),
         (Backends::GL, &[], false, Some(&gl), second(dx12)),
