@@ -42,9 +42,17 @@
 //! that names no backend of this build counts as unset, with a warning in the log; a list keeps the
 //! names it got right. Other platforms keep eframe's default.
 //!
-//! Use: `craft_platform::graphics::configure(&mut options)` on the `eframe::NativeOptions`, once,
-//! before `eframe::run_native`. It returns what it chose ([`Choice`]), for a second start with
-//! [`fallback_backends`] and [`set_backends`].
+//! # Use
+//!
+//! [`Launch`] opens the window, in the place of `eframe::run_native`. It configures the options as
+//! above, starts once more with the other backend when the first start finds no graphics to draw
+//! with ([`fallback_backends`]; never after the app was created, nor when `WGPU_BACKEND` chose), and
+//! when nothing opens it tells the person: a release build has no console, so the app would just
+//! close. It can keep a small record of each start in a file, for apps with no logger.
+//!
+//! An app that has to call eframe itself uses the pieces: [`configure`] on the
+//! `eframe::NativeOptions`, once, before `eframe::run_native`, which returns what it chose
+//! ([`Choice`]), and [`fallback_backends`] with [`set_backends`] for a second start.
 
 mod env;
 mod launch;
