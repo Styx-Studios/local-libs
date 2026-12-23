@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::super::client::ClientAuth;
-use super::super::{AuthLimits, ChannelName, ConnectError, Lookup, ServerToken, TokenDir, TokenSource};
+use super::super::{AuthLimits, ChannelName, ClientTokenFlags, ConnectError, Lookup, ServerToken, TOKEN_FILE_FLAG, TokenDir, TokenSource};
 use super::gate::{serve, serve_on};
 use super::{TempDir, test_token};
-use crate::remote::Remote;
+use crate::remote::{Remote, Target};
 
 fn env(pairs: Vec<(&'static str, OsString)>) -> impl Fn(&str) -> Option<OsString> {
     move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
@@ -53,6 +53,11 @@ fn a_token_given_as_the_file_is_not_repeated() {
         assert!(!said.contains(token.as_str()), "the error repeats the token");
         assert!(said.contains("--control-token-file") && said.contains("goes in --control-token)"), "{said}");
     }
+    // `./TOKEN`: the folder is there, but nobody named one.
+    for lead in ["./", "../", ".//./", if cfg!(windows) { r".\" } else { "./" }] {
+        let said = lookup(None, Some(PathBuf::from(format!("{lead}{}", token.as_str()))), None).find_token(7979).unwrap_err().to_string();
+        assert!(!said.contains(token.as_str()), "{lead} repeats it");
+    }
     let short = lookup(None, Some(PathBuf::from("missing.token")), None).find_token(7979).unwrap_err().to_string();
     assert!(short.contains("missing.token"), "{short}");
     let tmp = TempDir::new("client-file-is-there");
@@ -62,6 +67,29 @@ fn a_token_given_as_the_file_is_not_repeated() {
     std::fs::write(&there, "short").unwrap();
     let said = lookup(None, Some(there), None).find_token(7979).unwrap_err().to_string();
     assert!(said.contains("a-file-with-a-long-name.token"), "{said}");
+    // Not in a folder by its name (`x/..` leads where the test cannot change the current folder),
+    // but the file is there: it is no token given by mistake.
+    std::fs::create_dir(tmp.path().join("x")).unwrap();
+    let there = tmp.path().join("x").join("..").join("a-file-with-a-long-name.token");
+    let said = lookup(None, Some(there), None).find_token(7979).unwrap_err().to_string();
+    assert!(said.contains("a-file-with-a-long-name.token"), "{said}");
+}
+
+/// Nor does any `Debug` on the way from the command line to the bridge show it.
+#[test]
+fn debug_never_shows_what_was_given_as_the_file() {
+    let token = test_token();
+    let args = || vec![TOKEN_FILE_FLAG.to_string(), token.as_str().to_string()];
+    let flags = || ClientTokenFlags::take(args()).unwrap().0;
+    let source = flags().source_in(&name(), env(vec![]));
+    let remote = Remote::lazy_authenticated("127.0.0.1:1", source.clone());
+    let mut shown = vec![format!("{:?}", flags()), format!("{source:?}"), format!("{:#?}", source), format!("{remote:?}")];
+    shown.push(format!("{:?}", Target::App(remote)));
+    for (at, shown) in shown.iter().enumerate() {
+        assert!(!shown.contains(token.as_str()), "number {at} shows it");
+        assert!(shown.contains("<given>"), "number {at} does not say that a file was given");
+    }
+    assert!(format!("{:?}", ClientTokenFlags::default()).contains("file: None"));
 }
 
 #[test]

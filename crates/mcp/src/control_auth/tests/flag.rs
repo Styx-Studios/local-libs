@@ -78,7 +78,17 @@ fn a_token_stuck_to_its_flag_with_nothing_between_is_cut_too() {
     let secret = test_token();
     let secret = secret.as_str();
     assert_eq!(option_name("--control-token-ab+cdefghijklmnopq"), TOKEN_FLAG, "not even its first letters");
-    for flag in [TOKEN_FLAG, TOKEN_FILE_FLAG, "-control-token", "--Control-Token"] {
+    for flag in [
+        TOKEN_FLAG,
+        TOKEN_FILE_FLAG,
+        "-control-token",
+        "--Control-Token",
+        "--control_token",
+        "--controltoken",
+        "--control_token_file",
+        "--controltokenfile",
+        "--CONTROL-tokenFile",
+    ] {
         for between in ["", "-", "_"] {
             assert!(option_name(&format!("{flag}{between}{secret}")) == flag, "{flag} {between:?}");
         }
@@ -92,6 +102,12 @@ fn another_option_that_begins_like_the_token_flag_keeps_its_name() {
         assert_eq!(option_name(typed), typed);
     }
     assert_eq!(option_name("--control-token-fil=x"), "--control-token-fil");
+    assert_eq!(option_name("--control-token-path=C:/a/long/folder/app.token"), "--control-token-path", "its value is not part of the name");
+    assert_eq!(option_name("--control_token_path"), "--control_token_path");
+    // Long is not a reason to hide a name: the user has to see what was typed wrong.
+    for typed in ["--automation-read-rot", "--automation-write-roots", "--a-very-long-option-nobody-knows"] {
+        assert_eq!(option_name(typed), typed);
+    }
 }
 
 /// The flag forgotten: the argument is the token.

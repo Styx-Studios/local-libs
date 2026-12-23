@@ -1,7 +1,9 @@
 //! The `--control-token VALUE` argument, and the client's `--control-token-file FILE`.
 
+use std::fmt;
 use std::path::PathBuf;
 
+use super::client::Given;
 use super::{ChannelName, Lookup, MIN_TOKEN_LEN, Token, TokenSource};
 
 /// The flag that carries a token chosen by the user.
@@ -10,11 +12,18 @@ pub const TOKEN_FLAG: &str = "--control-token";
 pub const TOKEN_FILE_FLAG: &str = "--control-token-file";
 
 /// The token a client was told to use on its command line: [`TOKEN_FLAG`] or [`TOKEN_FILE_FLAG`],
-/// at most one of them. `Debug` never shows a token.
-#[derive(Debug, Default)]
+/// at most one of them. `Debug` never shows a token, nor the file, which may be one given to the
+/// wrong flag.
+#[derive(Default)]
 pub struct ClientTokenFlags {
     token: Option<Token>,
     file: Option<PathBuf>,
+}
+
+impl fmt::Debug for ClientTokenFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientTokenFlags").field("token", &self.token).field("file", &self.file.as_ref().map(|_| Given)).finish()
+    }
 }
 
 impl ClientTokenFlags {
@@ -126,31 +135,52 @@ pub const NOT_SHOWN: &str = "(not shown)";
 /// The name ends at the first character no option's name has (anything but an ASCII letter, a
 /// digit, `-` or `_`), whatever stands between it and its value: `=`, `:`, a space, a tab, a line's
 /// end. With nothing in between, only the two token flags can be told from what follows: the name
-/// is then the flag's, also when a `-` follows it and what comes with it is long enough to be a
-/// token ([`MIN_TOKEN_LEN`]).
+/// is then the flag's, whatever its letter case and with or without its `-` (`--control_token`), also
+/// when a `-` or `_` follows it and what comes with it is long enough to be a token
+/// ([`MIN_TOKEN_LEN`]).
 ///
 /// An argument that does not start with `-` is no option: a short one is cut the same way (an
 /// unknown subcommand), and one long enough to be a token, its flag forgotten, is
 /// [`NOT_SHOWN`].
+///
+/// What it cannot tell: a name is never hidden for being long, or an option typed wrong
+/// (`--automation-read-rot`) would not be named. So a token that begins with `-` and stands alone,
+/// and one stuck, with nothing between, to any other option (`--conect` and the token), come back
+/// as if they were a name.
+///
+/// It is for the "unknown option" message only. A positional argument the app turns down is told by
+/// its position ("argument 3") or by what was expected in its place.
 pub fn option_name(arg: &str) -> &str {
     if !arg.starts_with('-') && arg.len() >= MIN_TOKEN_LEN {
         return NOT_SHOWN;
     }
     let end = arg.find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').unwrap_or(arg.len());
     let name = arg.get(..end).unwrap_or_default();
-    let dashes = name.len() - name.trim_start_matches('-').len();
     // The longer flag first: it begins with the other one.
     for flag in [TOKEN_FILE_FLAG, TOKEN_FLAG] {
-        let flag_end = dashes + flag.trim_start_matches('-').len();
-        let Some((typed, stuck)) = name.split_at_checked(flag_end) else { continue };
-        if !typed.trim_start_matches('-').eq_ignore_ascii_case(flag.trim_start_matches('-')) {
-            continue;
-        }
+        let Some((typed, stuck)) = end_of(flag, name).and_then(|end| name.split_at_checked(end)) else { continue };
         // A `-` may begin another option's name, unless what follows could be a whole token.
-        let value = arg.get(flag_end..).unwrap_or_default();
+        let value = arg.get(typed.len()..).unwrap_or_default();
         let value = value.split_once('=').map_or(value, |(before, _)| before);
-        let another = stuck.starts_with('-') && value.len() < MIN_TOKEN_LEN;
+        let another = stuck.starts_with(['-', '_']) && value.len() < MIN_TOKEN_LEN;
         return if another { name } else { typed };
     }
     name
+}
+
+/// Where `flag` ends in `name`, when `name` begins with it: in any letter case, `-` and `_` not
+/// counting.
+fn end_of(flag: &str, name: &str) -> Option<usize> {
+    let mut letters = flag.chars().filter(|c| *c != '-').peekable();
+    for (at, typed) in name.char_indices() {
+        let Some(letter) = letters.peek() else { return Some(at) };
+        if matches!(typed, '-' | '_') {
+            continue;
+        }
+        if !typed.eq_ignore_ascii_case(letter) {
+            return None;
+        }
+        letters.next();
+    }
+    letters.peek().is_none().then_some(name.len())
 }
