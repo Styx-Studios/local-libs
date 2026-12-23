@@ -19,6 +19,10 @@ pub struct PathGrants {
 impl PathGrants {
     /// [`RootFlags::take`], which also takes [`ANY_PATH_FLAG`]. It has no value, and together with a
     /// root it is an error: one of the two was not meant.
+    ///
+    /// It does not know which of the app's own options take a value, and takes the flag also where
+    /// such a value was expected (`--connect --automation-any-path`): call it on what is left once
+    /// the app took those options out.
     pub fn take(args: &[String]) -> Result<(Self, Vec<String>), String> {
         let mut any_path = false;
         let mut others = Vec::with_capacity(args.len());

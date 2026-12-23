@@ -64,7 +64,10 @@ same ideas. Its engine already enforces the automation roots process-wide, so it
   error naming the flag that is missing, and `--automation-any-path` confines nothing. That flag
   has no value and is an error together with a root. Until an app makes the change, its behaviour,
   help and errors are the same, and `--automation-any-path` is an option it does not know. An app
-  that makes it lists the flag in its help.
+  that makes it lists the flag in its help. `take` does not know the app's own options:
+  `--connect --automation-any-path`, a value forgotten, grants every path. So the app calls it on
+  what is left once its own options with a value were taken out (each refusing a value that starts
+  with `--`).
 - The folders must exist when given; links are followed; a Windows device name (`NUL`) or an
   alternate data stream (`x.svg:evil`) is refused.
 - `mcp --connect PORT` takes a bare port (loopback), `HOST:PORT`, or `localhost:PORT`; a host that
@@ -216,7 +219,8 @@ Two refusals say `busy` instead (below); every refusal has no id.
   case (an echo of the token, whole or cut; fewer characters, or ones spread apart, are not looked
   for). Neither `Display` nor `Debug` shows the token itself. A `--control-token-file` that is not
   there, nor the folder it would be in, is not named when the name is long enough to be a token
-  (the two flags mixed up).
+  (the two flags mixed up); `Debug` of the flags, the source, `Remote` and `Target` says only that a
+  file was given (`<given>`).
 
 The server, in the app:
 
@@ -289,9 +293,10 @@ match reach_app_with_variable(&name, connect.as_deref(), tokens, variable) {
 
 An argument the app does not know is never repeated whole: `"--control-token VALUE"` in one
 argument (one item of an MCP client's `args`, a quoted shortcut) or `--control-token:VALUE` is not
-the flag, so it reaches "unknown option", and the message goes to stderr and the log. Every message
-that names an argument goes through `option_name`, which cuts it at the first character no option's
-name has, and after the token flags even when nothing stands between:
+the flag, so it reaches "unknown option", and the message goes to stderr and the log. That message,
+and only that one, names the option through `option_name`, which cuts the argument at the first
+character no option's name has, and after the token flags (`--control_token` too) even when nothing
+stands between:
 
 ```rust
 use craft_mcp::control_auth::option_name;
@@ -302,6 +307,13 @@ other => return Err(format!("unknown mcp option `{}`", option_name(other))),
 An argument that does not start with `-` and is long enough to be a token comes back as
 `(not shown)`. An app that parses with `clap` passes `option_name` what clap says it did not
 expect, and drops clap's suggestion, which repeats the argument as it was typed.
+
+A positional argument the app turns down is not an option's name: the message says its position
+("argument 3") or what was expected there, never the text.
+
+What `option_name` cannot tell: a name is not hidden for being long, or a mistyped
+`--automation-read-root` would not be named. So a token that begins with `-` and stands alone, or
+one stuck to any other option with nothing between, is shown as a name.
 
 ### Keeping the token variable away from child processes
 
