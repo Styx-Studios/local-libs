@@ -16,7 +16,8 @@
 //!   with a small pool of places for connections that have not authenticated yet (the oldest
 //!   gives way to a new one) and a limit of authenticated ones, and hands each authenticated
 //!   connection to the app's request loop. [`Gate::refuse_and_close`] is the app's refusal of a line;
-//!   [`Gate::on_event`] tells the app what happened.
+//!   [`Gate::on_event`] tells the app what happened. The connection is a [`ControlStream`], which
+//!   no program the app starts inherits.
 //! - [`TokenSource`] and [`crate::remote::Remote::lazy_authenticated`]: the client side, which
 //!   finds the token and sends it to one loopback address per connection (a host name only to
 //!   its IPv4 loopback addresses); [`ConnectError`] says why it could not.
@@ -36,6 +37,7 @@ mod gate;
 mod handshake;
 mod limits;
 mod server_token;
+mod stream;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod token_file;
@@ -60,6 +62,7 @@ pub use gate::Gate;
 pub use handshake::{Admitted, Authenticated, AuthenticatedPlace, HandshakeError};
 pub use limits::{AuthLimits, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
 pub use server_token::ServerToken;
+pub use stream::ControlStream;
 pub use token_file::TokenDir;
 
 /// The method of the handshake line.
