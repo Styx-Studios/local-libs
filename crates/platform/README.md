@@ -10,6 +10,7 @@ third-party dependencies. Enable only the services a host uses.
 | `dialogs` | Reserve waiting workers before eager UI-thread native picker creation; serial requests, failure delivery and completion wakeups. The backend factory belongs to the app. |
 | `egui` | Combine with `dialogs` for the deferred-close guard or with `appearance` for native theme mapping. |
 | `appearance` | Linux/BSD XDG desktop preference observation, owned cancellable subscriptions, bounded reads/helper capture, legacy compatibility and reconnect. |
+| `eframe` | The window's graphics (`graphics`): backends that don't crash the app while loading, a second start, and a message when nothing opens. |
 | `browser` | Wasm download link/object URL ownership, cleanup on setup failure or abandonment, and cleanup timer registration before clicking. |
 
 
@@ -63,6 +64,46 @@ precedence, absence of both answers releases the native pin, and `sync_window_th
 It does not change styles or theme preference. Hosts whose custom palette is manual but whose
 native window follows System keep observation active for the native window. Native decoration
 rendering still depends on the window manager and requires visible acceptance testing.
+
+## The window's graphics
+
+`graphics::Launch` opens the window, in the place of `eframe::run_native`:
+
+```rust
+craft_platform::graphics::Launch::new(APP_ID)                         // run_native's app name
+    .automated(control.is_some())                                     // opened by a program: no message box
+    .record_in(config_dir.join("graphics.log"))                       // a PathBuf or an Option of one
+    .failure_text(FailureText::default().translated(|s| tr(s).into())) // the message in the app's language
+    .run(options, Box::new(move |cc| Ok(Box::new(App::new(cc)))))
+```
+
+To move an app that calls `graphics::configure(&mut options)` and `eframe::run_native(name, options,
+creator)`: delete the first, turn the second into `Launch::new(name).run(options, creator)`, drop the
+`mut` of `options`, and add the lines above that the app has a use for. All three are optional.
+
+- **Backends.** On Windows, a DirectX 12-only probe decides: DirectX 12 alone with a GPU that has the
+  limits of eframe's device; DirectX 12 and OpenGL when only WARP (drawing on the CPU) has them; OpenGL
+  alone when DirectX 12 has nothing that could draw, and on 32-bit builds. With both, the order is
+  DirectX 12 on a GPU, OpenGL on a GPU, WARP, and an adapter short of the limits is never picked. Vulkan is never loaded unless asked for. Other platforms keep eframe's default.
+- **`WGPU_BACKEND`** (`dx12`, `gl`, `vulkan`, or a list) still chooses, with no probe, no order and no
+  second start. A value that names no backend counts as unset; a list keeps the names it got right.
+- **Second start.** When the first start fails with a graphics error before the app is created, the
+  other of DirectX 12 and OpenGL is tried once. The app's creator runs at most once, and a
+  `window_builder` hook is kept (`NativeOptions::clone` drops it). Leave `run_and_return` on.
+- **When nothing opens**, Windows shows a message box: what was tried, the errors, and the way out. With
+  a terminal under stderr, in an app opened by automation, and on other systems, the same text goes to
+  stderr. The error is returned either way: return it from `main` for the exit code. Any other error
+  comes back as eframe gives it. The message names the app by its window title.
+- **The record** is written over at each opening, line by line, so a driver that takes the process down
+  leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start and its
+  error, and the adapter that draws. Nothing is written without a path, and a failure to write never
+  stops the app. An error of the app itself leaves only its kind.
+
+The strings of `FailureText::default()` are the keys for the app's catalogs. `{app}` and `{backends}`
+are filled in after the translation.
+
+The requirement, for the README of each app: "Windows 10 version 1709 or later, 64-bit; without DirectX
+12 and without OpenGL 3.3, the window is drawn by the CPU."
 
 ## Browser downloads
 
