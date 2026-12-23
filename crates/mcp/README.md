@@ -355,7 +355,7 @@ long; later reconnections still have 30 s, and without `--connect` the first ans
 
 `Remote::call` waits for the app: up to 90 s without a byte of the reply. A server that hears
 `notifications/cancelled` (or its transport closing) while a call runs uses `call_cancellable`,
-which asks on the same thread, about every 100 ms, whether to go on; no thread of the app's own is
+which asks on the same thread, about every 100 ms while nothing moves, whether to go on; no thread of the app's own is
 needed around the bridge:
 
 ```rust

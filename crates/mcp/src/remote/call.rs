@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -19,6 +20,9 @@ use crate::jsonrpc::read_line_capped;
 
 /// How often a call that can be given up asks its caller.
 const POLL: Duration = Duration::from_millis(100);
+/// The longest single wait asked of the system, which has no room for any [`Duration`]; a longer
+/// limit takes several.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 /// The pause between attempts to write to a connection whose buffers are full.
 const WRITE_PAUSE: Duration = Duration::from_millis(5);
 
@@ -57,7 +61,8 @@ impl std::error::Error for CallError {}
 /// is not asked again).
 pub(crate) struct Patience<'a> {
     cancelled: Option<&'a mut dyn FnMut() -> bool>,
-    gave_up: bool,
+    /// What the caller last said.
+    pub(crate) gave_up: bool,
 }
 
 impl<'a> Patience<'a> {
@@ -66,7 +71,7 @@ impl<'a> Patience<'a> {
         Self { cancelled: None, gave_up: false }
     }
 
-    fn until(cancelled: &'a mut dyn FnMut() -> bool) -> Self {
+    pub(crate) fn until(cancelled: &'a mut dyn FnMut() -> bool) -> Self {
         Self { cancelled: Some(cancelled), gave_up: false }
     }
 
@@ -91,7 +96,7 @@ impl<'a> Patience<'a> {
 }
 
 /// The error of a wait its caller gave up; [`Patience`] is what tells it from a failure.
-pub(crate) fn gave_up() -> std::io::Error {
+fn gave_up() -> std::io::Error {
     std::io::Error::other("given up by the caller")
 }
 
@@ -104,7 +109,7 @@ struct Asking<'a, 'b> {
 impl BufRead for Asking<'_, '_> {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         if self.patience.can_end() && self.reader.buffer().is_empty() {
-            wait_for_bytes(self.reader.get_ref(), self.patience)?;
+            wait_for_bytes(self.reader.get_ref(), REPLY_TIMEOUT, self.patience)?;
         }
         self.reader.fill_buf()
     }
@@ -122,12 +127,42 @@ impl Read for Asking<'_, '_> {
     }
 }
 
-/// Wait until `stream` has something to read (or its end), for [`REPLY_TIMEOUT`] at most. It only
-/// peeks: a wait that runs out never takes a byte.
-fn wait_for_bytes(stream: &ControlStream, patience: &mut Patience) -> std::io::Result<()> {
+/// The read timeout to put back on a socket whose own was shortened: at [`ReadTimeout::restore`],
+/// or when dropped before it (the caller's callback panicked).
+struct ReadTimeout<'a> {
+    stream: &'a TcpStream,
+    after: Option<Duration>,
+}
+
+impl ReadTimeout<'_> {
+    fn restore(mut self) -> std::io::Result<()> {
+        self.after.take().map_or(Ok(()), |after| self.stream.set_read_timeout(Some(after)))
+    }
+}
+
+impl Drop for ReadTimeout<'_> {
+    fn drop(&mut self) {
+        if let Some(after) = self.after.take() {
+            // Unwinding: there is nobody to tell.
+            let _ = self.stream.set_read_timeout(Some(after));
+        }
+    }
+}
+
+/// Wait until `stream` has something to read (or its end), for `limit` at most, asking the caller
+/// while nothing comes. It only peeks: a wait that runs out never takes a byte. Afterwards `limit`
+/// is the stream's read timeout.
+pub(crate) fn wait_for_bytes(stream: &TcpStream, limit: Duration, patience: &mut Patience) -> std::io::Result<()> {
     let started = Instant::now();
-    stream.set_read_timeout(Some(POLL))?;
+    let timeout = ReadTimeout { stream, after: Some(limit.min(LONGEST_WAIT)) };
     let outcome = loop {
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break Err(ErrorKind::TimedOut.into());
+        }
+        if let Err(e) = stream.set_read_timeout(Some(patience.slice(left).min(LONGEST_WAIT))) {
+            break Err(e);
+        }
         match stream.peek(&mut [0]) {
             Ok(_) => break Ok(()),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -135,28 +170,31 @@ fn wait_for_bytes(stream: &ControlStream, patience: &mut Patience) -> std::io::R
                 if patience.over() {
                     break Err(gave_up());
                 }
-                if started.elapsed() >= REPLY_TIMEOUT {
-                    break Err(e);
-                }
             }
             Err(e) => break Err(e),
         }
     };
-    stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    timeout.restore()?;
     outcome
 }
 
 /// Write `line`, asking the caller while the app takes nothing. The error comes with whether any of
 /// it went out.
-fn send(stream: &mut ControlStream, line: &[u8], patience: &mut Patience) -> Result<(), (std::io::Error, bool)> {
+pub(super) fn send(stream: &mut ControlStream, line: &[u8], patience: &mut Patience) -> Result<(), (std::io::Error, bool)> {
     if !patience.can_end() {
         // How much of it went out is not known.
         return stream.write_all(line).map_err(|e| (e, true));
     }
     stream.set_nonblocking(true).map_err(|e| (e, false))?;
+    write_while(stream, line, patience)?;
+    stream.set_nonblocking(false).map_err(|e| (e, true))
+}
+
+/// The loop of [`send`], on a writer that does not block.
+pub(super) fn write_while(out: &mut impl Write, line: &[u8], patience: &mut Patience) -> Result<(), (std::io::Error, bool)> {
     let mut sent = 0;
     while sent < line.len() {
-        let failed = match stream.write(&line[sent..]) {
+        let failed = match out.write(&line[sent..]) {
             Ok(0) => ErrorKind::WriteZero.into(),
             Ok(n) => {
                 sent += n;
@@ -174,7 +212,7 @@ fn send(stream: &mut ControlStream, line: &[u8], patience: &mut Patience) -> Res
         };
         return Err((failed, sent > 0));
     }
-    stream.set_nonblocking(false).map_err(|e| (e, true))
+    Ok(())
 }
 
 impl Remote {
@@ -185,10 +223,10 @@ impl Remote {
     }
 
     /// [`Remote::call`], which the caller can give up: `cancelled` is asked on this thread, before
-    /// anything is sent and then about every 100 ms, and once it says true the call returns. The
-    /// error tells what is known of the call ([`CallError`]): given up in the queue
-    /// ([`CallError::NothingRan`]: nothing was sent, nor will be), or after it was sent
-    /// ([`CallError::MayHaveRun`]: the app cannot be stopped from here).
+    /// anything is sent and then about every 100 ms while the app neither takes nor sends a byte,
+    /// and once it says true the call returns. The error tells what is known of the call
+    /// ([`CallError`]): given up in the queue ([`CallError::NothingRan`]: nothing was sent, nor will
+    /// be), or after it was sent ([`CallError::MayHaveRun`]: the app cannot be stopped from here).
     ///
     /// The queue is the wait for the reply the app still owes to a call given up before: this one is
     /// sent only after that reply came (or its connection ended, or 90 s went by), as it would be
@@ -200,6 +238,19 @@ impl Remote {
     }
 
     fn run(&mut self, method: &str, params: Value, patience: &mut Patience) -> Result<Value, CallError> {
+        if self.mid_call {
+            // The callback panicked under the last call: part of its line, or its reply, may be left
+            // on the connection.
+            self.conn = None;
+            self.owed = false;
+        }
+        self.mid_call = true;
+        let outcome = self.attempt(method, params, patience);
+        self.mid_call = false;
+        outcome
+    }
+
+    fn attempt(&mut self, method: &str, params: Value, patience: &mut Patience) -> Result<Value, CallError> {
         let queued = self.owed;
         if patience.over() || !self.settle(patience) {
             let when = if queued { "while it waited for an earlier call" } else { "before it was sent" };
@@ -223,13 +274,7 @@ impl Remote {
         };
         if let Err((e, went_out)) = send(writer, line.as_bytes(), patience) {
             self.conn = None;
-            return Err(if !patience.gave_up {
-                self.failed(method, &e)
-            } else if went_out {
-                self.abandoned(method)
-            } else {
-                self.unsent(method, "before it was sent")
-            });
+            return Err(self.cut_short(method, &e, went_out, patience.gave_up));
         }
         let mut buf = Vec::new();
         let v: Value = match self.read_reply(&mut buf, patience) {
@@ -309,6 +354,15 @@ impl Remote {
         }
         let reply = std::str::from_utf8(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
         serde_json::from_str(reply.trim()).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, format!("bad reply from app: {e}")))
+    }
+
+    /// The line did not go out whole.
+    pub(super) fn cut_short(&self, method: &str, e: &std::io::Error, went_out: bool, given_up: bool) -> CallError {
+        match (given_up, went_out) {
+            (false, _) => self.failed(method, e),
+            (true, true) => self.abandoned(method),
+            (true, false) => self.unsent(method, "before it was sent"),
+        }
     }
 
     /// Given up before anything went out.
