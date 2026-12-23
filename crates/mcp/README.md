@@ -269,6 +269,24 @@ match reach_app_with_variable(&name, connect.as_deref(), tokens, variable) {
 }
 ```
 
+### Naming an option the app does not know
+
+An argument the app does not know is never repeated whole: `"--control-token VALUE"` in one
+argument (one item of an MCP client's `args`, a quoted shortcut) or `--control-token:VALUE` is not
+the flag, so it reaches "unknown option", and the message goes to stderr and the log. Every message
+that names an argument goes through `option_name`, which cuts it at the first character no option's
+name has, and after the token flags even when nothing stands between:
+
+```rust
+use craft_mcp::control_auth::option_name;
+
+other => return Err(format!("unknown mcp option `{}`", option_name(other))),
+```
+
+An argument that does not start with `-` and is long enough to be a token comes back as
+`(not shown)`. An app that parses with `clap` passes `option_name` what clap says it did not
+expect, and drops clap's suggestion, which repeats the argument as it was typed.
+
 ### Keeping the token variable away from child processes
 
 An app with a window starts processes (the file picker, a link opened in the browser, the

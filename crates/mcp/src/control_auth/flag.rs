@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{ChannelName, Lookup, Token, TokenSource};
+use super::{ChannelName, Lookup, MIN_TOKEN_LEN, Token, TokenSource};
 
 /// The flag that carries a token chosen by the user.
 pub const TOKEN_FLAG: &str = "--control-token";
@@ -114,4 +114,43 @@ pub fn take_token_flag(args: Vec<String>) -> Result<(Option<Token>, Vec<String>)
         token = Some(Token::parse(&value).map_err(|e| format!("{TOKEN_FLAG}: {e}"))?);
     }
     Ok((token, rest))
+}
+
+/// What [`option_name`] gives for an argument that may be a token as a whole.
+pub const NOT_SHOWN: &str = "(not shown)";
+
+/// The name of the option in `arg`, an argument as it was typed, for the message about one the app
+/// does not know: never what came stuck to the name, which may be a token (`"--control-token
+/// VALUE"` as a single argument, `--control-token:VALUE`).
+///
+/// The name ends at the first character no option's name has (anything but an ASCII letter, a
+/// digit, `-` or `_`), whatever stands between it and its value: `=`, `:`, a space, a tab, a line's
+/// end. With nothing in between, only the two token flags can be told from what follows: the name
+/// is then the flag's, also when a `-` follows it and what comes with it is long enough to be a
+/// token ([`MIN_TOKEN_LEN`]).
+///
+/// An argument that does not start with `-` is no option: a short one is cut the same way (an
+/// unknown subcommand), and one long enough to be a token, its flag forgotten, is
+/// [`NOT_SHOWN`].
+pub fn option_name(arg: &str) -> &str {
+    if !arg.starts_with('-') && arg.len() >= MIN_TOKEN_LEN {
+        return NOT_SHOWN;
+    }
+    let end = arg.find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').unwrap_or(arg.len());
+    let name = arg.get(..end).unwrap_or_default();
+    let dashes = name.len() - name.trim_start_matches('-').len();
+    // The longer flag first: it begins with the other one.
+    for flag in [TOKEN_FILE_FLAG, TOKEN_FLAG] {
+        let flag_end = dashes + flag.trim_start_matches('-').len();
+        let Some((typed, stuck)) = name.split_at_checked(flag_end) else { continue };
+        if !typed.trim_start_matches('-').eq_ignore_ascii_case(flag.trim_start_matches('-')) {
+            continue;
+        }
+        // A `-` may begin another option's name, unless what follows could be a whole token.
+        let value = arg.get(flag_end..).unwrap_or_default();
+        let value = value.split_once('=').map_or(value, |(before, _)| before);
+        let another = stuck.starts_with('-') && value.len() < MIN_TOKEN_LEN;
+        return if another { name } else { typed };
+    }
+    name
 }
