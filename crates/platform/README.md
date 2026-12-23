@@ -104,7 +104,9 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   when it leads somewhere (a terminal, a file, a pipe), so a script gets the text and the exit code and
   never waits for a click; in a message box on Windows when it doesn't: the Explorer, the Start menu, the
   autostart, the restart after an update. `automated` keeps the box away from a program that drives the
-  app and gives it no stderr. The exit code is a failure either way. Any other error is printed to stderr by
+  app and gives it no stderr. The null device counts as no stderr, since the restart after an update looks
+  the same: a script that throws stderr away (`2>nul`, `Stdio::null()`, `DEVNULL`) needs the app to be
+  `automated`, or it gets the box. The exit code is a failure either way. Any other error is printed to stderr by
   `run_to_exit_code`, and comes back from `run` as eframe gives it. The message names the app by its window title.
 - **The record** is written over at each opening, line by line, so a driver that takes the process down
   leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start, the
