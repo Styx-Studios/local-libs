@@ -107,8 +107,8 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   app and gives it no stderr. The exit code is a failure either way. Any other error is printed to stderr by
   `run_to_exit_code`, and comes back from `run` as eframe gives it. The message names the app by its window title.
 - **The record** is written over at each opening, line by line, so a driver that takes the process down
-  leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start and its
-  error, and the adapter that draws. Nothing is written without a path, and a failure to write never
+  leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start, the
+  adapter it passes over and its error, and the adapter that draws. Nothing is written without a path, and a failure to write never
   stops the app. An error of the app itself leaves only its kind. Its folder is made if missing, so an
   app that still moves a settings folder from an old name gives no path while the old folder waits.
 

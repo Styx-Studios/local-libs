@@ -203,6 +203,15 @@ fn the_second_start_has_what_the_first_left_to_try() {
 /// probe `found` that: the backends of each, and what its selector picks among the adapters of them.
 #[cfg(windows)]
 fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions)) -> Vec<(Backends, Result<DeviceType, String>)> {
+    picked_in(&no_record(), found, configure_app)
+}
+
+#[cfg(windows)]
+fn picked_in(
+    record: &Rc<Record>,
+    found: &[Dx12Adapter],
+    configure_app: impl FnOnce(&mut NativeOptions),
+) -> Vec<(Backends, Result<DeviceType, String>)> {
     let mut options = NativeOptions::default();
     configure_app(&mut options);
     let adapters = order_tests::dx12_adapters(&NativeOptions::default());
@@ -224,7 +233,7 @@ fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions))
             picks.push((backends, pick.map(|adapter| adapter.get_info().device_type)));
             Err(graphics_error("the adapter does not draw"))
         },
-        &no_record(),
+        record,
     );
     picks
 }
@@ -233,7 +242,9 @@ fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions))
 #[test]
 fn the_adapter_that_failed_is_not_picked_again() {
     let usable = probe_dx12(&NativeOptions::default());
-    let picks = picked(&usable, |_| {});
+    let folder = record_tests::Folder::new();
+    let picks = picked_in(&Rc::new(Record::start(Some(folder.file()), "Test App")), &usable, |_| {});
+    let written = std::fs::read_to_string(folder.file()).expect("the record");
     let gpus = usable.iter().filter(|adapter| adapter.device_type != DeviceType::Cpu && adapter.meets_limits).count();
     match gpus {
         // The build machines: WARP alone, in the first start.
@@ -242,6 +253,7 @@ fn the_adapter_that_failed_is_not_picked_again() {
             assert_eq!(picks.len(), 2, "{picks:?}");
             assert_ne!(picks[0].1, Ok(DeviceType::Cpu));
             assert_eq!(picks[1], (Backends::DX12 | Backends::GL, Ok(DeviceType::Cpu)));
+            assert!(written.contains("\nStart 1: DirectX 12\n") && written.contains("\nStart 2: DirectX 12, OpenGL, without "), "{written}");
         }
         _ => assert!(picks.len() == 2 && picks[1].0 == Backends::DX12 | Backends::GL, "{picks:?}"),
     }
