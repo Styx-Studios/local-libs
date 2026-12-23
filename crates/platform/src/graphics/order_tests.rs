@@ -1,14 +1,14 @@
 //! The order of the adapters, and the selector that brings it to eframe.
 
 use super::{
-    order::{Candidate, first},
+    order::{Candidate, Order},
     *,
 };
 use eframe::wgpu::{AdapterInfo, Backend, PowerPreference};
 use std::sync::Arc;
 
 const fn candidate(backend: Backend, device_type: DeviceType, meets_limits: bool) -> Candidate {
-    Candidate { backend, device_type, software: matches!(device_type, DeviceType::Cpu), meets_limits }
+    Candidate { backend, device_type, software: matches!(device_type, DeviceType::Cpu), meets_limits, draws_window: true }
 }
 
 const DX12_DISCRETE: Candidate = candidate(Backend::Dx12, DeviceType::DiscreteGpu, true);
@@ -24,7 +24,7 @@ const GL_SOFTWARE: Candidate = candidate(Backend::Gl, DeviceType::Cpu, true);
 const PREFERENCES: [PowerPreference; 3] = [PowerPreference::HighPerformance, PowerPreference::LowPower, PowerPreference::None];
 
 fn pick(adapters: &[Candidate], preference: PowerPreference) -> Option<Candidate> {
-    first(adapters.iter().map(|c| (*c, *c)), preference)
+    Order { preference }.pick(adapters).map(|place| adapters[place])
 }
 
 #[test]
@@ -62,6 +62,32 @@ fn the_power_preference_decides_between_two_gpus() {
     assert_eq!(pick(&[DX12_DISCRETE, DX12_INTEGRATED], PowerPreference::None), Some(DX12_DISCRETE), "the first listed");
 }
 
+/// The laptop whose second GPU drives no screen, or OpenGL without this window's pixel format.
+#[test]
+fn an_adapter_that_cannot_draw_on_the_window_is_never_picked() {
+    let elsewhere = |adapter: Candidate| Candidate { draws_window: false, ..adapter };
+    for (adapters, expected) in [
+        (&[elsewhere(DX12_DISCRETE), DX12_INTEGRATED][..], Some(DX12_INTEGRATED)),
+        (&[elsewhere(DX12_INTEGRATED), GL, WARP], Some(GL)),
+        (&[elsewhere(GL), WARP], Some(WARP)),
+        (&[elsewhere(DX12_DISCRETE), elsewhere(WARP)], None),
+    ] {
+        for preference in PREFERENCES {
+            assert_eq!(pick(adapters, preference), expected, "{adapters:?}, {preference:?}");
+        }
+    }
+}
+
+#[test]
+fn the_order_follows_the_power_preference_of_the_setup() {
+    for (preference, expected) in [(PowerPreference::HighPerformance, 1), (PowerPreference::LowPower, 0)] {
+        let mut options = NativeOptions::default();
+        let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup else { panic!("eframe's default setup is CreateNew") };
+        create.power_preference = preference;
+        assert_eq!(Order::of(create).pick(&[DX12_INTEGRATED, DX12_DISCRETE]), Some(expected), "{preference:?}");
+    }
+}
+
 #[test]
 fn a_backend_the_app_added_is_still_an_adapter() {
     // `set_backends` with Vulkan after `configure`: last, but not refused.
@@ -72,7 +98,8 @@ fn a_backend_the_app_added_is_still_an_adapter() {
 
 #[test]
 fn warp_behind_the_opengl_layer_is_software() {
-    let named = |name: &str, device_type| Candidate::new(&AdapterInfo { name: name.into(), ..AdapterInfo::new(device_type, Backend::Gl) }, true);
+    let named =
+        |name: &str, device_type| Candidate::new(&AdapterInfo { name: name.into(), ..AdapterInfo::new(device_type, Backend::Gl) }, true, true);
     assert!(named("D3D12 (Microsoft Basic Render Driver)", DeviceType::Other).software);
     assert!(named("llvmpipe (LLVM 15.0.7, 256 bits)", DeviceType::Cpu).software);
     assert!(!named("D3D12 (Intel(R) UHD Graphics 630)", DeviceType::IntegratedGpu).software);

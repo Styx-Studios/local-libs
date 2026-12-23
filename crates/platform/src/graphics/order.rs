@@ -19,21 +19,23 @@ pub(super) struct Candidate {
     pub software: bool,
     /// Whether it can create the device eframe will ask for.
     pub meets_limits: bool,
+    /// Whether it can draw on the window.
+    pub draws_window: bool,
 }
 
 impl Candidate {
-    pub fn new(info: &AdapterInfo, meets_limits: bool) -> Self {
+    pub fn new(info: &AdapterInfo, meets_limits: bool, draws_window: bool) -> Self {
         // OpenGL tells no device type, so wgpu guesses it from the name: WARP behind Microsoft's
         // OpenGL-on-DirectX 12 layer comes out as `Other`.
         let software = info.device_type == DeviceType::Cpu || info.name.to_lowercase().contains("microsoft basic render");
-        Self { backend: info.backend, device_type: info.device_type, software, meets_limits }
+        Self { backend: info.backend, device_type: info.device_type, software, meets_limits, draws_window }
     }
 
     /// The lower goes first; `None` can't draw the window. DirectX 12 on a GPU, OpenGL on a GPU,
     /// WARP, and then whatever else an app put in the instance. `preference` only decides between
     /// two GPUs of the same kind, in wgpu's own order.
     pub fn rank(&self, preference: PowerPreference) -> Option<(u8, u8)> {
-        if !self.meets_limits {
+        if !self.meets_limits || !self.draws_window {
             return None;
         }
         let kind = match (self.backend, self.software) {
@@ -54,9 +56,24 @@ impl Candidate {
     }
 }
 
-/// The first of `adapters` in the order of [`Candidate::rank`]; the one listed first on a tie.
-pub(super) fn first<T>(adapters: impl IntoIterator<Item = (T, Candidate)>, preference: PowerPreference) -> Option<T> {
-    adapters.into_iter().filter_map(|(adapter, c)| Some((c.rank(preference)?, adapter))).min_by_key(|(rank, _)| *rank).map(|(_, adapter)| adapter)
+/// What decides between the adapters, taken from the window's setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Order {
+    pub preference: PowerPreference,
+}
+
+impl Order {
+    /// The order for `create` as it is now.
+    pub fn of(create: &WgpuSetupCreateNew) -> Self {
+        Self { preference: create.power_preference }
+    }
+
+    /// The place in `adapters` of the one that goes first by [`Candidate::rank`]; the one listed first
+    /// on a tie.
+    pub fn pick(&self, adapters: &[Candidate]) -> Option<usize> {
+        let ranks = adapters.iter().enumerate().filter_map(|(place, adapter)| Some((adapter.rank(self.preference)?, place)));
+        ranks.min().map(|(_, place)| place)
+    }
 }
 
 /// Makes eframe pick the window's adapter in this order. An app's own selector stays. The power
@@ -65,12 +82,15 @@ pub(super) fn install(create: &mut WgpuSetupCreateNew) {
     if create.native_adapter_selector.is_some() {
         return;
     }
-    let (descriptor, preference) = (Arc::clone(&create.device_descriptor), create.power_preference);
+    let (descriptor, order) = (Arc::clone(&create.device_descriptor), Order::of(create));
     create.native_adapter_selector = Some(Arc::new(move |adapters: &[Adapter], surface: Option<&Surface<'_>>| {
-        let candidates = adapters.iter().filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface))).map(|adapter| {
-            let meets = meets_limits(&descriptor(adapter).required_limits, &adapter.limits());
-            (adapter, Candidate::new(&adapter.get_info(), meets))
-        });
-        first(candidates, preference).cloned().ok_or_else(|| format!("none of the {} adapters found can draw the window", adapters.len()))
+        let candidate = |adapter: &Adapter| {
+            let meets_limits = meets_limits(&descriptor(adapter).required_limits, &adapter.limits());
+            let draws_window = surface.is_none_or(|surface| adapter.is_surface_supported(surface));
+            Candidate::new(&adapter.get_info(), meets_limits, draws_window)
+        };
+        let candidates: Vec<_> = adapters.iter().map(candidate).collect();
+        let picked = order.pick(&candidates).and_then(|place| adapters.get(place));
+        picked.cloned().ok_or_else(|| format!("none of the {} adapters found can draw the window", adapters.len()))
     }));
 }
