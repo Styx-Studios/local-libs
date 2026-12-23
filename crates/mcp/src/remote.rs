@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::control_auth::{ClientAuth, ConnectError, Dial, TokenSource, authenticated_connection, connect_failure, loopback_candidates};
+use crate::control_auth::{
+    ClientAuth, ConnectError, ControlStream, Dial, TokenSource, authenticated_connection, connect_failure, loopback_candidates,
+};
 use crate::jsonrpc::read_line_capped;
 
 mod reach;
@@ -76,7 +78,7 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 /// loopback addresses are tried (for a host name, its IPv4 ones); a failed connection moves on to
 /// the next address, and the token is written on one connection only: a refused or failed
 /// handshake ends the attempt.
-fn connect_with_token(addr: &str, auth: &ClientAuth) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
+fn connect_with_token(addr: &str, auth: &ClientAuth) -> Result<(BufReader<ControlStream>, ControlStream), ConnectError> {
     let port =
         addr.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).ok_or_else(|| ConnectError::Address(format!("{addr}: no port")))?;
     let token = auth.source.find_token(port)?;
@@ -91,7 +93,7 @@ pub struct Remote {
     addr: String,
     /// The token sent first on every connection, for an app whose channel requires one.
     auth: Option<ClientAuth>,
-    conn: Option<(BufReader<TcpStream>, TcpStream)>,
+    conn: Option<(BufReader<ControlStream>, ControlStream)>,
     next_id: u64,
 }
 
@@ -160,10 +162,9 @@ impl Remote {
             match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
-                    let read = s.try_clone().map_err(ConnectError::Io)?;
-                    // On the handle the reader reads (Windows: not shared by a `try_clone` pair).
-                    read.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(ConnectError::Io)?;
-                    self.conn = Some((BufReader::new(read), s));
+                    s.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(ConnectError::Io)?;
+                    let s = ControlStream::from(s);
+                    self.conn = Some((BufReader::new(s.clone()), s));
                     return Ok(());
                 }
                 Err(e) => last = Some(e),

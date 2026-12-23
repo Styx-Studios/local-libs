@@ -144,10 +144,14 @@ Two refusals say `busy` instead (below); every refusal has no id.
     connection, and on Windows the reset throws away the answer the client had not read yet. The
     app's own refusals after the token (a line too long, not JSON) go through
     `Gate::refuse_and_close`, which drains for the same gate's grace.
-  - An authenticated connection is handed over with `idle_timeout` (600 s) as its read timeout, set
-    on `reader.get_ref()` (on Windows a timeout set on the other handle of a `try_clone` pair does
-    not apply to the reader), and `write_timeout` (30 s). One idle that long is closed by the app's
-    loop (the read fails) without a word to the client.
+  - An authenticated connection is a `ControlStream`: one socket for the reader and the writer,
+    never a `TcpStream::try_clone`, whose handle every program the app starts would inherit on
+    Windows (the client then saw the app close only when that program ended). It has `Read`,
+    `Write` and, through `Deref`, the rest of `TcpStream` (timeouts, `shutdown`); a loop that needs
+    another half clones it. An app names it where it named the `TcpStream`:
+    `fn serve(reader: BufReader<ControlStream>, writer: ControlStream)`.
+  - It is handed over with `idle_timeout` (600 s) as its read timeout and `write_timeout` (30 s).
+    One idle that long is closed by the app's loop (the read fails) without a word to the client.
   - **Events** (`Gate::on_event`): a failed accept (the loop waits 50 ms, doubling up to 5 s while
     accepts keep failing; no wait for a connection that went before it was taken), a connection no
     thread could be started for (closed), a refusal closed without the drain, one let go, the end

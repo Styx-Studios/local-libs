@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::error::excerpt;
-use super::{ConnectError, REFUSED, Token, auth_line};
+use super::{ConnectError, ControlStream, REFUSED, Token, auth_line};
 
 /// The addresses a client may send the token to for `addr` (`HOST:PORT`, as
 /// [`crate::remote::normalize_addr`] gives it), in resolver order. An error when none is left.
@@ -137,18 +137,16 @@ pub(crate) fn authenticated_connection(
     addrs: Vec<SocketAddr>,
     token: &Token,
     dial: Dial,
-) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
+) -> Result<(BufReader<ControlStream>, ControlStream), ConnectError> {
     let stream = authenticate_first(
         label,
         addrs,
         |sa| TcpStream::connect_timeout(sa, dial.connect_timeout),
         |stream| client_handshake(stream, token, dial.handshake_timeout),
     )?;
-    let reader = BufReader::new(stream.try_clone().map_err(ConnectError::Io)?);
-    // On the handle the reader reads: on Windows a timeout set on the other handle of a
-    // `try_clone` pair does not apply to it.
-    reader.get_ref().set_read_timeout(Some(dial.reply_timeout)).map_err(ConnectError::Io)?;
-    Ok((reader, stream))
+    stream.set_read_timeout(Some(dial.reply_timeout)).map_err(ConnectError::Io)?;
+    let stream = ControlStream::from(stream);
+    Ok((BufReader::new(stream.clone()), stream))
 }
 
 /// Longest answer to the token read, in bytes.

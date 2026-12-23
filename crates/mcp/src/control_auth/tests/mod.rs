@@ -7,6 +7,7 @@ mod files;
 mod flag;
 mod gate;
 mod gate_limits;
+mod inherit;
 mod protocol;
 mod reach;
 mod serve;
