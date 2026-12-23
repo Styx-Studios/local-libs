@@ -160,6 +160,7 @@ fn configure_in_a_child() {
     let choice = configure(&mut options);
     if !cfg!(windows) {
         assert_eq!(choice, None, "off Windows eframe's default stays");
+        assert!(instance_of(&options).is_some_and(|(b, _)| !b.is_empty()), "an instance with no backend opens no window");
         return;
     }
     let Some(choice) = choice else { panic!("configure did nothing on Windows") };
@@ -178,7 +179,8 @@ fn configure_in_a_child() {
             assert!(matches!(compiler, Dx12Compiler::Fxc), "{compiler:?}");
         }
         "compiler" => assert!(matches!(compiler, Dx12Compiler::Auto), "WGPU_DX12_COMPILER=auto: {compiler:?}"),
-        "probe" => {
+        // `WGPU_BACKEND=xyz` chooses nothing: the same as without it.
+        "probe" | "unknown name" => {
             assert!(matches!(compiler, Dx12Compiler::Fxc), "{compiler:?}");
             let Basis::Probed(found) = &choice.basis else { panic!("no WGPU_BACKEND, and no probe: {choice:?}") };
             assert!(!found.is_empty(), "the real probe found nothing, not even WARP");
@@ -193,8 +195,12 @@ fn configure_in_a_child() {
 /// runs [`configure_in_a_child`] in a child process of this test binary.
 #[test]
 fn configure_reads_the_environment_and_probes() {
-    let cases: [(&str, &[(&str, &str)]); 3] =
-        [("backend", &[("WGPU_BACKEND", "gl")]), ("compiler", &[("WGPU_BACKEND", "dx12"), ("WGPU_DX12_COMPILER", "auto")]), ("probe", &[])];
+    let cases: [(&str, &[(&str, &str)]); 4] = [
+        ("backend", &[("WGPU_BACKEND", "gl")]),
+        ("compiler", &[("WGPU_BACKEND", "dx12"), ("WGPU_DX12_COMPILER", "auto")]),
+        ("probe", &[]),
+        ("unknown name", &[("WGPU_BACKEND", "xyz")]),
+    ];
     for (case, vars) in cases {
         let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
         child.args(["--exact", CHILD_TEST, "--test-threads=1"]).env(CHILD, case);
