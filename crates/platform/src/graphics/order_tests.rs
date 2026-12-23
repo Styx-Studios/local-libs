@@ -24,7 +24,7 @@ const GL_SOFTWARE: Candidate = candidate(Backend::Gl, DeviceType::Cpu, true);
 const PREFERENCES: [PowerPreference; 3] = [PowerPreference::HighPerformance, PowerPreference::LowPower, PowerPreference::None];
 
 fn pick(adapters: &[Candidate], preference: PowerPreference) -> Option<Candidate> {
-    Order { preference }.pick(adapters).map(|place| adapters[place])
+    Order { preference, without_dx12_gpu: false }.pick(adapters).map(|place| adapters[place])
 }
 
 #[test]
@@ -89,6 +89,20 @@ fn the_order_follows_the_power_preference_of_the_setup() {
 }
 
 #[test]
+fn after_dx12_failed_on_the_gpu_opengl_goes_first_and_then_warp() {
+    for (adapters, expected) in [
+        (&[DX12_DISCRETE, DX12_INTEGRATED, WARP, GL][..], Some(3)),
+        (&[DX12_INTEGRATED, WARP, GL_SOFTWARE], Some(1)),
+        (&[DX12_INTEGRATED, WARP], Some(1)),
+        (&[DX12_INTEGRATED], None),
+    ] {
+        for preference in PREFERENCES {
+            assert_eq!(Order { preference, without_dx12_gpu: true }.pick(adapters), expected, "{adapters:?}, {preference:?}");
+        }
+    }
+}
+
+#[test]
 fn a_backend_the_app_added_is_still_an_adapter() {
     // `set_backends` with Vulkan after `configure`: last, but not refused.
     let vulkan = candidate(Backend::Vulkan, DeviceType::DiscreteGpu, true);
@@ -106,8 +120,8 @@ fn warp_behind_the_opengl_layer_is_software() {
     assert!(!named("AMD Radeon HD 6450", DeviceType::Other).software);
 }
 
-/// The selector `configure_for` left in the options, if any.
-fn selector(options: &NativeOptions) -> Option<eframe::egui_wgpu::NativeAdapterSelectorMethod> {
+/// The selector in the options, if any.
+pub(super) fn selector(options: &NativeOptions) -> Option<eframe::egui_wgpu::NativeAdapterSelectorMethod> {
     match &options.wgpu_options.wgpu_setup {
         WgpuSetup::CreateNew(create) => create.native_adapter_selector.clone(),
         WgpuSetup::Existing(_) => None,
@@ -141,14 +155,19 @@ fn an_apps_own_selector_stays() {
     assert!(selector(&options).is_some_and(|kept| Arc::ptr_eq(&kept, &own)));
 }
 
-/// The selector on the adapters of a DirectX 12-only instance: WARP is always there.
+/// The adapters of a DirectX 12-only instance: WARP is always there.
+#[cfg(windows)]
+pub(super) fn dx12_adapters(options: &NativeOptions) -> Vec<eframe::wgpu::Adapter> {
+    let descriptor = probe::probe_descriptor(options, Backends::all()).expect("a DirectX 12 build");
+    probe::block_on(eframe::wgpu::Instance::new(descriptor).enumerate_adapters(Backends::DX12))
+}
+
 #[cfg(windows)]
 #[test]
 fn the_selector_picks_a_real_adapter_and_says_when_there_is_none() {
     let mut options = NativeOptions::default();
     configure_for(&mut options, WINDOWS, None, None, |_| vec![WARP_FOUND]);
-    let descriptor = probe::probe_descriptor(&options, Backends::all()).expect("a DirectX 12 build");
-    let adapters = probe::block_on(eframe::wgpu::Instance::new(descriptor).enumerate_adapters(Backends::DX12));
+    let adapters = dx12_adapters(&options);
     let select = selector(&options).expect("the order");
     let picked = select(&adapters, None).expect("WARP at least").get_info();
     let gpu = probe_dx12(&options).iter().any(|a| a.device_type != DeviceType::Cpu && a.meets_limits);
