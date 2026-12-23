@@ -56,9 +56,8 @@ What was tried:
 Updating the video driver, from the maker of the graphics card or through Windows Update, usually solves this.
 
 ";
-    assert!(message.starts_with(expected), "{message}");
-    assert!(message.contains("set the environment variable WGPU_BACKEND to one of ") && message.contains("open Local App again"), "{message}");
-    assert!(message.ends_with(&format!("\n\nThe details are in this file:\n{}", record.display())), "{message}");
+    let expected = format!("{expected}The details are in this file:\n{}", record.display());
+    assert_eq!(message, expected, "both were tried: nothing to choose by hand");
     assert!(!message.contains('{'), "a placeholder was left: {message}");
 }
 
@@ -86,14 +85,13 @@ fn an_apps_own_text_replaces_every_line() {
         record: "registro".into(),
     };
     let failed = failure(&[(Backends::DX12, "erro")], false);
-    let by_hand = filled("{backends}", "", WINDOWS_BUILD);
     let message = body(&own, "Local Keys", WINDOWS_BUILD, &failed, Some(Path::new("arquivo.log")));
-    assert_eq!(message, format!("resumo do Local Keys\n\ntentativas\n- DirectX 12: erro\n\ndriver\n\nà mão: {by_hand}\n\nregistro\narquivo.log"));
+    assert_eq!(message, "resumo do Local Keys\n\ntentativas\n- DirectX 12: erro\n\ndriver\n\nregistro\narquivo.log");
     assert_eq!(filled(&own.title, "Local Keys", WINDOWS_BUILD), "O Local Keys não abriu");
     let chosen = body(&own, "Local Keys", WINDOWS_BUILD, &failure(&[(Backends::DX12, "erro")], true), None);
     assert_eq!(chosen, "resumo da escolha\n\ntentativas\n- DirectX 12: erro\n\ndriver\n\nescolhido");
     let linux = body(&own, "Local Keys", LINUX_BUILD, &failure(&[(LINUX_BUILD, "erro")], false), None);
-    assert_eq!(linux, "resumo do Local Keys\n\ntentativas\n- Vulkan, OpenGL: erro\n\nsistema\n\nà mão: vulkan, gl");
+    assert_eq!(linux, "resumo do Local Keys\n\ntentativas\n- Vulkan, OpenGL: erro\n\nsistema\n\nà mão: gl, vulkan");
 }
 
 #[test]
@@ -116,7 +114,7 @@ fn backends_have_the_names_people_know() {
 
 #[test]
 fn the_values_offered_by_hand_are_ones_the_build_takes() {
-    for (enabled, expected) in [(WINDOWS_BUILD, "dx12, gl, vulkan"), (LINUX_BUILD, "vulkan, gl"), (MAC_BUILD, "metal")] {
+    for (enabled, expected) in [(WINDOWS_BUILD, "dx12, gl"), (LINUX_BUILD, "gl, vulkan"), (MAC_BUILD, "metal")] {
         assert_eq!(filled("{backends}", "", enabled), expected);
         for value in expected.split(", ") {
             assert!(env::named_backends(value, enabled).is_some(), "{value:?} of {expected:?}");
@@ -134,11 +132,21 @@ fn each_system_gets_the_way_out_that_it_has() {
             assert_eq!(message.contains("Updating the system usually solves this"), !windows, "{message}");
         }
     }
-    let by_hand = "To choose the graphics by hand";
-    assert!(message(WINDOWS_BUILD, Backends::DX12, false).contains(by_hand));
-    assert!(message(LINUX_BUILD, LINUX_BUILD, false).contains(by_hand));
+    let linux = message(LINUX_BUILD, LINUX_BUILD, false);
+    assert!(linux.contains("set the environment variable WGPU_BACKEND to one of gl, vulkan and open Local App again."), "{linux}");
     let mac = message(MAC_BUILD, MAC_BUILD, false);
     assert!(!mac.contains("WGPU_BACKEND"), "Metal is all there is, and it failed: {mac}");
+}
+
+#[test]
+fn on_windows_nothing_that_failed_is_offered_and_vulkan_never_is() {
+    let (dx12, gl) = (Backends::DX12, Backends::GL);
+    for tried in [&[dx12, gl][..], &[dx12, dx12 | gl], &[dx12 | gl, dx12], &[dx12 | gl], &[gl, dx12], &[gl]] {
+        let attempts: Vec<_> = tried.iter().map(|backends| (*backends, "no luck")).collect();
+        let message = body(&FailureText::default(), "Local App", WINDOWS_BUILD, &failure(&attempts, false), None);
+        assert!(!message.contains("WGPU_BACKEND") && !message.to_lowercase().contains("vulkan"), "{tried:?}: {message}");
+    }
+    assert!(env::named_backends("vulkan", WINDOWS_BUILD).is_some(), "whoever sets it still gets it");
 }
 
 #[test]
