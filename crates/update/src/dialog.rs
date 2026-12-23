@@ -77,144 +77,127 @@ impl StartupPrompt {
 
         let mut response = StartupPromptResponse::Pending;
 
-        backdrop(ctx);
-
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             response = StartupPromptResponse::Later;
         }
 
         let pal = Palette::new(ctx, self.app);
-        let Palette { is_dark, card_bg, border_color, text_primary, text_muted, fill, on_fill } = pal;
+        let Palette { is_dark, border_color, text_primary, text_muted, fill, on_fill, .. } = pal;
 
-        egui::Area::new(egui::Id::unique("craft_update.startup_prompt"))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
+        // A click outside the card is no answer: the backdrop's response is left alone.
+        modal_card(egui::Id::unique("craft_update.startup_prompt"), &pal).show(ctx, |ui| {
+            ui.set_width(card_width(ctx));
+            style_card(ui, &pal);
+            let version_line = format!("v{} to {}", self.running_version, self.release.version_label());
+            // A release the system already holds is no update to download: it only restarts.
+            let pill = if self.restart_only { "RESTART" } else { "UPDATE" };
+            if card_header(ui, self.app, &pal, Some(pill), &version_line) {
+                response = StartupPromptResponse::Later;
+            }
+
+            ui.add_space(8.0);
+
+            if let Some(msg) = &self.status_message {
                 egui::Frame::new()
-                    .fill(card_bg)
-                    .stroke(egui::Stroke::new(1.0, border_color))
+                    .fill(alert_bg(is_dark))
+                    .stroke(egui::Stroke::new(1.0, ALERT_EDGE))
                     .corner_radius(egui::CornerRadius::ZERO)
-                    .inner_margin(egui::Margin::symmetric(20, 18))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.set_width(card_width(ctx));
-                        style_card(ui, &pal);
-                        let version_line = format!("v{} to {}", self.running_version, self.release.version_label());
-                        // A release the system already holds is no update to download: it only restarts.
-                        let pill = if self.restart_only { "RESTART" } else { "UPDATE" };
-                        if card_header(ui, self.app, &pal, Some(pill), &version_line) {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(alert_ink(is_dark))).wrap());
+                    });
+                ui.add_space(4.0);
+            }
+
+            if self.is_installing {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Downloading and installing update…").size(12.0).color(text_primary));
+                });
+            } else {
+                let desc = if self.restart_only {
+                    format!("{0} {1} is already installed on this system. Restart {0} to use it.", self.app.name, self.release.version_label())
+                } else {
+                    format!("{} {} is available with the latest features and bug fixes.", self.app.name, self.release.version_label())
+                };
+                // Wraps explicitly: an Area does not, and the long line would widen the card past a narrow window.
+                ui.add(egui::Label::new(RichText::new(desc).size(12.5).color(text_muted)).wrap());
+            }
+
+            ui.add_space(10.0);
+            let (hairline_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().hline(hairline_rect.x_range(), hairline_rect.top(), egui::Stroke::new(1.0, border_color));
+            ui.add_space(8.0);
+
+            // Footer actions: a row as tall as the buttons, everything centred in it, so the link
+            // lines up with them (a plain horizontal row puts it at the top).
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_height(26.0);
+                // Body text, so it reads on any card; the underline carries the accent.
+                let link = ui.add(egui::Label::new(RichText::new("What's new").size(11.5).color(text_primary)).sense(egui::Sense::click()));
+                link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "What's new"));
+                let y = link.rect.bottom() - 0.5;
+                ui.painter().line_segment([egui::pos2(link.rect.left(), y), egui::pos2(link.rect.right(), y)], egui::Stroke::new(1.0, fill));
+                // Keyboard focus (Tab, then Enter or Space opens it): the buttons' 2 px ring.
+                if link.has_focus() {
+                    let ring = egui::Stroke::new(2.0, text_primary);
+                    ui.painter().rect_stroke(link.rect.expand(2.0), egui::CornerRadius::ZERO, ring, egui::StrokeKind::Outside);
+                }
+                if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&self.release.html_url));
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.is_installing {
+                        // Cancels the update, like the X: hiding the card while the
+                        // update went on would close the app later, unasked.
+                        let cancel_btn = egui::Button::new(RichText::new("CANCEL").size(10.5).monospace().color(text_muted))
+                            .corner_radius(egui::CornerRadius::ZERO)
+                            .min_size(Vec2::new(72.0, 26.0));
+                        if ui.add(cancel_btn).clicked() {
                             response = StartupPromptResponse::Later;
                         }
-
-                        ui.add_space(8.0);
-
-                        if let Some(msg) = &self.status_message {
-                            egui::Frame::new()
-                                .fill(alert_bg(is_dark))
-                                .stroke(egui::Stroke::new(1.0, ALERT_EDGE))
-                                .corner_radius(egui::CornerRadius::ZERO)
-                                .inner_margin(egui::Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(alert_ink(is_dark))).wrap());
-                                });
-                            ui.add_space(4.0);
-                        }
-
-                        if self.is_installing {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new("Downloading and installing update…").size(12.0).color(text_primary));
-                            });
-                        } else {
-                            let desc = if self.restart_only {
-                                format!(
-                                    "{0} {1} is already installed on this system. Restart {0} to use it.",
-                                    self.app.name,
-                                    self.release.version_label()
-                                )
+                    } else {
+                        // An ambiguous copy (or one that can't update itself here) is
+                        // only ever offered the manual download: the reason is the
+                        // alert above, and a restart that cannot happen must not be
+                        // promised beside it.
+                        if self.is_self_updating && !self.download_only {
+                            // The same answer either way: the update itself skips the
+                            // download when the system holds the release already.
+                            let label = if self.restart_only {
+                                format!("RESTART TO USE {}", self.release.version_label().to_uppercase())
                             } else {
-                                format!("{} {} is available with the latest features and bug fixes.", self.app.name, self.release.version_label())
+                                "UPDATE AND RESTART".to_string()
                             };
-                            // Wraps explicitly: an Area does not, and the long line would widen the card past a narrow window.
-                            ui.add(egui::Label::new(RichText::new(desc).size(12.5).color(text_muted)).wrap());
+                            let update_btn = egui::Button::new(RichText::new(label).size(10.5).strong().monospace().color(on_fill))
+                                .fill(fill)
+                                .corner_radius(egui::CornerRadius::ZERO)
+                                .min_size(Vec2::new(140.0, 26.0));
+                            if ui.add(update_btn).clicked() {
+                                response = StartupPromptResponse::UpdateAndRestart;
+                            }
+                        } else {
+                            let dl_btn = egui::Button::new(RichText::new("DOWNLOAD").size(10.5).strong().monospace().color(on_fill))
+                                .fill(fill)
+                                .corner_radius(egui::CornerRadius::ZERO)
+                                .min_size(Vec2::new(90.0, 26.0));
+                            if ui.add(dl_btn).clicked() {
+                                response = StartupPromptResponse::Download;
+                            }
                         }
 
-                        ui.add_space(10.0);
-                        let (hairline_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-                        ui.painter().hline(hairline_rect.x_range(), hairline_rect.top(), egui::Stroke::new(1.0, border_color));
-                        ui.add_space(8.0);
-
-                        // Footer actions: a row as tall as the buttons, everything centred in it, so the link
-                        // lines up with them (a plain horizontal row puts it at the top).
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.set_min_height(26.0);
-                            // Body text, so it reads on any card; the underline carries the accent.
-                            let link =
-                                ui.add(egui::Label::new(RichText::new("What's new").size(11.5).color(text_primary)).sense(egui::Sense::click()));
-                            link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "What's new"));
-                            let y = link.rect.bottom() - 0.5;
-                            ui.painter()
-                                .line_segment([egui::pos2(link.rect.left(), y), egui::pos2(link.rect.right(), y)], egui::Stroke::new(1.0, fill));
-                            // Keyboard focus (Tab, then Enter or Space opens it): the buttons' 2 px ring.
-                            if link.has_focus() {
-                                let ring = egui::Stroke::new(2.0, text_primary);
-                                ui.painter().rect_stroke(link.rect.expand(2.0), egui::CornerRadius::ZERO, ring, egui::StrokeKind::Outside);
-                            }
-                            if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(&self.release.html_url));
-                            }
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if self.is_installing {
-                                    // Cancels the update, like the X: hiding the card while the
-                                    // update went on would close the app later, unasked.
-                                    let cancel_btn = egui::Button::new(RichText::new("CANCEL").size(10.5).monospace().color(text_muted))
-                                        .corner_radius(egui::CornerRadius::ZERO)
-                                        .min_size(Vec2::new(72.0, 26.0));
-                                    if ui.add(cancel_btn).clicked() {
-                                        response = StartupPromptResponse::Later;
-                                    }
-                                } else {
-                                    // An ambiguous copy (or one that can't update itself here) is
-                                    // only ever offered the manual download: the reason is the
-                                    // alert above, and a restart that cannot happen must not be
-                                    // promised beside it.
-                                    if self.is_self_updating && !self.download_only {
-                                        // The same answer either way: the update itself skips the
-                                        // download when the system holds the release already.
-                                        let label = if self.restart_only {
-                                            format!("RESTART TO USE {}", self.release.version_label().to_uppercase())
-                                        } else {
-                                            "UPDATE AND RESTART".to_string()
-                                        };
-                                        let update_btn = egui::Button::new(RichText::new(label).size(10.5).strong().monospace().color(on_fill))
-                                            .fill(fill)
-                                            .corner_radius(egui::CornerRadius::ZERO)
-                                            .min_size(Vec2::new(140.0, 26.0));
-                                        if ui.add(update_btn).clicked() {
-                                            response = StartupPromptResponse::UpdateAndRestart;
-                                        }
-                                    } else {
-                                        let dl_btn = egui::Button::new(RichText::new("DOWNLOAD").size(10.5).strong().monospace().color(on_fill))
-                                            .fill(fill)
-                                            .corner_radius(egui::CornerRadius::ZERO)
-                                            .min_size(Vec2::new(90.0, 26.0));
-                                        if ui.add(dl_btn).clicked() {
-                                            response = StartupPromptResponse::Download;
-                                        }
-                                    }
-
-                                    let later_btn = egui::Button::new(RichText::new("LATER").size(10.5).monospace().color(text_primary))
-                                        .corner_radius(egui::CornerRadius::ZERO)
-                                        .min_size(Vec2::new(65.0, 26.0));
-                                    if ui.add(later_btn).clicked() {
-                                        response = StartupPromptResponse::Later;
-                                    }
-                                }
-                            });
-                        });
-                    });
+                        let later_btn = egui::Button::new(RichText::new("LATER").size(10.5).monospace().color(text_primary))
+                            .corner_radius(egui::CornerRadius::ZERO)
+                            .min_size(Vec2::new(65.0, 26.0));
+                        if ui.add(later_btn).clicked() {
+                            response = StartupPromptResponse::Later;
+                        }
+                    }
+                });
             });
+        });
 
         if response == StartupPromptResponse::Later {
             self.open = false;
@@ -320,25 +303,22 @@ impl Palette {
     }
 }
 
-/// The dimmed modal backdrop; it senses clicks so they don't reach widgets underneath. True when
-/// it was clicked (a click outside the card).
+/// The dimmed window and the card on it. A modal: pointer, keyboard focus and screen readers' focus
+/// stay out of the app behind.
+fn modal_card(id: egui::Id, pal: &Palette) -> egui::Modal {
+    egui::Modal::new(id).backdrop_color(Color32::from_black_alpha(150)).frame(
+        egui::Frame::new()
+            .fill(pal.card_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border_color))
+            .corner_radius(egui::CornerRadius::ZERO)
+            .inner_margin(egui::Margin::symmetric(20, 18)),
+    )
+}
+
 /// The card's content width: 400, but never wider than the window minus the card's own margins and stroke
 /// (42) and a gutter on each side, so in a narrow window (the suite's minimum is 340) the X stays inside.
 fn card_width(ctx: &egui::Context) -> f32 {
     (ctx.content_rect().width() - 58.0).clamp(200.0, 400.0)
-}
-
-fn backdrop(ctx: &egui::Context) -> bool {
-    let screen_rect = ctx.content_rect();
-    egui::Area::new(egui::Id::unique("craft_update_backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen_rect.min)
-        .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click_and_drag());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
-            response.clicked()
-        })
-        .inner
 }
 
 /// The host app's widget style isn't ours to rely on (a light theme's hover can be dark under
@@ -451,88 +431,74 @@ impl CheckResultDialog {
             return CheckResultResponse::None;
         }
         let mut response = CheckResultResponse::None;
-        if backdrop(ctx) {
-            response = CheckResultResponse::Close;
-        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             response = CheckResultResponse::Close;
         }
 
         let pal = Palette::new(ctx, self.app);
-        let Palette { card_bg, border_color, text_primary, text_muted, fill, on_fill, .. } = pal;
-        egui::Area::new(egui::Id::unique("craft_update.check_result")).anchor(Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Foreground).show(
-            ctx,
-            |ui| {
-                egui::Frame::new()
-                    .fill(card_bg)
-                    .stroke(egui::Stroke::new(1.0, border_color))
-                    .corner_radius(egui::CornerRadius::ZERO)
-                    .inner_margin(egui::Margin::symmetric(20, 18))
-                    .show(ui, |ui| {
-                        ui.set_width(card_width(ctx));
-                        style_card(ui, &pal);
-                        if card_header(ui, self.app, &pal, None, &format!("v{}", self.running_version)) {
-                            response = CheckResultResponse::Close;
-                        }
-                        ui.add_space(8.0);
+        let Palette { border_color, text_primary, text_muted, fill, on_fill, .. } = pal;
+        let card = modal_card(egui::Id::unique("craft_update.check_result"), &pal).show(ctx, |ui| {
+            ui.set_width(card_width(ctx));
+            style_card(ui, &pal);
+            if card_header(ui, self.app, &pal, None, &format!("v{}", self.running_version)) {
+                response = CheckResultResponse::Close;
+            }
+            ui.add_space(8.0);
 
-                        match status {
-                            Status::Checking => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(RichText::new("Checking for updates…").size(12.5).color(text_primary));
-                                });
-                            }
-                            Status::UpToDate => {
-                                let text = format!("{} {} is the newest version available.", self.app.name, self.running_version);
-                                ui.label(RichText::new(text).size(12.5).color(text_muted));
-                            }
-                            Status::Failed(error) => {
-                                ui.label(RichText::new("Could not check for updates.").size(12.5).strong().color(alert_ink(pal.is_dark)));
-                                ui.add(egui::Label::new(RichText::new(error).size(12.0).color(text_muted)).selectable(true));
-                                ui.label(
-                                    RichText::new(format!("All releases are listed at {}", self.app.releases_url())).size(11.5).color(text_muted),
-                                );
-                            }
-                            Status::Idle => {}
-                        }
-                        if !matches!(status, Status::Checking) {
-                            // Where the answer came from, quietly: a renamed or moved app shows which repository it asks.
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!("Checked {}", self.app.repo_url().trim_start_matches("https://"))).size(10.5).color(text_muted),
-                            );
-                        }
-
-                        if !matches!(status, Status::Checking) {
-                            ui.add_space(10.0);
-                            let (hairline_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-                            ui.painter().hline(hairline_rect.x_range(), hairline_rect.top(), egui::Stroke::new(1.0, border_color));
-                            ui.add_space(8.0);
-                            // A row of the buttons' height: a bare right-to-left layout here would take the
-                            // whole height left on the screen and stretch the card to it.
-                            let row = Vec2::new(ui.available_width(), 26.0);
-                            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                                let ok = egui::Button::new(RichText::new("OK").size(10.5).strong().monospace().color(on_fill))
-                                    .fill(fill)
-                                    .corner_radius(egui::CornerRadius::ZERO)
-                                    .min_size(Vec2::new(65.0, 26.0));
-                                if ui.add(ok).clicked() {
-                                    response = CheckResultResponse::Close;
-                                }
-                                if matches!(status, Status::Failed(_)) {
-                                    let again = egui::Button::new(RichText::new("CHECK AGAIN").size(10.5).monospace().color(text_primary))
-                                        .corner_radius(egui::CornerRadius::ZERO)
-                                        .min_size(Vec2::new(100.0, 26.0));
-                                    if ui.add(again).clicked() {
-                                        response = CheckResultResponse::CheckAgain;
-                                    }
-                                }
-                            });
-                        }
+            match status {
+                Status::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Checking for updates…").size(12.5).color(text_primary));
                     });
-            },
-        );
+                }
+                Status::UpToDate => {
+                    let text = format!("{} {} is the newest version available.", self.app.name, self.running_version);
+                    ui.label(RichText::new(text).size(12.5).color(text_muted));
+                }
+                Status::Failed(error) => {
+                    ui.label(RichText::new("Could not check for updates.").size(12.5).strong().color(alert_ink(pal.is_dark)));
+                    ui.add(egui::Label::new(RichText::new(error).size(12.0).color(text_muted)).selectable(true));
+                    ui.label(RichText::new(format!("All releases are listed at {}", self.app.releases_url())).size(11.5).color(text_muted));
+                }
+                Status::Idle => {}
+            }
+            if !matches!(status, Status::Checking) {
+                // Where the answer came from, quietly: a renamed or moved app shows which repository it asks.
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Checked {}", self.app.repo_url().trim_start_matches("https://"))).size(10.5).color(text_muted));
+            }
+
+            if !matches!(status, Status::Checking) {
+                ui.add_space(10.0);
+                let (hairline_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().hline(hairline_rect.x_range(), hairline_rect.top(), egui::Stroke::new(1.0, border_color));
+                ui.add_space(8.0);
+                // A row of the buttons' height: a bare right-to-left layout here would take the
+                // whole height left on the screen and stretch the card to it.
+                let row = Vec2::new(ui.available_width(), 26.0);
+                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                    let ok = egui::Button::new(RichText::new("OK").size(10.5).strong().monospace().color(on_fill))
+                        .fill(fill)
+                        .corner_radius(egui::CornerRadius::ZERO)
+                        .min_size(Vec2::new(65.0, 26.0));
+                    if ui.add(ok).clicked() {
+                        response = CheckResultResponse::Close;
+                    }
+                    if matches!(status, Status::Failed(_)) {
+                        let again = egui::Button::new(RichText::new("CHECK AGAIN").size(10.5).monospace().color(text_primary))
+                            .corner_radius(egui::CornerRadius::ZERO)
+                            .min_size(Vec2::new(100.0, 26.0));
+                        if ui.add(again).clicked() {
+                            response = CheckResultResponse::CheckAgain;
+                        }
+                    }
+                });
+            }
+        });
+        if card.backdrop_response.clicked() {
+            response = CheckResultResponse::Close;
+        }
         response
     }
 }
@@ -1244,6 +1210,133 @@ mod tests {
         run(vec![click(true)], &mut saved);
         let (response, _) = run(vec![click(false)], &mut saved);
         assert_eq!(response, StartupPromptResponse::Later);
+    }
+
+    /// An app with a button and a text field behind the card `show` draws, the field focused before
+    /// the card opens. Returns whether the widgets behind ever had the focus, or the field got
+    /// text, once the card was up; and whether Tab reached anything in the card.
+    fn behind(show: &mut dyn FnMut(&Context)) -> (bool, bool, String) {
+        let ctx = dark_context();
+        let mut text = String::new();
+        let mut run = |events: Vec<Event>, card: bool, text: &mut String| {
+            let mut ids = Vec::new();
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
+                ids.push(ui.button("Behind").id);
+                ids.push(ui.text_edit_singleline(text).id);
+                if card {
+                    show(ui.ctx());
+                }
+            });
+            output.textures_delta.clear();
+            let focused = ctx.memory(|m| m.focused());
+            (focused.is_some_and(|id| ids.contains(&id)), focused.is_some(), ids[1])
+        };
+        let (_, _, field) = run(Vec::new(), false, &mut text);
+        ctx.memory_mut(|m| m.request_focus(field));
+        run(vec![Event::Text("a".into())], false, &mut text);
+        assert_eq!(text, "a", "the field works without the card");
+        // The card's first two frames: it sizes itself, then it is up.
+        run(Vec::new(), true, &mut text);
+        let (mut reached, _, _) = run(Vec::new(), true, &mut text);
+        run(vec![Event::Text("b".into())], true, &mut text);
+        let mut in_card = false;
+        for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+            for _ in 0..8 {
+                let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers };
+                let (behind, any, _) = run(vec![tab], true, &mut text);
+                reached |= behind;
+                in_card |= any && !behind;
+            }
+        }
+        (reached, in_card, text)
+    }
+
+    /// Tab stays in the card: the app's widgets behind it get neither the focus nor what is typed.
+    #[test]
+    fn the_app_behind_a_card_gets_no_keyboard() {
+        for (what, change) in [
+            ("an offer", (|_| {}) as fn(&mut StartupPrompt)),
+            ("a download only offer", |p| p.download_only = true),
+            ("an update installing", |p| p.is_installing = true),
+        ] {
+            let mut prompt = prompt_for(true);
+            change(&mut prompt);
+            let (reached, in_card, text) = behind(&mut |ctx| {
+                prompt.show(ctx);
+            });
+            assert!(!reached, "{what}: a widget behind the card got the focus");
+            assert!(in_card, "{what}: Tab reaches nothing in the card");
+            assert_eq!(text, "a", "{what}: the field behind the card got the typing");
+        }
+        let dialog = CheckResultDialog::new(&PHOTOCRAFT, "0.1.0");
+        for status in [Status::Checking, Status::UpToDate, Status::Failed("no network".into())] {
+            let (reached, in_card, text) = behind(&mut |ctx| {
+                dialog.show(ctx, &status);
+            });
+            assert!(!reached && in_card, "{status:?}: behind {reached}, in the card {in_card}");
+            assert_eq!(text, "a", "{status:?}");
+        }
+    }
+
+    /// A click outside: no answer to an offer, the end of a check's result; and never a click on
+    /// the app behind.
+    #[test]
+    fn a_click_outside_a_card() {
+        fn click_outside(show: &mut dyn FnMut(&Context) -> bool) -> (bool, bool) {
+            let ctx = dark_context();
+            let at = egui::pos2(20.0, 12.0);
+            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let (mut answered, mut behind) = (false, false);
+            for events in [vec![], vec![], vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+                let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
+                    let app = ui.button("Behind");
+                    assert!(app.rect.contains(at), "{:?}", app.rect);
+                    behind |= app.clicked();
+                    answered |= show(ui.ctx());
+                });
+                output.textures_delta.clear();
+            }
+            (answered, behind)
+        }
+        let mut prompt = prompt_for(true);
+        assert_eq!(click_outside(&mut |ctx| prompt.show(ctx) != StartupPromptResponse::Pending), (false, false));
+        assert!(prompt.open);
+        let dialog = CheckResultDialog::new(&PHOTOCRAFT, "0.1.0");
+        assert_eq!(click_outside(&mut |ctx| dialog.show(ctx, &Status::UpToDate) == CheckResultResponse::Close), (true, false));
+    }
+
+    /// The app's own modal, opened while the card is up (a close with work unsaved), goes on top and
+    /// takes the click.
+    #[test]
+    fn a_modal_the_app_opens_later_is_above_the_card() {
+        let ctx = dark_context();
+        let mut prompt = prompt_for(true);
+        let mut saved = false;
+        let mut run = |events: Vec<Event>, closing: bool| {
+            let mut save = None;
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
+                if closing {
+                    egui::Modal::new(egui::Id::unique("unsaved")).show(ui.ctx(), |ui| {
+                        let button = ui.button("Save");
+                        saved |= button.clicked();
+                        save = Some(button.rect.center());
+                    });
+                }
+                assert_eq!(prompt.show(ui.ctx()), StartupPromptResponse::Pending);
+            });
+            output.textures_delta.clear();
+            save
+        };
+        run(Vec::new(), false);
+        run(Vec::new(), false);
+        run(Vec::new(), true);
+        run(Vec::new(), true);
+        let at = run(Vec::new(), true).expect("Save is drawn");
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(vec![Event::PointerMoved(at)], true);
+        run(vec![button(true)], true);
+        run(vec![button(false)], true);
+        assert!(saved, "the card kept the click from the app's own modal");
     }
 
     #[test]
