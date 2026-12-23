@@ -2,7 +2,7 @@
 //! finds no graphics to draw with.
 
 use super::{
-    Basis, Choice, Platform, configure_for, env, fallback_backends,
+    Basis, Choice, Dx12Adapter, Platform, configure_build, env, fallback_backends,
     notice::{self, FailureText},
     probe::find_dx12,
     record::{self, Record},
@@ -12,7 +12,7 @@ use eframe::{
     AppCreator, Error, NativeOptions,
     egui::ViewportBuilder,
     egui_wgpu::WgpuSetup,
-    wgpu::{Backends, Dx12Compiler, Instance},
+    wgpu::{AdapterInfo, Backends, Dx12Compiler, Instance},
 };
 use std::{cell::RefCell, io::IsTerminal, path::PathBuf, rc::Rc};
 
@@ -79,17 +79,20 @@ impl Launch {
     /// default (without it, eframe itself ends the process when a start fails).
     pub fn run(self, options: NativeOptions, creator: AppCreator<'_>) -> eframe::Result {
         let automated = self.automated;
-        self.run_with(options, creator, configure_recorded, eframe::run_native, |title, body| {
+        let tell = |title: &str, body: &str| {
             let place = notice::place(cfg!(windows), std::io::stderr().is_terminal(), automated);
             notice::tell(place, title, body, notice::message_box, &mut std::io::stderr());
-        })
+        };
+        self.run_with(options, creator, Instance::enabled_backend_features(), configure_recorded, eframe::run_native, tell)
     }
 
-    /// [`Self::run`] with the configuration, eframe and the telling (title and body) passed in.
+    /// [`Self::run`] with the backends this build has, the configuration, eframe and the telling
+    /// (title and body) passed in.
     pub(super) fn run_with<'app>(
         self,
         options: NativeOptions,
         creator: AppCreator<'app>,
+        enabled: Backends,
         configure: impl FnOnce(&mut NativeOptions, &Record) -> Option<Choice>,
         open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
         tell: impl FnOnce(&str, &str),
@@ -97,9 +100,9 @@ impl Launch {
         // What the person knows the app by: `app_name` may be an id.
         let title = options.viewport.title.clone().unwrap_or_else(|| self.app_name.clone());
         let record = Rc::new(Record::start(self.record, &self.app_name));
-        let (result, failure) = start(&self.app_name, options, creator, |options| configure(options, &record), open, &record);
+        let (result, failure) = start(&self.app_name, options, creator, enabled, |options| configure(options, &record), open, &record);
         if let Some(failure) = failure {
-            tell(&notice::filled(&self.text.title, &title), &notice::body(&self.text, &title, &failure, record.path()));
+            tell(&notice::filled(&self.text.title, &title, enabled), &notice::body(&self.text, &title, enabled, &failure, record.path()));
         }
         result
     }
@@ -107,13 +110,28 @@ impl Launch {
 
 /// [`configure`](super::configure), with what it finds in the record.
 pub(super) fn configure_recorded(options: &mut NativeOptions, record: &Record) -> Option<Choice> {
-    let asked = env::backends_from_env();
-    if asked.is_none() && env::is_set() {
+    let enabled = Instance::enabled_backend_features();
+    configure_asked(options, Platform::CURRENT, enabled, env::value().as_deref(), Dx12Compiler::from_env(), find_dx12, record)
+}
+
+/// [`configure_recorded`] with the system, the backends of its build, the value of `WGPU_BACKEND`,
+/// the choice of compiler and the probe passed in.
+pub(super) fn configure_asked(
+    options: &mut NativeOptions,
+    platform: Platform,
+    enabled: Backends,
+    value: Option<&str>,
+    compiler: Option<Dx12Compiler>,
+    find: impl FnOnce(&NativeOptions) -> Vec<(AdapterInfo, Dx12Adapter)>,
+    record: &Record,
+) -> Option<Choice> {
+    let asked = env::asked(value, enabled);
+    if asked.is_none() && value.is_some() {
         record.line("WGPU_BACKEND names no backend this build has: ignored");
     }
-    configure_for(options, Platform::CURRENT, asked, Dx12Compiler::from_env(), |options| {
+    configure_build(options, platform, enabled, asked, compiler, |options| {
         record.line("Looking for DirectX 12 adapters");
-        let found = find_dx12(options).into_iter().map(|(info, found)| {
+        let found = find(options).into_iter().map(|(info, found)| {
             let limits = if found.meets_limits { "has" } else { "does not have" };
             record.line(&format!("Found: {}; {limits} the limits the window needs", record::adapter(&info)));
             found
@@ -138,12 +156,13 @@ pub(super) struct Failure {
     pub chosen_by_user: bool,
 }
 
-/// [`Launch::run`] with the configuration and eframe passed in. The [`Failure`] comes with a
-/// graphics error from before the app existed, and with no other.
+/// [`Launch::run`] with the backends this build has, the configuration and eframe passed in. The
+/// [`Failure`] comes with a graphics error from before the app existed, and with no other.
 pub(super) fn start<'app>(
     app_name: &str,
     mut options: NativeOptions,
     creator: AppCreator<'app>,
+    enabled: Backends,
     configure: impl FnOnce(&mut NativeOptions) -> Option<Choice>,
     mut open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
     record: &Rc<Record>,
@@ -171,7 +190,7 @@ pub(super) fn start<'app>(
     let waiting = Rc::new(RefCell::new(Some(creator)));
     let mut attempts = Vec::new();
     loop {
-        let backends = instance_backends(&options);
+        let backends = instance_backends(&options, enabled);
         let number = attempts.len() + 1;
         record.line(&format!("Start {number}: {}", notice::names(backends)));
         let (creator, opened) = (Rc::clone(&waiting), Rc::clone(record));
@@ -201,7 +220,7 @@ pub(super) fn start<'app>(
             return (result, Some(Failure { attempts, chosen_by_user }));
         };
         options = again;
-        log::warn!("graphics: starting again with {:?}", instance_backends(&options));
+        log::warn!("graphics: starting again with {:?}", instance_backends(&options, enabled));
     }
 }
 
@@ -223,10 +242,11 @@ fn second_backends(choice: &Choice) -> Option<Backends> {
     }
 }
 
-/// The backends of the window's instance that this build has.
-fn instance_backends(options: &NativeOptions) -> Backends {
+/// The backends of the window's instance, among the ones this build has (`enabled`). Empty for an
+/// app that brings an instance of its own.
+fn instance_backends(options: &NativeOptions, enabled: Backends) -> Backends {
     match &options.wgpu_options.wgpu_setup {
-        WgpuSetup::CreateNew(create) => create.instance_descriptor.backends & Instance::enabled_backend_features(),
+        WgpuSetup::CreateNew(create) => create.instance_descriptor.backends & enabled,
         WgpuSetup::Existing(_) => Backends::empty(),
     }
 }

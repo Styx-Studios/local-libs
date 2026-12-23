@@ -129,11 +129,11 @@ pub struct Choice {
 
 /// The backends to initialize on Windows (the table in the module's documentation).
 ///
-/// An explicit `backend_override` (`WGPU_BACKEND`) always wins; an empty one is no choice. Otherwise DirectX 12 alone, as long
-/// as `dx12_graphics` and `dx12_adapters` (what [`probe_dx12`] found) has a hardware GPU with
-/// eframe's limits. Without one, OpenGL comes in, and DirectX 12 stays wherever WARP is there to
-/// draw when OpenGL has no GPU either (a virtual machine). OpenGL alone only where DirectX 12 has
-/// no adapter that could draw. Never Vulkan unless asked.
+/// An explicit `backend_override` (`WGPU_BACKEND`) always wins; an empty one is no choice.
+/// Otherwise DirectX 12 alone, as long as `dx12_graphics` and `dx12_adapters` (what [`probe_dx12`]
+/// found) has a hardware GPU with eframe's limits. Without one, OpenGL comes in, and DirectX 12
+/// stays wherever WARP is there to draw when OpenGL has no GPU either (a virtual machine). OpenGL
+/// alone only where DirectX 12 has no adapter that could draw. Never Vulkan unless asked.
 ///
 /// With both backends, a DirectX 12 GPU short of the limits may be in the instance too: which
 /// adapter draws is the order [`configure`] leaves in the options (the table's third column), not
@@ -172,19 +172,33 @@ pub fn fallback_backends(backend_override: Option<Backends>, first: Backends) ->
 /// without `WGPU_BACKEND`, this first probes DirectX 12 ([`probe_dx12`]). `None` off Windows, or
 /// when `options` brings an instance of its own.
 pub fn configure(options: &mut NativeOptions) -> Option<Choice> {
-    configure_for(options, Platform::CURRENT, env::backends_from_env(), Dx12Compiler::from_env(), probe_dx12)
+    let asked = env::asked(env::value().as_deref(), Instance::enabled_backend_features());
+    configure_for(options, Platform::CURRENT, asked, Dx12Compiler::from_env(), probe_dx12)
 }
 
 /// [`configure`] with the platform, the environment's choices and the probe passed in. Off Windows
 /// nothing changes, except that a set with no backend of this build (a `WGPU_BACKEND` nobody knows)
 /// becomes eframe's default. On Windows the instance gets `compiler_override`, else FXC, and then the
 /// backends of [`choose_backends`] and, when the probe decided, the order of adapters that goes with
-/// them (the limits and the power preference are read now: set them before this); `probe` runs at most once, only when it decides (no
-/// `backend_override`, `dx12_graphics`), and sees `options` with the compiler already set, as the
-/// real probe must. A setup the app supplies itself (`WgpuSetup::Existing`) is left alone.
+/// them (the limits and the power preference are read now: set them before this). `probe` runs at
+/// most once, only when it decides (no `backend_override`, `dx12_graphics`), and sees `options` with
+/// the compiler already set, as the real probe must. A setup the app supplies itself
+/// (`WgpuSetup::Existing`) is left alone.
 pub fn configure_for(
     options: &mut NativeOptions,
     platform: Platform,
+    backend_override: Option<Backends>,
+    compiler_override: Option<Dx12Compiler>,
+    probe: impl FnOnce(&NativeOptions) -> Vec<Dx12Adapter>,
+) -> Option<Choice> {
+    configure_build(options, platform, Instance::enabled_backend_features(), backend_override, compiler_override, probe)
+}
+
+/// [`configure_for`] in a build whose wgpu has the backends of `enabled`: another system's, in a test.
+fn configure_build(
+    options: &mut NativeOptions,
+    platform: Platform,
+    enabled: Backends,
     backend_override: Option<Backends>,
     compiler_override: Option<Dx12Compiler>,
     probe: impl FnOnce(&NativeOptions) -> Vec<Dx12Adapter>,
@@ -196,7 +210,7 @@ pub fn configure_for(
     let Platform::Windows { dx12_graphics } = platform else {
         let backends = &mut create.instance_descriptor.backends;
         // eframe's default reads `WGPU_BACKEND` itself: undo only what a bad value did to it.
-        if (*backends & Instance::enabled_backend_features()).is_empty() {
+        if (*backends & enabled).is_empty() {
             log::warn!("graphics: no backend of this build in {backends:?}; using eframe's default");
             *backends = Backends::PRIMARY | Backends::GL;
         }

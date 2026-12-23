@@ -72,13 +72,13 @@ pub(super) fn place(windows: bool, stderr_is_terminal: bool, automated: bool) ->
     if windows && !stderr_is_terminal && !automated { Place::MessageBox } else { Place::Stderr }
 }
 
-/// The whole message, title apart.
-pub(super) fn body(text: &FailureText, app: &str, failure: &Failure, record: Option<&Path>) -> String {
+/// The whole message, title apart, in a build that has `enabled`.
+pub(super) fn body(text: &FailureText, app: &str, enabled: Backends, failure: &Failure, record: Option<&Path>) -> String {
     let tried: String = failure.attempts.iter().map(|a| format!("\n- {}: {}", names(a.backends), one_line(&a.error))).collect();
     let way_out = if failure.chosen_by_user { &text.chosen } else { &text.by_hand };
-    let mut body = [&text.summary, &format!("{}{tried}", text.tried), &text.driver, way_out].map(|part| filled(part, app)).join("\n\n");
+    let mut body = [&text.summary, &format!("{}{tried}", text.tried), &text.driver, way_out].map(|part| filled(part, app, enabled)).join("\n\n");
     if let Some(path) = record {
-        body.push_str(&format!("\n\n{}\n{}", filled(&text.record, app), path.display()));
+        body.push_str(&format!("\n\n{}\n{}", filled(&text.record, app, enabled), path.display()));
     }
     body
 }
@@ -97,21 +97,24 @@ pub(super) fn shortened(text: &str, longest: usize) -> String {
     }
 }
 
-/// The values of `WGPU_BACKEND` worth trying by hand, the safest first.
-const BY_HAND: &str = if cfg!(windows) {
-    "dx12, gl, vulkan"
-} else if cfg!(target_os = "macos") {
-    "metal"
-} else {
-    "vulkan, gl"
-};
-
-/// `text` with its `{app}` and `{backends}` filled in.
-pub(super) fn filled(text: &str, app: &str) -> String {
-    text.replace("{app}", app).replace("{backends}", BY_HAND)
+/// The values of `WGPU_BACKEND` worth trying by hand in a build that has `enabled`, the safest
+/// first: on Windows (the only build with DirectX 12) that leaves Vulkan for last.
+fn by_hand(enabled: Backends) -> String {
+    let values = if enabled.contains(Backends::DX12) {
+        [(Backends::DX12, "dx12"), (Backends::GL, "gl"), (Backends::VULKAN, "vulkan")]
+    } else {
+        [(Backends::METAL, "metal"), (Backends::VULKAN, "vulkan"), (Backends::GL, "gl")]
+    };
+    values.into_iter().filter(|(backend, _)| enabled.contains(*backend)).map(|(_, value)| value).collect::<Vec<_>>().join(", ")
 }
 
-/// `backends` as people know them.
+/// `text` with its `{app}` and `{backends}` filled in.
+pub(super) fn filled(text: &str, app: &str, enabled: Backends) -> String {
+    text.replace("{app}", app).replace("{backends}", &by_hand(enabled))
+}
+
+/// `backends` as people know them. An app that brings an instance of its own names none: what drew
+/// is whatever that app set up.
 pub(super) fn names(backends: Backends) -> String {
     let known = [
         (Backends::DX12, "DirectX 12"),
@@ -122,7 +125,7 @@ pub(super) fn names(backends: Backends) -> String {
         (Backends::NOOP, "no-op"),
     ];
     let names: Vec<_> = known.into_iter().filter(|(backend, _)| backends.contains(*backend)).map(|(_, name)| name).collect();
-    if names.is_empty() { "-".into() } else { names.join(", ") }
+    if names.is_empty() { "default".into() } else { names.join(", ") }
 }
 
 /// Says `title` and `body` at `place`: `show` is the message box, `stderr` the standard error.

@@ -48,6 +48,11 @@ fn graphics_error(text: &str) -> Error {
 const GPU: Dx12Adapter = Dx12Adapter { device_type: DeviceType::IntegratedGpu, meets_limits: true };
 const WARP: Dx12Adapter = Dx12Adapter { device_type: DeviceType::Cpu, meets_limits: true };
 const WINDOWS: Platform = Platform::Windows { dx12_graphics: true };
+/// The backends wgpu has in a build for each system: these tests are about all of them, wherever
+/// they run.
+pub(super) const WINDOWS_BUILD: Backends = Backends::DX12.union(Backends::VULKAN).union(Backends::GL);
+pub(super) const LINUX_BUILD: Backends = Backends::VULKAN.union(Backends::GL);
+pub(super) const MAC_BUILD: Backends = Backends::METAL;
 
 struct Run {
     result: eframe::Result,
@@ -68,6 +73,10 @@ fn backends_of(options: &NativeOptions) -> Backends {
 /// Starts an app on `platform` with `WGPU_BACKEND` as `asked` and what the probe `found`; eframe
 /// follows `script`, and a start past its end fails the test.
 fn launch(platform: Platform, asked: Option<Backends>, found: &[Dx12Adapter], script: &[Step]) -> Run {
+    launch_build(platform, if platform == Platform::Other { LINUX_BUILD } else { WINDOWS_BUILD }, asked, found, script)
+}
+
+fn launch_build(platform: Platform, enabled: Backends, asked: Option<Backends>, found: &[Dx12Adapter], script: &[Step]) -> Run {
     let created = Rc::new(Cell::new(0));
     let count = Rc::clone(&created);
     let refuses = script.iter().any(|step| matches!(step, Step::Refused));
@@ -80,7 +89,8 @@ fn launch(platform: Platform, asked: Option<Backends>, found: &[Dx12Adapter], sc
         "Test App",
         NativeOptions::default(),
         creator,
-        |options| configure_for(options, platform, asked, None, |_| found.to_vec()),
+        enabled,
+        |options| configure_build(options, platform, enabled, asked, None, |_| found.to_vec()),
         |name, options, creator| {
             assert_eq!(name, "Test App");
             let step = *script.get(starts.len()).unwrap_or_else(|| panic!("start {} was not expected", starts.len() + 1));
@@ -151,12 +161,14 @@ fn nothing_is_tried_again_when_there_is_nothing_else_to_try() {
 }
 
 #[test]
-fn off_windows_there_is_one_start_and_its_backends_are_the_ones_of_this_build() {
-    let run = launch(Platform::Other, None, &[], &[Step::NoGraphics]);
-    assert_eq!((run.starts.len(), run.created), (1, 0));
-    let failure = run.failure.expect("no window, for want of graphics");
-    let tried = failure.attempts[0].backends;
-    assert!(!tried.is_empty() && eframe::wgpu::Instance::enabled_backend_features().contains(tried), "{tried:?}");
+fn off_windows_there_is_one_start_and_its_backends_are_the_ones_of_that_build() {
+    for enabled in [LINUX_BUILD, MAC_BUILD] {
+        let run = launch_build(Platform::Other, enabled, None, &[], &[Step::NoGraphics]);
+        assert_eq!((run.starts.len(), run.created), (1, 0));
+        let failure = run.failure.expect("no window, for want of graphics");
+        assert_eq!(failure.attempts.iter().map(|a| a.backends).collect::<Vec<_>>(), [enabled]);
+        assert!(!failure.chosen_by_user);
+    }
 }
 
 #[test]
@@ -203,7 +215,8 @@ fn the_window_hook_reaches_the_second_start_and_runs_once() {
         "Test App",
         options,
         Box::new(|_| Ok(Box::new(Blank))),
-        |options| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
+        WINDOWS_BUILD,
+        |options| configure_build(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, mut options, _| {
             loop_hook_seen.borrow_mut().push(options.event_loop_builder.is_some());
             assert!(!options.persist_window, "the other options are kept");
@@ -227,7 +240,8 @@ fn an_app_without_a_window_hook_gets_none() {
         "Test App",
         NativeOptions::default(),
         Box::new(|_| Ok(Box::new(Blank))),
-        |options| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
+        WINDOWS_BUILD,
+        |options| configure_build(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, options, _| {
             seen.push(options.window_builder.is_some());
             Err(graphics_error("always"))
@@ -245,7 +259,8 @@ fn told(launch: Launch, script: &[Step]) -> Vec<(String, String)> {
     let result = launch.run_with(
         options,
         Box::new(|_| Ok(Box::new(Blank))),
-        |options, _| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
+        WINDOWS_BUILD,
+        |options, _| configure_build(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, _, creator| match steps.next() {
             Some(Step::NoGraphics) => Err(graphics_error("no luck")),
             Some(Step::NoWindowSystem) => Err(Error::UnsupportedConfiguration("no window system".into())),
