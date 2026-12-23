@@ -13,7 +13,7 @@ is the same in every app:
 | `jsonrpc` | Newline-delimited JSON-RPC 2.0 framing, the MCP revisions this crate speaks, the bounded line reader. |
 | `server` | `Server<H>` over stdio in front of a `Handler` the app implements (its tools, resources, prompts and the calls that run them). |
 | `script` | `run --script job.json`: a JSON array or JSON Lines of steps, and the `"$N.path"` references between them. |
-| `automation` | The `--automation-read-root` / `--automation-write-root` flags and the containment check they promise. |
+| `automation` | The `--automation-read-root` / `--automation-write-root` flags and the containment check they promise, and `PathGrants`, the same for an app that denies by default. |
 | `control_auth` | The token every connection to an app's control channel sends first: the server's accept loop and handshake (`Gate`), the per-port token file (`ServerToken`, `TokenDir`), the client's lookup (`TokenSource`) and its errors (`ConnectError`), the `--control-token` and `--control-token-file` flags, and (feature `testing`) what an app's tests need to stay off the user's profile. |
 | `remote` | The bridge to a running app over its loopback JSON control channel (`mcp --connect PORT`), with or without the token, and `reach_app`: where `mcp` sends its calls. |
 
@@ -58,6 +58,13 @@ same ideas. Its engine already enforces the automation roots process-wide, so it
 
 - A path inside any of its kind's folders is allowed; `--root` itself counts as inside.
 - A kind left out grants none of its access: read roots grant no writes, write roots grant no reads.
+- With no root at all, `RootFlags` confines nothing. An app that denies by default uses
+  `PathGrants` in its place (`let (grants, rest) = PathGrants::take(&args)?;`, then
+  `grants.roots()?`, which gives the same `Option<Roots>`): with no root every path is refused, the
+  error naming the flag that is missing, and `--automation-any-path` confines nothing. That flag
+  has no value and is an error together with a root. Until an app makes the change, its behaviour,
+  help and errors are the same, and `--automation-any-path` is an option it does not know. An app
+  that makes it lists the flag in its help.
 - The folders must exist when given; links are followed; a Windows device name (`NUL`) or an
   alternate data stream (`x.svg:evil`) is refused.
 - `mcp --connect PORT` takes a bare port (loopback), `HOST:PORT`, or `localhost:PORT`; a host that
