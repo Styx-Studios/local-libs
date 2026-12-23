@@ -9,9 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use super::{ChannelName, ClientTokenFlags, ConnectError, Lookup, ServerToken, Token, TokenDir, TokenSource};
-use crate::remote::Target;
+use crate::remote::{FirstAnswer, Target, reach_app_waiting};
 
 /// A fresh temporary folder for one test's token files, removed with what is in it when dropped.
 #[derive(Debug)]
@@ -85,6 +86,21 @@ impl TestTokenDir {
         variable: Option<&str>,
     ) -> Result<Target, ConnectError> {
         crate::remote::reach_app_in(name, connect, tokens, default_addr, self.user_env(variable.map(|v| (name.env_var(), v.to_string()))))
+    }
+
+    /// [`TestTokenDir::reach_app`] with the time the app at `--connect` has for its first answer, as
+    /// [`crate::remote::reach_app_within`] takes it.
+    pub fn reach_app_within(
+        &self,
+        name: &ChannelName,
+        connect: Option<&str>,
+        tokens: ClientTokenFlags,
+        default_addr: &str,
+        variable: Option<&str>,
+        first_answer: Duration,
+    ) -> Result<Target, ConnectError> {
+        let waits = FirstAnswer { named: first_answer, ..FirstAnswer::default() };
+        reach_app_waiting(name, connect, tokens, default_addr, waits, self.user_env(variable.map(|v| (name.env_var(), v.to_string()))))
     }
 
     /// The environment of a user whose folders are inside this one, with the app's variable if
