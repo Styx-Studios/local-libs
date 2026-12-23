@@ -74,12 +74,16 @@ craft_platform::graphics::Launch::new(APP_ID)                         // run_nat
     .automated(control.is_some())                                     // opened by a program: no message box
     .record_in(config_dir.join("graphics.log"))                       // a PathBuf or an Option of one
     .failure_text(FailureText::default().translated(|s| tr(s).into())) // the message in the app's language
-    .run(options, Box::new(move |cc| Ok(Box::new(App::new(cc)))))
+    .run_to_exit_code(options, Box::new(move |cc| Ok(Box::new(App::new(cc)))))
 ```
 
+`run_to_exit_code` ends a `fn main() -> ExitCode`. `run` takes the same arguments and returns the
+`eframe::Result`; a `main` that returns that makes Rust print the error once more under the message.
+
 To move an app that calls `graphics::configure(&mut options)` and `eframe::run_native(name, options,
-creator)`: delete the first, turn the second into `Launch::new(name).run(options, creator)`, drop the
-`mut` of `options`, and add the lines above that the app has a use for. All three are optional.
+creator)`: delete the first, turn the second into `Launch::new(name).run_to_exit_code(options, creator)`,
+make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), drop the `mut` of
+`options`, and add the lines above that the app has a use for. All three are optional.
 
 - **Backends.** On Windows, a DirectX 12-only probe decides: DirectX 12 alone with a GPU that has the
   limits of eframe's device; DirectX 12 and OpenGL when only WARP (drawing on the CPU) has them; OpenGL
@@ -93,8 +97,8 @@ creator)`: delete the first, turn the second into `Launch::new(name).run(options
   `window_builder` hook is kept (`NativeOptions::clone` drops it). Leave `run_and_return` on.
 - **When nothing opens**, Windows shows a message box: what was tried, the errors, and the way out. With
   a terminal under stderr, in an app opened by automation, and on other systems, the same text goes to
-  stderr. The error is returned either way: return it from `main` for the exit code. Any other error
-  comes back as eframe gives it. The message names the app by its window title.
+  stderr. The exit code is a failure either way. Any other error is printed to stderr by
+  `run_to_exit_code`, and comes back from `run` as eframe gives it. The message names the app by its window title.
 - **The record** is written over at each opening, line by line, so a driver that takes the process down
   leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start and its
   error, and the adapter that draws. Nothing is written without a path, and a failure to write never
