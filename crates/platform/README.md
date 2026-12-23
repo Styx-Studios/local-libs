@@ -97,7 +97,8 @@ creator)`: delete the first, turn the second into `Launch::new(name).run(options
 - **The record** is written over at each opening, line by line, so a driver that takes the process down
   leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start and its
   error, and the adapter that draws. Nothing is written without a path, and a failure to write never
-  stops the app. An error of the app itself leaves only its kind.
+  stops the app. An error of the app itself leaves only its kind. Its folder is made if missing, so an
+  app that still moves a settings folder from an old name gives no path while the old folder waits.
 
 The strings of `FailureText::default()` are the keys for the app's catalogs. `{app}` and `{backends}`
 are filled in after the translation.

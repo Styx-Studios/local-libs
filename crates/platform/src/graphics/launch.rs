@@ -58,6 +58,9 @@ impl Launch {
     /// the names and drivers of the graphics cards and the graphics errors, and nothing of the
     /// person's: an error of the app itself leaves only its kind. Without a path nothing is written,
     /// and a file that can't be written changes nothing else.
+    ///
+    /// An app that still moves a settings folder from an old name gives no path while the old folder
+    /// waits: making the new one would leave the old with nowhere to go.
     pub fn record_in(mut self, path: impl Into<Option<PathBuf>>) -> Self {
         self.record = path.into();
         self
