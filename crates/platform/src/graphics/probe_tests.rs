@@ -3,6 +3,7 @@
 
 use super::probe::{meets_limits, probe_descriptor};
 use super::*;
+use super::{launch::configure_recorded, record::Record, record_tests::Folder};
 use eframe::wgpu::{InstanceFlags, Limits};
 use std::{
     sync::{
@@ -158,6 +159,17 @@ fn configure_in_a_child() {
     let Ok(case) = std::env::var(CHILD) else { return };
     let mut options = NativeOptions::default();
     let choice = configure(&mut options);
+    // An app that opens with `Launch` gets the same, with the record of it.
+    let folder = Folder::new();
+    let record = Record::start(Some(folder.file()), "child");
+    let mut recorded = NativeOptions::default();
+    assert_eq!(configure_recorded(&mut recorded, &record), choice);
+    assert_eq!(instance_of(&recorded).map(|(b, _)| b), instance_of(&options).map(|(b, _)| b));
+    let written = std::fs::read_to_string(folder.file()).expect("the record");
+    assert_eq!(written.contains("WGPU_BACKEND names no backend this build has: ignored\n"), case == "unknown name", "{written}");
+    let probed = cfg!(windows) && matches!(case.as_str(), "probe" | "unknown name");
+    assert_eq!(written.contains("Looking for DirectX 12 adapters\n"), probed, "{written}");
+    assert_eq!(written.contains("Found: "), probed, "WARP at least: {written}");
     if !cfg!(windows) {
         assert_eq!(choice, None, "off Windows eframe's default stays");
         assert!(instance_of(&options).is_some_and(|(b, _)| !b.is_empty()), "an instance with no backend opens no window");

@@ -66,10 +66,14 @@ pub(super) fn body(text: &FailureText, app: &str, failure: &Failure, record: Opt
 }
 
 /// `error` on one line and no longer than a message box can take: wgpu's validation errors span many.
-pub(super) fn one_line(error: &str) -> String {
-    const LONGEST: usize = 240;
-    let line = error.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(LONGEST) {
+fn one_line(error: &str) -> String {
+    shortened(error, 240)
+}
+
+/// `text` on one line of at most `longest` characters, and an ellipsis when there was more.
+pub(super) fn shortened(text: &str, longest: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(longest) {
         Some((end, _)) => format!("{}…", line.get(..end).unwrap_or(&line)),
         None => line,
     }

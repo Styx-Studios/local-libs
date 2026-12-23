@@ -59,6 +59,9 @@ mod order_tests;
 mod probe;
 #[cfg(test)]
 mod probe_tests;
+mod record;
+#[cfg(test)]
+mod record_tests;
 #[cfg(test)]
 mod tests;
 

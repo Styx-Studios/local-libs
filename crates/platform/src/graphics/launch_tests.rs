@@ -3,6 +3,7 @@
 
 use super::{
     launch::{Attempt, Failure, Launch, start},
+    record::Record,
     *,
 };
 use eframe::{
@@ -14,6 +15,10 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
+
+fn no_record() -> Rc<Record> {
+    Rc::new(Record::start(None, "Test App"))
+}
 
 struct Blank;
 
@@ -92,6 +97,7 @@ fn launch(platform: Platform, asked: Option<Backends>, found: &[Dx12Adapter], sc
                 }
             }
         },
+        &no_record(),
     );
     Run { result, failure, starts, created: created.get() }
 }
@@ -205,6 +211,7 @@ fn the_window_hook_reaches_the_second_start_and_runs_once() {
             windows.push(hook(options.viewport));
             if windows.len() == 1 { Err(graphics_error("first")) } else { Ok(()) }
         },
+        &no_record(),
     );
     assert!(result.is_ok());
     let expected = ViewportBuilder::default().with_title("Hooked").with_app_id("com.example.hooked").with_min_inner_size([321.0, 123.0]);
@@ -225,6 +232,7 @@ fn an_app_without_a_window_hook_gets_none() {
             seen.push(options.window_builder.is_some());
             Err(graphics_error("always"))
         },
+        &no_record(),
     );
     assert_eq!(seen, [false, false]);
 }
@@ -237,7 +245,7 @@ fn told(launch: Launch, script: &[Step]) -> Vec<(String, String)> {
     let result = launch.run_with(
         options,
         Box::new(|_| Ok(Box::new(Blank))),
-        |options| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
+        |options, _| configure_for(options, WINDOWS, None, None, |_| vec![GPU]),
         |_, _, creator| match steps.next() {
             Some(Step::NoGraphics) => Err(graphics_error("no luck")),
             Some(Step::NoWindowSystem) => Err(Error::UnsupportedConfiguration("no window system".into())),
