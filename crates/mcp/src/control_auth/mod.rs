@@ -23,7 +23,8 @@
 //!   its IPv4 loopback addresses); [`ConnectError`] says why it could not.
 //!   [`crate::remote::reach_app`] is the whole `mcp [--connect]` decision.
 //! - [`take_token_flag`] and [`ClientTokenFlags`]: the `--control-token VALUE` argument (server
-//!   and client) and `--control-token-file FILE` (client), strictly.
+//!   and client) and `--control-token-file FILE` (client), strictly. [`option_name`] names an
+//!   unknown option without what came stuck to it.
 //! - `testing` (feature `testing`): temporary token folders and isolated child processes for an
 //!   app's own tests.
 
@@ -57,7 +58,7 @@ pub(crate) use connect::{Dial, authenticated_connection, connect_failure};
 pub use connect::{connect_first, loopback_candidates};
 pub use error::ConnectError;
 pub use events::{GateEvent, HandshakeOutcome};
-pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
+pub use flag::{ClientTokenFlags, NOT_SHOWN, TOKEN_FILE_FLAG, TOKEN_FLAG, option_name, take_token_flag};
 pub use gate::Gate;
 pub use handshake::{Admitted, Authenticated, AuthenticatedPlace, HandshakeError};
 pub use limits::{AuthLimits, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
