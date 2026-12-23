@@ -25,10 +25,8 @@ use crate::jsonrpc::read_line_capped;
 mod reach;
 
 #[cfg(any(test, feature = "testing"))]
-pub(crate) use reach::reach_app_in;
-#[cfg(test)]
-pub(crate) use reach::reach_app_probing;
-pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app, reach_app_with_variable};
+pub(crate) use reach::{FirstAnswer, reach_app_in, reach_app_waiting};
+pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app, reach_app_with_variable, reach_app_within};
 
 /// The control port the apps use when given none.
 pub const DEFAULT_PORT: u16 = 7979;
@@ -122,13 +120,21 @@ impl Remote {
     /// [`Remote::lazy_authenticated`], connecting (and authenticating) now. The error says why, in
     /// a way the caller can act on ([`ConnectError::nobody_listening`]).
     pub fn connect_authenticated(addr: &str, source: TokenSource) -> Result<Self, ConnectError> {
-        let mut r = Self::lazy_authenticated(addr, source);
-        r.reconnect()?;
-        Ok(r)
+        Self::connect_authenticated_within(addr, source, HANDSHAKE_TIMEOUT)
     }
 
-    /// How long the app has to answer the token on every connection (default 30 s). No effect on a
-    /// bridge without a token.
+    /// [`Remote::connect_authenticated`], giving the app `first_answer` to answer the token on this
+    /// first connection, in place of 30 s: a port held by a program that takes the connection and
+    /// says nothing is [`ConnectError::TimedOut`] after that long. Later reconnections have the
+    /// usual 30 s ([`Remote::with_handshake_timeout`] changes it).
+    pub fn connect_authenticated_within(addr: &str, source: TokenSource, first_answer: Duration) -> Result<Self, ConnectError> {
+        let mut r = Self::lazy_authenticated(addr, source).with_handshake_timeout(first_answer);
+        r.reconnect()?;
+        Ok(r.with_handshake_timeout(HANDSHAKE_TIMEOUT))
+    }
+
+    /// How long the app has to answer the token on every connection from now on (default 30 s). No
+    /// effect on a bridge without a token.
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         if let Some(auth) = &mut self.auth {
             auth.handshake_timeout = timeout;

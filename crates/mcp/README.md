@@ -319,8 +319,16 @@ environment stays readable in `/proc/PID/environ` by the same user, whatever the
 `ConnectError`) is the bridge itself, for a client with its own policy;
 `with_handshake_timeout` changes the 30 s the app has to answer the token.
 
+`mcp --connect` starts serving only once the app has answered the token, and a program that takes
+the connection and says nothing holds it for those 30 s. A caller that would rather not wait gives
+the first connection its own time: `reach_app_within(&name, connect, tokens, variable,
+first_answer)` (or `Remote::connect_authenticated_within`). It fails with `TimedOut` after that
+long; later reconnections still have 30 s, and without `--connect` the first answer still has
+1.5 s.
+
 **Tests of an app** never read the user's real profile, variable or port 7979. These read them:
-`reach_app` (profile, variable, 7979), `reach_app_with_variable` (profile, 7979),
+`reach_app` (profile, variable, 7979), `reach_app_with_variable` and `reach_app_within` (profile,
+7979),
 `ClientTokenFlags::source` and `TokenSource::for_app`/`Lookup::for_app` (variable and profile),
 `Lookup::port_files` and `TokenDir::for_user` (profile), `ServerToken::establish` (variable and
 profile), `ServerToken::establish_with_variable` (profile). A test turns on the feature `testing` in
@@ -333,7 +341,8 @@ profile), `ServerToken::establish_with_variable` (profile). A test turns on the 
   (that folder only, never the variable);
 - `mcp`'s decision: `tmp.reach_app(&name, connect, tokens, default_addr, variable)`, a user whose
   folders are inside `tmp` (a server for it writes to `tmp.child_tokens(&name)`), with a free port
-  of the test's as the default port and the variable given or unset;
+  of the test's as the default port and the variable given or unset (`tmp.reach_app_within` also
+  takes the time for the first answer);
 - the app's own binary as a child: `tmp.isolate(&mut command, &name)` (`USERPROFILE`, `HOME` and
   `XDG_RUNTIME_DIR` inside the folder, `<APP>_CONTROL_TOKEN` removed); it writes its token to
   `tmp.child_tokens(&name)`. The app's own settings folders are the app's to isolate.
