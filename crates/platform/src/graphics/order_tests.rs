@@ -62,6 +62,18 @@ fn the_power_preference_decides_between_two_gpus() {
     assert_eq!(pick(&[DX12_DISCRETE, DX12_INTEGRATED], PowerPreference::None), Some(DX12_DISCRETE), "the first listed");
 }
 
+/// The suborder is wgpu's own: the kind the preference asks for, the other one, a GPU of unknown kind
+/// (all that OpenGL tells of some), a virtual one.
+#[test]
+fn among_gpus_the_kind_unknown_goes_before_the_virtual_one() {
+    let gl_virtual = candidate(Backend::Gl, DeviceType::VirtualGpu, true);
+    for preference in [PowerPreference::HighPerformance, PowerPreference::LowPower] {
+        assert_eq!(pick(&[gl_virtual, GL], preference), Some(GL), "{preference:?}");
+        assert_eq!(pick(&[gl_virtual, GL, GL_INTEGRATED], preference), Some(GL_INTEGRATED), "{preference:?}");
+    }
+    assert_eq!(pick(&[gl_virtual, GL], PowerPreference::None), Some(gl_virtual), "the first listed");
+}
+
 /// The laptop whose second GPU drives no screen, or OpenGL without this window's pixel format.
 #[test]
 fn an_adapter_that_cannot_draw_on_the_window_is_never_picked() {

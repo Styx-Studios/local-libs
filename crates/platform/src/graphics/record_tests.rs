@@ -3,7 +3,7 @@
 use super::{
     launch::{Configured, Launch, configure_asked, configured},
     launch_tests::{LINUX_BUILD, WINDOWS_BUILD},
-    record::{Record, adapter, chosen},
+    record::{Record, adapter, chosen, compiler},
     *,
 };
 use eframe::{
@@ -185,6 +185,14 @@ fn the_decision_says_where_it_came_from() {
     assert_eq!(of(Backends::GL, None, true), "OpenGL (WGPU_BACKEND chose)", "off Windows");
     assert_eq!(of(LINUX_BUILD, None, false), "Vulkan, OpenGL (eframe's default)");
     assert_eq!(of(Backends::empty(), None, false), "the app's own instance");
+}
+
+#[test]
+fn the_shader_compiler_is_named_without_its_path() {
+    let dynamic = Dx12Compiler::DynamicDxc { dxc_path: "C:/Users/someone/dxcompiler.dll".into() };
+    for (chosen, name) in [(Dx12Compiler::Fxc, "FXC"), (Dx12Compiler::Auto, "automatic"), (dynamic, "DXC"), (Dx12Compiler::StaticDxc, "DXC")] {
+        assert_eq!(compiler(&chosen), name, "{chosen:?}");
+    }
 }
 
 /// What the configuration leaves in the record and in the instance, on a system whose build has
