@@ -21,6 +21,11 @@ egui = ["dep:egui"]
 # nothing opens.
 eframe = ["dep:eframe", "dep:log", "dep:rfd", "dep:winapi-util"]
 
+# What a person sees when nothing opens, without breaking a driver for it.
+[[example]]
+name = "no_graphics"
+required-features = ["eframe"]
+
 [dependencies]
 egui = { workspace = true, optional = true }
 # The app's own eframe (the vendored fork, through the app's [patch]); `wgpu` for the instance types.

@@ -429,8 +429,7 @@ fn the_person_is_told_only_when_no_start_found_graphics() {
 
 #[test]
 fn the_person_is_told_in_the_apps_words() {
-    let mut text = FailureText::default();
-    text.title = "O {app} não abriu".into();
+    let text = FailureText { title: "O {app} não abriu".into(), ..Default::default() };
     let said = told(Launch::new("test-app").failure_text(text), &[Step::NoGraphics, Step::NoGraphics]);
     assert_eq!(said[0].0, "O Test App não abriu");
 }
