@@ -48,9 +48,10 @@ fn the_named_file_wins_then_the_variable_then_the_file_of_the_port() {
 fn a_token_given_as_the_file_is_not_repeated() {
     let token = test_token();
     let e = lookup(None, Some(PathBuf::from(token.as_str())), None).find_token(7979).unwrap_err();
-    assert!(matches!(e, ConnectError::BadToken(_)), "{e:?}");
+    assert!(matches!(e, ConnectError::BadToken(_)));
     for said in [e.to_string(), format!("{e:?}")] {
-        assert!(!said.contains(token.as_str()) && said.contains("--control-token-file") && said.contains("goes in --control-token)"), "{said}");
+        assert!(!said.contains(token.as_str()), "the error repeats the token");
+        assert!(said.contains("--control-token-file") && said.contains("goes in --control-token)"), "{said}");
     }
     let short = lookup(None, Some(PathBuf::from("missing.token")), None).find_token(7979).unwrap_err().to_string();
     assert!(short.contains("missing.token"), "{short}");
