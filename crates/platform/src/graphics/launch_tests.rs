@@ -182,6 +182,9 @@ fn the_second_start_has_what_the_first_left_to_try() {
         (dx12, &[GPU], false, Some(&gpu), second(Backends::GL)),
         (dx12, &[GPU, weak], false, Some(&gpu), second(Backends::GL)),
         (dx12, &[GPU, WARP], false, None, second(Backends::GL)),
+        // WARP was picked: no GPU of DirectX 12 draws on the window.
+        (dx12, &[GPU, WARP], false, Some(&warp), second(Backends::GL)),
+        (dx12, &[GPU, GPU, WARP], false, Some(&warp), second(Backends::GL)),
         // The app's own selector could pick the same one again.
         (dx12, &[GPU, GPU, WARP], true, Some(&gpu), second(Backends::GL)),
         (both, &[WARP], false, Some(&gl), second(dx12)),

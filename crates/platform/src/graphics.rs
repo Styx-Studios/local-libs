@@ -58,8 +58,8 @@
 //! | `GL`, in a 32-bit build     | nothing                                                         |
 //! | what `WGPU_BACKEND` chose   | nothing                                                         |
 //!
-//! The first row is `GL` alone when DirectX 12 has no other adapter, or none that draws on the window,
-//! and in an app with an adapter selector of its own.
+//! The first row is `GL` alone when DirectX 12 has no other adapter, or none that draws on the window
+//! (WARP was already what failed, or nothing was), and in an app with an adapter selector of its own.
 //!
 //! An app that has to call eframe itself uses the pieces: [`configure`] on the
 //! `eframe::NativeOptions`, once, before `eframe::run_native`, which returns what it chose
