@@ -33,9 +33,10 @@ use std::{
 /// ```
 ///
 /// A start that fails with a graphics error before the app exists is tried once more, on what is left:
-/// after DirectX 12 on a GPU, OpenGL's GPU or else WARP; after OpenGL, DirectX 12; after both, WARP. When that fails too, the person is told: on stderr, or in a message box on
-/// Windows when stderr goes nowhere, as for an app opened from the desktop. The error is returned in
-/// every case, for the exit code; any other error comes back as `run_native` returns it, unsaid.
+/// after DirectX 12 on a GPU, OpenGL's GPU or else WARP; after OpenGL, DirectX 12; after both, WARP.
+/// When that fails too, the person is told: on stderr, or in a message box on Windows when stderr goes
+/// nowhere, as for an app opened from the desktop. The error is returned in every case, for the exit
+/// code; any other error comes back as `run_native` returns it, unsaid.
 #[derive(Clone, Debug)]
 #[must_use = "`run` opens the window"]
 pub struct Launch {
