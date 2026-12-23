@@ -1,5 +1,5 @@
-//! Opening the window: the backends, eframe, and a second start on the other backend when the first
-//! finds no graphics to draw with.
+//! Opening the window: the backends, eframe, and a second start on other graphics when the first finds
+//! none to draw with.
 
 use super::{
     Basis, Choice, Dx12Adapter, Platform, configure_build, env, fallback_backends,
@@ -24,8 +24,9 @@ use std::{cell::RefCell, io::IsTerminal, path::PathBuf, rc::Rc};
 /// # }
 /// ```
 ///
-/// A start that fails with a graphics error before the app exists is tried once more with
-/// [`fallback_backends`]. When that fails too, the person is told: a message box on Windows, stderr
+/// A start that fails with a graphics error before the app exists is tried once more: with
+/// [`fallback_backends`], or, when DirectX 12 and OpenGL were both in it, with DirectX 12 alone, which
+/// leaves WARP to draw. When that fails too, the person is told: a message box on Windows, stderr
 /// elsewhere and wherever a box would be wrong ([`Launch::automated`]). The error is returned in
 /// every case, for the exit code; any other error comes back as `run_native` returns it, unsaid.
 #[derive(Clone, Debug)]
@@ -233,12 +234,13 @@ fn ending(error: &Error) -> String {
     }
 }
 
-/// What a second start would use. Nothing when `WGPU_BACKEND` chose, when both backends were in the
-/// first, or in a 32-bit build, whose DirectX 12 fails on every adapter.
+/// What a second start would use. Nothing when `WGPU_BACKEND` chose, or in a 32-bit build, whose
+/// DirectX 12 fails on every adapter. When both backends were in the first, OpenGL's GPU went before
+/// WARP, and an adapter that is listed can still fail to draw: DirectX 12 alone puts WARP in its place.
 fn second_backends(choice: &Choice) -> Option<Backends> {
     match choice.basis {
         Basis::Override | Basis::NoDx12Graphics => None,
-        Basis::Probed(_) => fallback_backends(None, choice.backends),
+        Basis::Probed(_) => fallback_backends(None, choice.backends).or(Some(Backends::DX12)),
     }
 }
 

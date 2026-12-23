@@ -120,8 +120,13 @@ fn a_start_that_works_is_the_only_one() {
 }
 
 #[test]
-fn a_graphics_error_before_the_app_starts_once_more_with_the_other_backend() {
-    for (found, first, second) in [(&[GPU][..], Backends::DX12, Backends::GL), (&[], Backends::GL, Backends::DX12)] {
+fn a_graphics_error_before_the_app_starts_once_more_on_other_graphics() {
+    for (found, first, second) in [
+        (&[GPU][..], Backends::DX12, Backends::GL),
+        (&[], Backends::GL, Backends::DX12),
+        // Both were there and what drew was OpenGL's GPU: WARP alone is still to try.
+        (&[WARP], Backends::DX12 | Backends::GL, Backends::DX12),
+    ] {
         let run = launch(WINDOWS, None, found, &[Step::NoGraphics, Step::Runs]);
         assert!(run.result.is_ok(), "{found:?}: {:?}", run.result);
         assert_eq!((run.starts, run.created, run.failure), (vec![first, second], 1, None), "{found:?}");
@@ -141,14 +146,21 @@ fn two_failures_say_what_each_start_tried() {
 }
 
 #[test]
+fn there_is_never_a_third_start() {
+    for found in [&[GPU][..], &[WARP], &[]] {
+        let run = launch(WINDOWS, None, found, &[Step::NoGraphics, Step::NoGraphics]);
+        assert_eq!((run.starts.len(), run.created), (2, 0), "{found:?}");
+        assert_eq!(run.failure.map(|failure| failure.attempts.len()), Some(2), "{found:?}");
+    }
+}
+
+#[test]
 fn nothing_is_tried_again_when_there_is_nothing_else_to_try() {
     let x86 = Platform::Windows { dx12_graphics: false };
     for (platform, asked, found, first, chosen_by_user) in [
         // The user asked for exactly that.
         (WINDOWS, Some(Backends::GL), &[GPU][..], Backends::GL, true),
         (WINDOWS, Some(Backends::DX12), &[GPU], Backends::DX12, true),
-        // Both were in the first start.
-        (WINDOWS, None, &[WARP], Backends::DX12 | Backends::GL, false),
         // DirectX 12 fails in every 32-bit build.
         (x86, None, &[GPU], Backends::GL, false),
     ] {
