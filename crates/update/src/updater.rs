@@ -541,6 +541,11 @@ impl Updater {
     }
 
     fn start_install(&mut self, ctx: &egui::Context) {
+        self.start_install_of(ctx, self_update::current);
+    }
+
+    /// [`Self::start_install`] for the copy of the app that `current` finds.
+    fn start_install_of(&mut self, ctx: &egui::Context, current: impl FnOnce(&App) -> Option<self_update::Install>) {
         // Each update gets its own stop: a cancelled one must not cancel the next.
         if self.install.is_none() {
             self.stop = Arc::default();
@@ -550,7 +555,7 @@ impl Updater {
             prompt.status_message = Some(waiting_text(self.app.name));
             return;
         }
-        let Some(installed) = self_update::current(self.app) else {
+        let Some(installed) = current(self.app) else {
             prompt.status_message = Some("Cannot auto-update this installation type. Please download manually.".into());
             prompt.is_installing = false;
             prompt.download_only = true;
@@ -1228,6 +1233,26 @@ mod tests {
         assert!(!u.prompt_open(), "a cancelled update does not bring the card back");
         assert_eq!(frame(&mut u, &ctx, true), Action::None, "a cancelled update never closes the app");
         assert_eq!(frame(&mut u, &ctx, true), Action::None);
+    }
+
+    /// The arguments the app set go with the update it accepts: ones that can't be passed on come
+    /// back as the update's error. The release is an older one, so that an update that lost them
+    /// stops at that and touches neither the network nor the app's folders.
+    #[test]
+    fn the_restart_arguments_go_with_the_update() {
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None));
+        u.set_restart_args(vec![self_update::FINISH_FLAG.into()]);
+        let asset = crate::release::Asset { name: "x.zip".into(), size: 1, url: "http://127.0.0.1:1/x.zip".into(), sha256: None };
+        u.offer(Release { tag: "v0.0.1".into(), version: crate::version::parse("0.0.1"), assets: vec![asset], ..Release::default() });
+        u.start_install_of(&ctx, |_| Some(self_update::Install::Standalone("photocraft".into())));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while u.install.is_some() && std::time::Instant::now() < deadline {
+            u.tick(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let said = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+        assert!(said.contains(self_update::FINISH_FLAG) && said.contains("wasn't updated"), "{said:?}");
     }
 
     #[test]
