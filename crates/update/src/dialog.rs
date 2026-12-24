@@ -319,8 +319,10 @@ fn modal_card(id: egui::Id, pal: &Palette) -> egui::Modal {
     )
 }
 
-/// Whether the user asked to close the app's window in this frame. It holds for the whole frame,
-/// so it doesn't matter whether the app handles the close before or after it draws the card.
+/// Whether the user asked to close the app's window. It holds for the whole pass that brings the
+/// request, so it doesn't matter whether the app handles the close before or after it draws the
+/// card; but for that pass only: an app that discards it, or draws no card in it, never shows it
+/// to the card, and calls [`crate::updater::Updater::dismiss_offer`] itself.
 fn window_closing(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().close_requested())
 }

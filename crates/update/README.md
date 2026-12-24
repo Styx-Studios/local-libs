@@ -17,11 +17,18 @@ if the user had asked, so its own "save before closing?" still runs; `Action::Op
   focus. Raw input (`ctx.input(|i| i.key_pressed(..))`) still reaches the app, as with any modal: an
   app doesn't act on raw keys while `ctx.memory(|m| m.top_modal_layer())` is some layer that isn't
   the one it draws in.
-- When the user closes the app's window, both step aside in that frame (the offer as with LATER), so
-  the app's "save before closing?" comes on a clear screen. The app does nothing for it.
-- What the crate can't see is a quit command of the app's own (Ctrl+Q). Before opening an
-  `egui::Window` over an offer, call `dismiss_offer()`: the window would stay under it. An
-  `egui::Modal` of the app's goes on top by itself, and takes Esc.
+- When the user closes the app's window, both step aside (the offer as with LATER), so the app's "save
+  before closing?" comes on a clear screen. It takes the app drawing the card in the pass that sees
+  the close request. One that doesn't (it discards that pass, or skips `show` while its window is
+  hidden or presenting) calls `dismiss_offer()` when it holds the close back.
+- What the crate can't see is a command of the app's own that asks to save: quit (Ctrl+Q), or close
+  a document (Ctrl+W), which makes no close request. Before opening an `egui::Window` over an offer,
+  call `dismiss_offer()`: the window would stay under it. An `egui::Modal` of the app's goes on top by
+  itself, and takes Esc. The result of a check is dismissed with `dismiss_status()`.
+- In an app with several windows, closing one document's window dismisses the offer drawn in it for
+  the rest of the session. The next start, or a requested check, offers it again.
+- An app with a draft that the close the updater asks for would lose (an open form, say) counts it as
+  unsaved work in `show_if`: with `show`, `Action::Close` comes in the frame after the download ends.
 - Only questions and results are cards. An update that downloads and installs, or that waits for the
   app to close, is the strip in the corner (see "The strip"): the app stays usable, and a window in
   its middle is never covered. If the installation fails, the card comes back with the reason.
