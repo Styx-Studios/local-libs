@@ -74,6 +74,9 @@ process: `App::save` and `App::on_exit` did not run. Now, for each phase of wini
 1. eframe calls `App::on_session_end(&mut self, ending: &SessionEnding)`; the default does nothing.
 2. For `Query` and `Ending`, it saves as a normal close does (`persistence` feature: root window
    geometry, egui memory, `App::save`), for every app, whether or not it implements the method.
+   A minimized window keeps the geometry of its last save while restored, here and at a normal close
+   (`WindowSettings::from_window`): Windows moves it to (-32000, -32000) with no size, and that was
+   what the file got. A hidden window (tray) that is not minimized keeps its real geometry.
 3. It waits for the write. `FileStorage::flush` writes on a thread, which would die with the process
    and leave a truncated `app.ron`; the new `Storage::finish_flush` (default: nothing) joins it.
 
@@ -99,7 +102,7 @@ write (a document, a recovery copy):
 **Files.** `egui-winit/src/lib.rs`: the opt-in for every window (`with_session_end_events`, in
 `create_winit_window_attributes_with_startup_notify`) and the variant in the two exhaustive matches.
 `eframe/src/epi.rs`: `on_session_end`, `finish_flush`, the re-export of `SessionEnding` and
-`SessionEndPhase`. `eframe/src/native/`: `session_end.rs` (one report per phase), `run.rs` (the event is
+`SessionEndPhase`. `egui-winit/src/window_settings.rs`: the minimized window. `eframe/src/native/`: `session_end.rs` (one report per phase), `run.rs` (the event is
 taken before anything else sees it), `winit_integration.rs`, `glow_integration.rs` and
 `wgpu_integration.rs` (`WinitApp::session_ending`), `epi_integration.rs`, `file_storage.rs`.
 

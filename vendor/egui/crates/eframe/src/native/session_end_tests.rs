@@ -11,7 +11,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use egui::ViewportId;
 use egui_winit::{WindowGeometry, WindowSettings};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+    GWL_STYLE, GetWindowLongPtrW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, WM_ENDSESSION, WM_QUERYENDSESSION, WS_MINIMIZE,
 };
 use winit::{
     event_loop::{ActiveEventLoop, EventLoop},
@@ -143,6 +144,24 @@ fn on_disk(file: &PathBuf) -> (Option<String>, Option<String>) {
     )
 }
 
+/// Leaves our hidden window as Windows leaves a minimized one: far off-screen, with no room inside.
+///
+/// Really minimizing it would show its button in the taskbar.
+#[expect(unsafe_code)]
+fn minimize_without_showing(window: &Window) {
+    let hwnd = u64::from(window.id()) as usize as _;
+    // SAFETY: the hidden window of this process, which lives until the process exits. Neither call
+    // takes a pointer of ours.
+    let moved = unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_MINIMIZE as isize);
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        SetWindowPos(hwnd, std::ptr::null_mut(), -32000, -32000, 160, 28, flags)
+    };
+    assert_ne!(moved, 0);
+    assert_eq!(window.is_minimized(), Some(true));
+}
+
 #[expect(unsafe_code)]
 fn end_the_session(window: Arc<Window>, file: PathBuf) {
     assert_eq!(window.is_visible(), Some(false), "it must stay hidden");
@@ -160,6 +179,8 @@ fn end_the_session(window: Arc<Window>, file: PathBuf) {
             // These messages carry no pointers.
             let answer = unsafe { SendMessageW(hwnd as _, msg, wparam, 0) };
             seen.push((answer, on_disk(&file)));
+            // The next save must keep the geometry of the restored window.
+            minimize_without_showing(&window);
         }
         let saved = |phase: &str| (Some(phase.to_owned()), Some(geometry.clone()));
         let hidden = window.is_visible() == Some(false);

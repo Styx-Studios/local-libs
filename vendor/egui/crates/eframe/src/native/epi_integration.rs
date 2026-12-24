@@ -277,9 +277,13 @@ impl EpiIntegration {
         let normal_geometry = restored_window_settings
             .map(|settings| settings.normal_geometry())
             .or_else(|| {
-                // Nothing saved yet, so use the window's own geometry, unless it starts maximized:
+                // Nothing saved yet, so use the window's own geometry, unless it starts maximized
+                // or minimized:
                 let window = window?;
-                (!window.is_maximized() && window.fullscreen().is_none()).then(|| {
+                let normal = !window.is_maximized()
+                    && window.fullscreen().is_none()
+                    && window.is_minimized() != Some(true);
+                normal.then(|| {
                     egui_winit::WindowGeometry::from_window(egui_ctx.zoom_factor(), window)
                 })
             });
@@ -485,8 +489,10 @@ impl EpiIntegration {
         if let Some(storage) = self.frame.storage_mut() {
             profiling::function_scope!();
 
+            // A window that was minimized from the start has no geometry worth saving yet.
             if let Some(window) = window
                 && self.persist_window
+                && (self.normal_geometry.is_some() || window.is_minimized() != Some(true))
             {
                 profiling::scope!("native_window");
                 let window_settings = WindowSettings::from_window(
