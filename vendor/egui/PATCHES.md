@@ -82,6 +82,13 @@ process: `App::save` and `App::on_exit` did not run. Now, for each phase of wini
    join has no time limit, but Windows kills the process after about 5 s, so `FileStorage` writes a
    temporary file (`app.ron.<pid>.tmp`) and renames it over `app.ron`: at worst the previous state
    stays. A temporary file left by a killed process goes at a later start, once it is an hour old.
+   Windows refuses the rename while a program has either file open without `FILE_SHARE_DELETE` (scanner,
+   editor, backup): it is tried 7 times in 0.63 s, and a save that failed anyway is done again by the next
+   `flush` (autosave, `Ending`). There is no fallback to writing in place, which could truncate the file:
+   an `app.ron` held at every attempt keeps its previous state.
+   Known limits on Linux and macOS: the rename makes a new file, so an `app.ron` that was a symbolic link
+   becomes a regular one and the permissions are those of the umask; the folder is not synced (fsync), so
+   a power cut right after may bring the previous state back.
 
 `App::on_exit` is not called: the session may still go on. Nothing is repainted. Every window gets the
 messages, hidden ones too (an app in the tray), and `SessionEndPhases` drops the
@@ -99,8 +106,9 @@ write (a document, a recovery copy):
   (they run in a later frame, which may not come); wait for another thread that may take long or need
   this one; call COM objects of other threads or processes (Windows refuses, the message being sent
   from another process).
-- Don't panic, in it or in `App::save`: it runs inside the window procedure, and an app with
-  `panic = "abort"` in release (Image and Keys) ends right there, with nothing saved.
+- Don't panic, in it or in `App::save`: they run inside the window procedure, and what comes after the
+  panic is not saved. An app with `panic = "abort"` in release (Image and Keys) ends right there; with
+  unwinding, winit holds the panic, answers -1 and raises it again later, without coming back to the save.
 - Don't treat it as a close: keep the recovery copy and the document open. After `Cancelled` the app
   goes on as if nothing had happened.
 - An installer that needs a file in use sends the same messages with `close_app` set.

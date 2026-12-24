@@ -247,8 +247,9 @@ pub trait App {
     ///   and again at `Ending` if it changed: `Ending` may come without a `Query`.
     /// * Don't treat it as closing: the session can still go on, so don't discard a recovery copy,
     ///   delete temporary files or drop the document.
-    /// * Don't panic: this runs inside the system's message, and with `panic = "abort"` the process
-    ///   ends right here, before [`Self::save`]. Handle every error.
+    /// * Don't panic: this runs inside the system's message, before [`Self::save`], which a panic
+    ///   skips. With `panic = "abort"` the process ends right here; with unwinding, `winit` holds the
+    ///   panic, answers the system and raises it again afterwards. Handle every error.
     /// * Don't open a dialog, and don't ask the user anything: nobody will answer it.
     /// * Don't send [`egui::ViewportCommand::CancelClose`]: there is no close to cancel, and
     ///   viewport commands only run in a later frame, which may not come.
