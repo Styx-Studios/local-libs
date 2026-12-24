@@ -1125,20 +1125,12 @@ mod tests {
         action
     }
 
-    /// Cancels a running update from the keyboard: Tab to CANCEL, whose place in the order isn't
-    /// this test's to know, then Esc.
+    /// Cancels a running update from the keyboard: Tab to CANCEL, then Enter.
     fn cancel_by_keyboard(u: &mut Updater, ctx: &egui::Context) {
         frame(u, ctx, true);
-        for tabs in 1..=4 {
-            for _ in 0..tabs {
-                frame_with_key(u, ctx, egui::Key::Tab);
-            }
-            frame_with_key(u, ctx, egui::Key::Escape);
-            if !u.prompt_open() {
-                return;
-            }
-        }
-        panic!("Esc cancelled nothing from any control of the card");
+        frame_with_key(u, ctx, egui::Key::Tab);
+        frame_with_key(u, ctx, egui::Key::Enter);
+        assert!(!u.prompt_open(), "Enter on the strip's button cancelled nothing");
     }
 
     /// The user closes the app's window over an offer: it goes as with LATER, wherever in the frame
