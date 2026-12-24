@@ -25,11 +25,12 @@
 //! A GPU too old for a DirectX 12 driver (Intel's 4th generation on Windows 11) still has an
 //! OpenGL one, so it is drawn on the GPU rather than by WARP on the CPU. An AMD GPU with a DirectX
 //! 12 driver shows up as a DirectX 12 adapter and stays on DirectX 12, away from `atio6axx.dll`.
-//! The risk that stays: a machine with no DirectX 12 GPU (a Radeon older than GCN, whose OpenGL
-//! driver is `atio6axx.dll`; a hypervisor's display adapter) whose OpenGL driver faults while
-//! loading used to open on WARP and now falls before the window; `WGPU_BACKEND=dx12` brings WARP
-//! back. The probe ([`probe_dx12`]) is a short-lived DirectX 12-only instance, dropped before
-//! eframe creates the window's.
+//! A machine with no DirectX 12 GPU may still have an OpenGL driver that faults while loading (a Radeon
+//! older than GCN, whose driver is `atio6axx.dll`; a hypervisor's display adapter). [`Launch`] tries the
+//! driver in a copy of the app first, in an app that lets it (below); without that, and with
+//! [`configure`] alone, such an app falls before the window, and `WGPU_BACKEND=dx12` brings WARP back.
+//! The probe ([`probe_dx12`]) is a short-lived DirectX 12-only instance, dropped before eframe creates
+//! the window's.
 //!
 //! `configure` logs each adapter the probe finds (name, type, driver, limits) and its decision, at
 //! `info`; at `warn` when DirectX 12 lists no adapter at all, not even WARP (an instance that did not
@@ -60,6 +61,31 @@
 //!
 //! The first row is `GL` alone when DirectX 12 has no other adapter, or none that draws on the window
 //! (WARP was already what failed, or nothing was), and in an app with an adapter selector of its own.
+//!
+//! # The OpenGL driver, tried in a copy of the app
+//!
+//! On Windows, an app whose `main` begins with [`answer_opengl_probe`] and gives what it returns to
+//! [`Launch::probe_opengl`] doesn't load an OpenGL driver before a copy of itself did. The copy is the
+//! same program with one argument: it creates an instance with OpenGL alone, lists its adapters and
+//! ends, with no window to see.
+//!
+//! | the copy                                   | OpenGL                                                   |
+//! |--------------------------------------------|----------------------------------------------------------|
+//! | gets to the end                            | stays                                                    |
+//! | ends in any other way (the driver faulted) | is left out of every start                               |
+//! | is still loading after 10 seconds          | is left out, and the copy is ended                       |
+//! | doesn't start                              | stays: nothing is known of the driver                    |
+//!
+//! Without OpenGL, `DX12 | GL` becomes `DX12` (WARP), and `GL` alone becomes `DX12`, but for a 32-bit
+//! build, which has nothing left and tells the person. A second start that would have both has `DX12`
+//! without the GPU that failed, and one that would be `GL` alone isn't made.
+//!
+//! The copy runs once per opening at most, right before the first start that has OpenGL. The computers
+//! that draw with a DirectX 12 GPU pay nothing. The others wait for one more start of the program and one
+//! more load of the driver, 0.1 to 0.3 s on an Intel UHD 630 (the longer one the first time).
+//!
+//! wgpu loads the OpenGL (EGL) and Vulkan drivers into the app on Linux too, and one that faults takes
+//! the app down there as well; nothing is tried first. macOS has only Metal, part of the system.
 //!
 //! An app that has to call eframe itself uses the pieces: [`configure`] on the
 //! `eframe::NativeOptions`, once, before `eframe::run_native`, which returns what it chose

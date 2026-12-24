@@ -70,7 +70,10 @@ rendering still depends on the window manager and requires visible acceptance te
 `graphics::Launch` opens the window, in the place of `eframe::run_native`:
 
 ```rust
+let opengl = craft_platform::graphics::answer_opengl_probe();         // the first line of `main`
+// … the rest of `main`
 craft_platform::graphics::Launch::new(APP.name)                       // the name `run_native` had, unchanged
+    .probe_opengl(opengl)                                            // try the OpenGL driver in a copy first
     .automated(control.is_some())                                     // driven by a program: no message box
     .record_in(config_dir.join("graphics.log"))                       // a PathBuf or an Option of one
     .failure_text(FailureText::default().translated(|s| tr(s).into())) // the message in the app's language
@@ -87,7 +90,8 @@ leave that state behind.
 To move an app that calls `graphics::configure(&mut options)` and `eframe::run_native(name, options,
 creator)`: delete the first, turn the second into `Launch::new(name).run_to_exit_code(options, creator)`,
 make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), drop the `mut` of
-`options`, and add the lines above that the app has a use for. All three are optional.
+`options`, and add the lines above that the app has a use for. All of them are optional: an app that gives no
+`probe_opengl` never starts a copy of itself.
 
 - **Backends.** On Windows, a DirectX 12-only probe decides: DirectX 12 alone with a GPU that has the
   limits of eframe's device; DirectX 12 and OpenGL when only WARP (drawing on the CPU) has them; OpenGL
@@ -100,6 +104,25 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   or else WARP; after OpenGL, DirectX 12; after both, WARP, unless it is what just failed. An app with an adapter selector of its own keeps it,
   and gets OpenGL alone after DirectX 12. The app's creator runs at most once, and a
   `window_builder` hook is kept (`NativeOptions::clone` drops it). Leave `run_and_return` on.
+- **The OpenGL driver, tried in a copy of the app** (Windows, with `probe_opengl`). wgpu loads the
+  driver while it creates the instance, and one that faults there (a Radeon older than GCN, a
+  hypervisor's) ends the process before the window, with nothing said. So the first time a start is
+  about to have OpenGL, the app starts a copy of itself that only loads the driver, lists its adapters
+  and ends. If the copy dies, or is still loading after 10 seconds, OpenGL is left out: WARP draws, or the
+  message says what became of the driver. If the copy can't be started, OpenGL stays, as without this.
+  - *When:* never with a DirectX 12 GPU that opens the window (nearly every computer), when
+    `WGPU_BACKEND` chose, or in an app that brings an instance of its own; at most once per opening. *Cost,*
+    where it runs: one more start of the program and one more load of the driver, 0.1 to 0.3 s on an Intel UHD
+    630 (the longer one the first time).
+  - *The first line of `main`* is `answer_opengl_probe()`, before `craft_update::self_update::finish` (the
+    order between the two changes nothing, each has its own argument), the arguments, the single-instance
+    lock and the move of a settings folder. In the copy it doesn't return. It returns an `OpenGlProbe`,
+    which nothing else makes and without which `Launch` tries nothing: an app that never answers the
+    request can't make it, so the copy is never a second window. What an app does before that line, the copy
+    does too, and an app that reads its arguments first refuses the copy's, which counts as a driver that died.
+  - The request is `--probe-opengl-driver`, alone on the command line. It needs no place in `--help`:
+    whoever gives it gets a process that lists adapters and ends, with nothing read, written or sent.
+    The copy has `CRAFT_OPENGL_PROBE` in its environment, and a process that has it starts no copy.
 - **When nothing opens**, the person is told: what was tried, the errors, and the way out. On stderr
   when it leads somewhere (a terminal, a file, a pipe), so a script gets the text and the exit code and
   never waits for a click; in a message box on Windows when it doesn't: the Explorer, the Start menu, the
@@ -109,7 +132,8 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   `automated`, or it gets the box. The exit code is a failure either way. Any other error is printed to stderr by
   `run_to_exit_code`, and comes back from `run` as eframe gives it. The message names the app by its window title.
 - **The record** is written over at each opening, line by line, so a driver that takes the process down
-  leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, each start, the
+  leaves the step it died in: the DirectX 12 adapters (name, driver), the decision, what became of
+  the copy that tried OpenGL and how long it took, each start, the
   adapter it passes over and its error, and the adapter that draws. Nothing is written without a path, and a failure to write never
   stops the app. An error of the app itself leaves only its kind. Its folder is made if missing, so an
   app that still moves a settings folder from an old name gives no path while the old folder waits.
