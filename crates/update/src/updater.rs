@@ -960,6 +960,11 @@ mod tests {
         off(&u);
         assert_eq!(files(root).len(), 1, "{:?}", files(root));
         assert!(files(root)[0].ends_with("cache/window.lock"), "{:?}", files(root));
+        // The worker of an update that got this far says the same, and not that it couldn't fetch the
+        // release's files (what its first request would answer).
+        let standalone = self_update::Install::Standalone("photocraft".into());
+        let refused = install(&PHOTOCRAFT, &standalone, newer(), "0.1.0", &Stop::default(), &[]);
+        assert_eq!(refused, crate::test_mode::refuse());
         // Not even with a source that has a release to offer.
         let mut u = updater(Ok(Some(newer())));
         u.check_now(&ctx);
