@@ -247,11 +247,20 @@ impl Drop for TempDir {
     }
 }
 
+/// [`passes_in_a_child_process`], with a file to save to. The folder is this process's: the child
+/// ends without unwinding, and could not remove one.
+fn saves_in_a_child_process(name: &str, child: impl FnOnce()) -> String {
+    if std::env::var_os(FILE).is_some() {
+        return passes_in_a_child_process(&[], child);
+    }
+    let dir = TempDir::new(name);
+    passes_in_a_child_process(&[(FILE, dir.0.join("app.ron").as_os_str())], child)
+}
+
 #[cfg(feature = "wgpu_no_default_features")]
 #[test]
 fn the_wgpu_renderer_saves_its_window_and_app_to_disk() {
-    let dir = TempDir::new("wgpu");
-    passes_in_a_child_process(&[(FILE, dir.0.join("app.ron").as_os_str())], || {
+    saves_in_a_child_process("wgpu", || {
         let err = run_child(|event_loop, mut options, creator| {
             // The software adapter that comes with Windows: the same with and without a GPU.
             let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
@@ -282,8 +291,7 @@ fn the_wgpu_renderer_saves_its_window_and_app_to_disk() {
 fn the_glow_renderer_saves_its_window_and_app_to_disk() {
     const NO_OPENGL: &str = "no OpenGL here";
 
-    let dir = TempDir::new("glow");
-    let output = passes_in_a_child_process(&[(FILE, dir.0.join("app.ron").as_os_str())], || {
+    let output = saves_in_a_child_process("glow", || {
         let err = run_child(|event_loop, options, creator| {
             crate::native::glow_integration::GlowWinitApp::new(
                 event_loop, "test", options, None, creator,
