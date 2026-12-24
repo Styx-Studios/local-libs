@@ -77,17 +77,51 @@ pub(crate) mod tests {
     /// process, whose other tests run beside this one, never sees it. The proxy leads nowhere, so a
     /// child that failed to refuse still reaches no network.
     pub(crate) fn run_child(name: &str, value: &Path) {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .env(TEST_DIR_VAR, value)
-            .env("ALL_PROXY", "http://127.0.0.1:1")
-            .env("HTTPS_PROXY", "http://127.0.0.1:1")
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .status()
-            .unwrap();
+        run_child_behind(name, Some(value), "http://127.0.0.1:1");
+    }
+
+    /// [`run_child`] with `proxy` between the child and any network, outside test mode without a `value`.
+    fn run_child_behind(name: &str, value: Option<&Path>, proxy: &str) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", name, "--nocapture"]).env(CHILD, "1").env_remove(TEST_DIR_VAR);
+        if let Some(value) = value {
+            child.env(TEST_DIR_VAR, value);
+        }
+        // Both spellings: where names keep their case, the other one could win.
+        for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
+            child.env(name.to_ascii_lowercase(), proxy).env(name, proxy);
+        }
+        let status = child.env_remove("NO_PROXY").env_remove("no_proxy").status().unwrap();
         assert!(status.success(), "{name}");
+    }
+
+    /// The quick look at the newest tag has no error to tell a refusal by, so the connections are
+    /// counted: a proxy on this machine, which hangs up on each, gets one outside test mode (the
+    /// count works) and none in it.
+    #[test]
+    fn in_test_mode_the_newest_tag_is_not_asked_for() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if std::env::var_os(CHILD).is_some() {
+            let cache = tempfile::tempdir().unwrap();
+            let source = crate::source::GitHubSource::new(Http::new(crate::TEST_AGENT).unwrap(), cache.path().join("releases.json"));
+            assert_eq!(crate::source::ReleaseSource::newest_tag(&source, LOCALWRITER.repo), None);
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let connections = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for _ in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let name = "test_mode::tests::in_test_mode_the_newest_tag_is_not_asked_for";
+        let temp = tempfile::tempdir().unwrap();
+        run_child_behind(name, Some(temp.path()), &proxy);
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "test mode asked GitHub");
+        run_child_behind(name, None, &proxy);
+        assert!(connections.load(Ordering::SeqCst) > 0, "the proxy counts nothing");
     }
 
     /// Set in the process [`run_child`] starts.
