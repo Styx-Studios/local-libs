@@ -30,8 +30,9 @@ if the user had asked, so its own "save before closing?" still runs; `Action::Op
 - An app with a draft that the close the updater asks for would lose (an open form, say) counts it as
   unsaved work in `show_if`: with `show`, `Action::Close` comes in the frame after the download ends.
 - Only questions and results are cards. An update that downloads and installs, or that waits for the
-  app to close, is the strip in the corner (see "The strip"): the app stays usable, and a window in
-  its middle is never covered. If the installation fails, the card comes back with the reason.
+  app to close, is the strip in the corner (see "The strip"): the app stays usable, and the
+  strip never covers a window in its middle. If the installation fails, the card comes back with the
+  reason: a modal, which does cover a dialog the app has open until the user answers it.
 
 ## Restart arguments
 

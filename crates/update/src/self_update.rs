@@ -1930,7 +1930,8 @@ mod tests {
     }
 
     /// The whole way of the arguments but the start itself: an update downloads (from this machine)
-    /// and hands the helper, on its command line, the arguments it was given.
+    /// and hands the helper, on its command line, the arguments it was given and the step of a portable
+    /// copy (the MSI's is in the test below).
     #[cfg(windows)]
     #[test]
     fn an_update_gives_the_helper_the_apps_arguments() {
@@ -1952,7 +1953,10 @@ mod tests {
             assert_eq!(done, Ok(()), "{install:?}");
             let started = started.into_inner();
             assert_eq!(started.len(), 1, "{install:?}");
-            assert_eq!(parse_helper_args(&started[0]).expect("the helper's arguments").restart_args, args, "{install:?}");
+            let read = parse_helper_args(&started[0]).expect("the helper's arguments");
+            assert_eq!(read.restart_args, args, "{install:?}");
+            let zip = dunce::canonicalize(crate::install::download_path(&paths, &release.assets[0])).unwrap();
+            assert_eq!(read.step, Finish::Portable { zip, tmp: paths.cache.join(PORTABLE_STAGING) }, "{install:?}");
         }
     }
 

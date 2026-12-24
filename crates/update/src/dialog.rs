@@ -212,7 +212,7 @@ impl StartupPrompt {
             (format!("An update is waiting for {} to close.", self.app.name), "CALL OFF", "Call off the update")
         };
         let message = self.status_message.clone().unwrap_or(state);
-        // Not modal, no backdrop, as wide as its text (at most 340), at the right and above the
+        // Not modal, no backdrop, as wide as its text (at most about 352), at the right and above the
         // app's bottom bar (status bar, tabs): the app's dialogs sit in the middle, its controls
         // along the edges. A window in the middle stays clear of it even when it is the lower one.
         egui::Area::new(egui::Id::unique("craft_update.waiting_strip"))
@@ -1451,6 +1451,54 @@ mod tests {
             let mut answers = Vec::new();
             assert!(save_is_clickable(false, window_first, &mut |ctx| answers.push(prompt.show(ctx))), "window drawn first: {window_first}");
             assert!(answers.iter().all(|a| *a == StartupPromptResponse::Pending), "{answers:?}");
+        }
+    }
+
+    /// Where the two do overlap, a window the app opens later is the upper one: over the strip's corner
+    /// it takes the click, and the CANCEL under it does not.
+    #[test]
+    fn a_window_the_app_opens_over_the_strip_takes_the_click() {
+        for window_first in [true, false] {
+            let ctx = dark_context();
+            let mut prompt = prompt_for(true);
+            prompt.is_installing = true;
+            let mut run = |events: Vec<Event>, window: bool| {
+                let mut replace = None;
+                let mut show_window = |ctx: &Context| {
+                    let shown = egui::Window::new("Replace")
+                        .anchor(Align2::RIGHT_BOTTOM, Vec2::ZERO)
+                        .title_bar(false)
+                        .resizable(false)
+                        .show(ctx, |ui| ui.add_sized([390.0, 150.0], egui::Button::new("Replace all")));
+                    replace = shown.and_then(|w| w.inner);
+                };
+                let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
+                    if window && window_first {
+                        show_window(ui.ctx());
+                    }
+                    assert_eq!(prompt.show(ui.ctx()), StartupPromptResponse::Pending, "the strip took the click; window drawn first: {window_first}");
+                    if window && !window_first {
+                        show_window(ui.ctx());
+                    }
+                });
+                output.textures_delta.clear();
+                (replace, output)
+            };
+            run(Vec::new(), false);
+            let (_, output) = run(Vec::new(), false);
+            let cancel = text_pos(&output, "CANCEL").expect("the strip's button") + egui::vec2(3.0, 3.0);
+            let strip = rect_fills(&output).into_iter().map(|(r, _)| r).max_by(|a, b| a.area().total_cmp(&b.area())).expect("the strip");
+            // An anchored window takes its place once its size is known.
+            run(Vec::new(), true);
+            run(Vec::new(), true);
+            let (replace, _) = run(Vec::new(), true);
+            let over = replace.expect("the app's window").rect;
+            assert!(over.contains_rect(strip) && strip.contains(cancel), "{over:?} doesn't cover {strip:?}");
+            let click = |pressed| Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let clicked = [vec![Event::PointerMoved(cancel)], vec![click(true)], vec![click(false)]]
+                .into_iter()
+                .any(|events| run(events, true).0.is_some_and(|replace| replace.clicked()));
+            assert!(clicked, "window drawn first: {window_first}");
         }
     }
 
