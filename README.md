@@ -92,7 +92,8 @@ README and licenses, which a push carries along (the guard does not compare them
 
 ## Change flow
 
-1. Edit **here** and run `sync.ps1 -Mode push -Dirs <app worktrees>`. Push modes of `sync.ps1` and `vendor.ps1` (and the pull of
+1. Edit **here**, run `bash scripts/check-format.sh` (every `.rs` of `crates/` against this `rustfmt.toml`; the CI fails on it) and
+   `sync.ps1 -Mode push -Dirs <app worktrees>`. Push modes of `sync.ps1` and `vendor.ps1` (and the pull of
    `vendor.ps1`) refuse a checkout that is behind `origin/main`, so a machine that has not pulled cannot
    spread old code; `-Offline` skips the check.
 2. Commit this repository (`crates/` + `HASHES.<crate>` together) and push.
