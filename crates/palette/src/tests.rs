@@ -69,23 +69,53 @@ fn loose_punctuation_in_the_query_is_ignored() {
     assert!(filter("s-alvar", &commands).is_empty(), "each side of the hyphen is a word of its own");
 }
 
-/// With nothing but punctuation there is no word to look for: the whole list, in the app's order, as when empty.
+/// The sign is part of what was typed: of two commands with the same words, the one that has it comes first, and
+/// Enter does not run the opposite one.
 #[test]
-fn a_query_of_punctuation_alone_counts_as_empty() {
-    let mut commands = commands();
-    commands.push(Command::new("more", "… mais", "Exibir"));
-    for query in ["", "  ", ":", "…", " - / ", "()"] {
-        assert_eq!(filter(query, &commands), vec![0, 1, 2, 3, 4, 5], "{query:?}");
+fn the_sign_typed_picks_between_opposite_commands() {
+    let (minus, plus) = ("Subtitle delay -0.5 s", "Subtitle delay +0.5 s");
+    for labels in [[minus, plus], [plus, minus]] {
+        let commands: Vec<Command> = labels.iter().map(|label| Command::new(*label, *label, "Subtitles")).collect();
+        for (query, wanted) in [("delay +0.5", plus), ("DELAY -0.5", minus), ("+0.5", plus), (" -0.5 s ", minus)] {
+            let found: Vec<&str> = filter(query, &commands).into_iter().map(|index| labels[index]).collect();
+            assert_eq!(found, vec![wanted, if wanted == plus { minus } else { plus }], "{query:?} in {labels:?}");
+        }
     }
 }
 
-/// The label that starts as typed, punctuation included, comes before the ones that only have the words.
+/// With nothing but punctuation or an emoji there is no word to look for: only the names that have it, or nothing.
 #[test]
-fn a_label_that_starts_with_the_query_and_its_punctuation_comes_first() {
-    let labels = ["Escurecer: outro tema", "Temas escondidos", "Tema: Escuro", "Reabrir (abrir)", "(Re)abrir"];
+fn a_query_of_punctuation_alone_finds_only_the_names_that_have_it() {
+    let mut commands = commands();
+    commands.push(Command::new("more", "… mais", "Exibir"));
+    commands.push(Command::new("bracket", "Inserir [ ]", "Editar"));
+    // The one that starts with it first, then the app's order.
+    assert_eq!(filter("…", &commands), vec![5, 0, 2]);
+    assert_eq!(filter(" [ ", &commands), vec![6]);
+    for query in [":", "🙂", "- /", "()"] {
+        assert!(filter(query, &commands).is_empty(), "{query:?}");
+    }
+    commands.pop();
+    assert!(filter("[", &commands).is_empty());
+    // The group is no name: its punctuation does not list everything in it.
+    assert!(filter("[", &[Command::new("a", "Abrir", "Lista [1]")]).is_empty());
+}
+
+#[test]
+fn a_query_of_spaces_alone_counts_as_empty() {
+    for query in ["", " ", "   ", "\t"] {
+        assert_eq!(filter(query, &commands()), vec![0, 1, 2, 3, 4], "{query:?}");
+    }
+}
+
+/// With punctuation: the label that starts as typed, then the ones that have it further in, then the ones that only
+/// have the words, in the app's order.
+#[test]
+fn a_query_with_punctuation_ranks_by_the_text_as_typed() {
+    let labels = ["Escurecer: outro tema", "Temas escondidos", "Outro tema: escuro", "Tema: Escuro", "Reabrir (abrir)", "(Re)abrir"];
     let commands: Vec<Command> = labels.iter().map(|label| Command::new(*label, *label, "Exibir")).collect();
-    assert_eq!(filter("tema: esc", &commands), vec![2, 1, 0]);
-    assert_eq!(filter("(re)ab", &commands), vec![4, 3]);
+    assert_eq!(filter("tema: esc", &commands), vec![3, 2, 0, 1]);
+    assert_eq!(filter("(re)ab", &commands), vec![5, 4]);
 }
 
 /// A query without punctuation is ranked by its first word alone, then by the app's order.
@@ -144,6 +174,19 @@ fn typing_the_name_as_shown_and_enter_run_it() {
     harness.key_press(egui::Key::Enter);
     harness.run_steps(2);
     assert_eq!(harness.state().ran, vec!["dark".to_string()]);
+}
+
+/// No command has the bracket: the list is empty, and Enter runs nothing.
+#[test]
+fn enter_on_punctuation_nothing_has_runs_nothing() {
+    let mut harness = harness();
+    harness.run_steps(2);
+    harness.get_by_role(egui::accesskit::Role::TextInput).type_text("[");
+    harness.run_steps(2);
+    let _ = harness.get_by_label("Nada encontrado");
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(harness.state().ran.is_empty());
 }
 
 /// The arrows move the selection; a disabled command does not run; Escape closes without running anything.
