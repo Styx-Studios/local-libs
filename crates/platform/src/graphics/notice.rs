@@ -19,7 +19,8 @@ pub struct FailureText {
     /// In the place of `summary` when `WGPU_BACKEND` is what chose the graphics that failed: the
     /// others were not tried.
     pub summary_chosen: String,
-    /// Before the list of what was tried, each with its error (in English, wgpu's own words).
+    /// Before the list of what was tried, each with its error, in English: wgpu's own
+    /// words, or this crate's when what failed is the OpenGL driver tried in a copy of the app.
     pub tried: String,
     /// The way out that usually works on Windows: a new video driver.
     pub driver: String,

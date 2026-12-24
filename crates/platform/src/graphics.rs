@@ -67,14 +67,19 @@
 //! On Windows, an app whose `main` begins with [`answer_opengl_probe`] and gives what it returns to
 //! [`Launch::probe_opengl`] doesn't load an OpenGL driver before a copy of itself did. The copy is the
 //! same program with one argument: it creates an instance with OpenGL alone, lists its adapters and
-//! ends, with no window to see.
+//! answers with one line on its stdout, a pipe, with no window to see. The app ends it on reading the
+//! answer, so neither the time nor the way it ends count from there on: taking OpenGL down may fault
+//! with a driver that works.
 //!
-//! | the copy                                   | OpenGL                                                   |
-//! |--------------------------------------------|----------------------------------------------------------|
-//! | gets to the end                            | stays                                                    |
-//! | ends in any other way (the driver faulted) | is left out of every start                               |
-//! | is still loading after 10 seconds          | is left out, and the copy is ended                       |
-//! | doesn't start                              | stays: nothing is known of the driver                    |
+//! | the copy                                       | OpenGL                                |
+//! |------------------------------------------------|---------------------------------------|
+//! | answers, whatever becomes of it next           | stays                                 |
+//! | ends before answering (a driver that faulted)  | is left out of every start            |
+//! | has not answered after 10 seconds              | is left out, and the copy is ended    |
+//! | doesn't start                                  | stays: nothing is known of the driver |
+//!
+//! What `main` does before that line, the copy does too: [`main_answers_first`] is for the app's test that
+//! there is nothing.
 //!
 //! Without OpenGL, `DX12 | GL` becomes `DX12` (WARP), and `GL` alone becomes `DX12`, but for a 32-bit
 //! build, which has nothing left and tells the person. A second start that would have both has `DX12`
@@ -95,6 +100,9 @@ mod env;
 mod launch;
 #[cfg(test)]
 mod launch_tests;
+mod main_source;
+#[cfg(test)]
+mod main_source_tests;
 mod notice;
 #[cfg(test)]
 mod notice_tests;
@@ -122,6 +130,7 @@ use eframe::{
     wgpu::{Backends, DeviceType, Dx12Compiler, Instance},
 };
 pub use launch::Launch;
+pub use main_source::main_answers_first;
 pub use notice::FailureText;
 pub use opengl::{OpenGlProbe, answer_opengl_probe};
 pub use probe::probe_dx12;

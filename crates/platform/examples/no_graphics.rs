@@ -10,6 +10,7 @@
 //! Expected: exit code 1, no window, and the message in a box (opened from the Explorer, with the
 //! path in a shortcut), in the file or pipe stderr goes to, or on a lost stderr with `--automated`. The
 //! record also has the answer about the OpenGL driver, tried in a copy of this program, and its time.
+//! The copy by itself prints its answer: `no_graphics.exe --probe-opengl-driver | more`.
 
 #![windows_subsystem = "windows"]
 

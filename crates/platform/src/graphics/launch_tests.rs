@@ -275,7 +275,7 @@ fn the_adapter_that_failed_is_not_picked_again() {
 #[cfg(windows)]
 #[test]
 fn an_opengl_that_does_not_load_leaves_warp_for_the_second_start() {
-    let dead = Build { enabled: WINDOWS_BUILD, try_opengl: Some(Box::new(|| opengl::Answer::Died(None))) };
+    let dead = Build { enabled: WINDOWS_BUILD, try_opengl: Some(Box::new(|| opengl::Answer::Ended(None))) };
     let picks = picked_in(&no_record(), dead, &[GPU, WARP], |_| {});
     assert_eq!(picks.last(), Some(&(Backends::DX12, Ok(DeviceType::Cpu))), "{picks:?}");
 }

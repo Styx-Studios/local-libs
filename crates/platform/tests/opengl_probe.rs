@@ -9,9 +9,10 @@ fn main() -> std::process::ExitCode {
     windows::main()
 }
 
-/// The probe is Windows only.
 #[cfg(not(windows))]
-fn main() {}
+fn main() {
+    println!("NOT TESTED: the OpenGL driver is only tried in a copy of the app on Windows");
+}
 
 #[cfg(windows)]
 mod windows {
@@ -61,7 +62,7 @@ mod windows {
     fn tests() -> ExitCode {
         for (name, faults, expected) in [
             ("the driver of this computer loads", false, "it loads"),
-            ("a copy that faults takes OpenGL with it", true, "it ended the copy (exit code 0xc0000005); OpenGL is left out"),
+            ("a copy that faults takes OpenGL with it", true, "the copy ended before answering (exit code 0xc0000005); OpenGL is left out"),
         ] {
             let folder = std::env::temp_dir().join(format!("craft-platform-opengl-probe-{}-{faults}", std::process::id()));
             fs::create_dir_all(&folder).expect("a folder for the test");
@@ -83,7 +84,11 @@ mod windows {
             assert_eq!(past, 1, "the copy went past the probe");
             let opengl_started = record.lines().any(|line| line.starts_with("Start ") && line.ends_with("OpenGL"));
             assert_eq!(opengl_started, !faults, "{record}");
-            assert_eq!(stderr.contains("- OpenGL: the video driver ended the process that loaded it (exit code 0xc0000005)"), faults, "{stderr}");
+            assert_eq!(
+                stderr.contains("- OpenGL: the process that tried the OpenGL driver ended before answering (exit code 0xc0000005)"),
+                faults,
+                "{stderr}"
+            );
         }
         println!("ok: 2 apps");
         ExitCode::SUCCESS

@@ -108,8 +108,10 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   driver while it creates the instance, and one that faults there (a Radeon older than GCN, a
   hypervisor's) ends the process before the window, with nothing said. So the first time a start is
   about to have OpenGL, the app starts a copy of itself that only loads the driver, lists its adapters
-  and ends. If the copy dies, or is still loading after 10 seconds, OpenGL is left out: WARP draws, or the
-  message says what became of the driver. If the copy can't be started, OpenGL stays, as without this.
+  and says so in one line on its stdout, a pipe. If the copy ends without that line, or has not written it
+  after 10 seconds, OpenGL is left out: WARP draws, or the message says what became of the copy. If the copy
+  can't be started, OpenGL stays, as without this. The app ends the copy as soon as it answers, and how it
+  ends then means nothing: taking OpenGL down may fault with a driver that works (Intel's, now and then).
   - *When:* never with a DirectX 12 GPU that opens the window (nearly every computer), when
     `WGPU_BACKEND` chose, or in an app that brings an instance of its own; at most once per opening. *Cost,*
     where it runs: one more start of the program and one more load of the driver, 0.1 to 0.3 s on an Intel UHD
@@ -119,9 +121,19 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
     lock and the move of a settings folder. In the copy it doesn't return. It returns an `OpenGlProbe`,
     which nothing else makes and without which `Launch` tries nothing: an app that never answers the
     request can't make it, so the copy is never a second window. What an app does before that line, the copy
-    does too, and an app that reads its arguments first refuses the copy's, which counts as a driver that died.
+    does too, with whatever effect it has: an app that reads its arguments first may refuse the copy's (no
+    answer, so no OpenGL) or take it for a file to open. So each app
+    keeps a test of its own, beside its `main`:
+
+    ```rust
+    #[test]
+    fn main_answers_the_opengl_probe_first() {
+        assert_eq!(craft_platform::graphics::main_answers_first(include_str!("main.rs")), Ok(()));
+    }
+    ```
   - The request is `--probe-opengl-driver`, alone on the command line. It needs no place in `--help`:
-    whoever gives it gets a process that lists adapters and ends, with nothing read, written or sent.
+    whoever gives it gets a process that lists adapters, prints one line and ends, with no file read or
+    written and nothing sent.
     The copy has `CRAFT_OPENGL_PROBE` in its environment, and a process that has it starts no copy.
 - **When nothing opens**, the person is told: what was tried, the errors, and the way out. On stderr
   when it leads somewhere (a terminal, a file, a pipe), so a script gets the text and the exit code and
