@@ -42,8 +42,9 @@ usual, so create the folder first.
   entry either.
 - **Moved** to `<folder>/<the app's folder name>`: the waiting update, the downloads, the helper's log
   and the window lock, a portable copy's included. A test window and a real one don't see each other.
-- **Visible:** the check at start and Check for Updates both leave `Status::Failed` with a sentence that
-  names the variable, in the place where the app shows that status.
+- **Said when asked:** Check for Updates answers `Status::Failed` with a sentence that names the
+  variable. The start is quiet (`Status::Idle`, and a warning in the log): some apps open a window for
+  a failed check, which would cover the test.
 
 It works in a release build, unlike `CRAFT_UPDATE_DEV` and the pretend versions, because the window
 test runs the published program. It can only turn updates off: it takes no address, version or file,
