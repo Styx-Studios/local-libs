@@ -725,35 +725,10 @@ fn update_with(
                 result?;
                 relaunch_flatpak_after_exit(app, paths, restart_args, start)
             }
+            // One arm for the three: what differs between them is only the step.
             #[cfg(windows)]
-            Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?, &sha256, restart_args, start),
-            #[cfg(windows)]
-            Install::Portable(exe) => {
-                exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
-                windows_helper(
-                    app,
-                    paths,
-                    pid,
-                    exe,
-                    &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
-                    &sha256,
-                    restart_args,
-                    start,
-                )
-            }
-            #[cfg(windows)]
-            Install::Standalone(exe) => {
-                exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
-                windows_helper(
-                    app,
-                    paths,
-                    pid,
-                    exe,
-                    &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
-                    &sha256,
-                    restart_args,
-                    start,
-                )
+            Install::Msi(exe) | Install::Portable(exe) | Install::Standalone(exe) => {
+                windows_helper(app, paths, pid, exe, &windows_finish(app, install, paths, &file)?, &sha256, restart_args, start)
             }
             #[cfg(unix)]
             Install::Standalone(exe) => {
@@ -1144,6 +1119,19 @@ fn parse_helper_args(args: &[OsString]) -> Option<HelperArgs> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn msi_finish(file: &Path) -> Result<Finish, String> {
     install::msi_path(file).map(Finish::Msi)
+}
+
+/// What the helper does with the download `file` to update `install`.
+#[cfg(windows)]
+fn windows_finish(app: &App, install: &Install, paths: &Paths, file: &Path) -> Result<Finish, String> {
+    match install {
+        Install::Msi(_) => msi_finish(file),
+        Install::Portable(exe) | Install::Standalone(exe) => {
+            exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
+            Ok(Finish::Portable { zip: resolved_download(file)?, tmp: paths.cache.join(PORTABLE_STAGING) })
+        }
+        _ => Err(format!("this copy of {} can't update itself; download the new version instead", app.name)),
+    }
 }
 
 /// The download's path with every link and junction resolved: the helper refuses a download it
@@ -1966,6 +1954,32 @@ mod tests {
             assert_eq!(started.len(), 1, "{install:?}");
             assert_eq!(parse_helper_args(&started[0]).expect("the helper's arguments").restart_args, args, "{install:?}");
         }
+    }
+
+    /// The same for an MSI copy, whose step is the MSI: from the step on, since what comes before asks
+    /// Windows for the installed product. No installer runs; the helper isn't even started.
+    #[cfg(windows)]
+    #[test]
+    fn an_msi_update_gives_the_helper_the_apps_arguments() {
+        let app = &crate::suite::LOCALWRITER;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("data"));
+        let exe = dir.path().join("localwriter.exe");
+        let msi = dir.path().join("localwriter-9.0.0-windows-x64.msi");
+        std::fs::write(&msi, "not an installer").unwrap();
+        let step = windows_finish(app, &Install::Msi(exe.clone()), &paths, &msi).unwrap();
+        assert_eq!(step, Finish::Msi(dunce::canonicalize(&msi).unwrap()));
+        let started = std::cell::RefCell::new(Vec::new());
+        let start = |cmd: std::process::Command| {
+            started.borrow_mut().push(cmd.get_args().map(OsString::from).collect::<Vec<_>>());
+            Ok(())
+        };
+        let args = awkward_args();
+        assert_eq!(windows_helper(app, &paths, 4242, &exe, &step, SHA, &args, &start), Ok(()));
+        let started = started.into_inner();
+        assert_eq!(started.len(), 1);
+        let read = parse_helper_args(&started[0]).expect("the helper's arguments");
+        assert_eq!(read, HelperArgs { pid: 4242, exe, step, sha256: SHA.into(), restart_args: args });
     }
 
     /// Too many arguments: the error comes before a byte is asked for, and nothing is started.
