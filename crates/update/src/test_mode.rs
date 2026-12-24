@@ -73,6 +73,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// Any way of writing an absolute path of a folder that's there will do, and is kept as written:
+    /// all it decides is where a run that updates nothing keeps its files.
+    #[test]
+    fn a_folder_counts_however_its_path_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("a")).unwrap();
+        // Through `..`, to the folder itself; and to one that isn't there.
+        let dotted = temp.path().join("a").join("..");
+        assert_eq!(dir_from(dotted.clone().into()), Some(dotted));
+        assert_eq!(dir_from(temp.path().join("a").join("..").join("b").into()), None);
+        #[cfg(windows)]
+        {
+            // `\\?\C:\...`, the UNC form that needs no server. One on a share (`\\server\share\...`) is
+            // absolute as well, so it counts when the server answers; not tried here.
+            let verbatim = temp.path().canonicalize().unwrap();
+            assert!(verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"), "{verbatim:?}");
+            assert_eq!(dir_from(verbatim.clone().into()), Some(verbatim));
+            assert!(Path::new(r"\\server\share\folder").is_absolute());
+            // Relative to the current drive, or to a drive's current folder.
+            assert_eq!(dir_from(r"\Windows".into()), None);
+            assert_eq!(dir_from("C:".into()), None);
+        }
+    }
+
     /// Runs the test `name` again in a process of its own with the variable set to `value`: this
     /// process, whose other tests run beside this one, never sees it. The proxy leads nowhere, so a
     /// child that failed to refuse still reaches no network.
