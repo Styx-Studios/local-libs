@@ -29,6 +29,8 @@ pub struct StartupPrompt {
     pub is_self_updating: bool,
     pub open: bool,
     pub status_message: Option<String>,
+    /// An update is downloading or installing: the prompt is the same small strip as while it
+    /// [waits](Self::waiting), and its one action cancels the update.
     pub is_installing: bool,
     /// This copy can't be updated in place (its installation can't be told apart from another
     /// one), so the prompt offers the manual download alone instead of promising a restart that
@@ -61,24 +63,24 @@ impl StartupPrompt {
         }
     }
 
-    /// Renders the card on the given egui context. The offer is a modal, and steps aside
+    /// Renders the prompt on the given egui context. The offer is a modal card, and steps aside
     /// ([`StartupPromptResponse::Later`]) when the user closes the app's window: what the app asks
-    /// then must not be born under it. While an update installs nothing is asked, so the card is
-    /// not modal and the app stays usable.
+    /// then must not be born under it. While an update installs or waits nothing is asked, so the
+    /// prompt is a strip in the corner and the app stays usable.
     pub fn show(&mut self, ctx: &egui::Context) -> StartupPromptResponse {
         if !self.open {
             return StartupPromptResponse::Later;
         }
 
-        if self.waiting {
-            let response = self.show_waiting(ctx);
+        if self.waiting || self.is_installing {
+            let response = self.show_strip(ctx);
             if response == StartupPromptResponse::Later {
                 self.open = false;
             }
             return response;
         }
 
-        if !self.is_installing && window_closing(ctx) {
+        if window_closing(ctx) {
             self.open = false;
             return StartupPromptResponse::Later;
         }
@@ -113,20 +115,13 @@ impl StartupPrompt {
                 ui.add_space(4.0);
             }
 
-            if self.is_installing {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Downloading and installing update…").size(12.0).color(text_primary));
-                });
+            let desc = if self.restart_only {
+                format!("{0} {1} is already installed on this system. Restart {0} to use it.", self.app.name, self.release.version_label())
             } else {
-                let desc = if self.restart_only {
-                    format!("{0} {1} is already installed on this system. Restart {0} to use it.", self.app.name, self.release.version_label())
-                } else {
-                    format!("{} {} is available with the latest features and bug fixes.", self.app.name, self.release.version_label())
-                };
-                // Wraps explicitly: an Area does not, and the long line would widen the card past a narrow window.
-                ui.add(egui::Label::new(RichText::new(desc).size(12.5).color(text_muted)).wrap());
-            }
+                format!("{} {} is available with the latest features and bug fixes.", self.app.name, self.release.version_label())
+            };
+            // Wraps explicitly: an Area does not, and the long line would widen the card past a narrow window.
+            ui.add(egui::Label::new(RichText::new(desc).size(12.5).color(text_muted)).wrap());
 
             ui.add_space(10.0);
             let (hairline_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
@@ -152,69 +147,49 @@ impl StartupPrompt {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.is_installing {
-                        // Cancels the update, like the X: hiding the card while the
-                        // update went on would close the app later, unasked.
-                        let cancel_btn = egui::Button::new(RichText::new("CANCEL").size(10.5).monospace().color(text_muted))
+                    // An ambiguous copy (or one that can't update itself here) is
+                    // only ever offered the manual download: the reason is the
+                    // alert above, and a restart that cannot happen must not be
+                    // promised beside it.
+                    if self.is_self_updating && !self.download_only {
+                        // The same answer either way: the update itself skips the
+                        // download when the system holds the release already.
+                        let label = if self.restart_only {
+                            format!("RESTART TO USE {}", self.release.version_label().to_uppercase())
+                        } else {
+                            "UPDATE AND RESTART".to_string()
+                        };
+                        let update_btn = egui::Button::new(RichText::new(label).size(10.5).strong().monospace().color(on_fill))
+                            .fill(fill)
                             .corner_radius(egui::CornerRadius::ZERO)
-                            .min_size(Vec2::new(72.0, 26.0));
-                        let cancel = ui.add(cancel_btn);
-                        if cancel.clicked() || escape_on(&cancel) {
-                            response = StartupPromptResponse::Later;
+                            .min_size(Vec2::new(140.0, 26.0));
+                        if ui.add(update_btn).clicked() {
+                            response = StartupPromptResponse::UpdateAndRestart;
                         }
                     } else {
-                        // An ambiguous copy (or one that can't update itself here) is
-                        // only ever offered the manual download: the reason is the
-                        // alert above, and a restart that cannot happen must not be
-                        // promised beside it.
-                        if self.is_self_updating && !self.download_only {
-                            // The same answer either way: the update itself skips the
-                            // download when the system holds the release already.
-                            let label = if self.restart_only {
-                                format!("RESTART TO USE {}", self.release.version_label().to_uppercase())
-                            } else {
-                                "UPDATE AND RESTART".to_string()
-                            };
-                            let update_btn = egui::Button::new(RichText::new(label).size(10.5).strong().monospace().color(on_fill))
-                                .fill(fill)
-                                .corner_radius(egui::CornerRadius::ZERO)
-                                .min_size(Vec2::new(140.0, 26.0));
-                            if ui.add(update_btn).clicked() {
-                                response = StartupPromptResponse::UpdateAndRestart;
-                            }
-                        } else {
-                            let dl_btn = egui::Button::new(RichText::new("DOWNLOAD").size(10.5).strong().monospace().color(on_fill))
-                                .fill(fill)
-                                .corner_radius(egui::CornerRadius::ZERO)
-                                .min_size(Vec2::new(90.0, 26.0));
-                            if ui.add(dl_btn).clicked() {
-                                response = StartupPromptResponse::Download;
-                            }
-                        }
-
-                        let later_btn = egui::Button::new(RichText::new("LATER").size(10.5).monospace().color(text_primary))
+                        let dl_btn = egui::Button::new(RichText::new("DOWNLOAD").size(10.5).strong().monospace().color(on_fill))
+                            .fill(fill)
                             .corner_radius(egui::CornerRadius::ZERO)
-                            .min_size(Vec2::new(65.0, 26.0));
-                        if ui.add(later_btn).clicked() {
-                            response = StartupPromptResponse::Later;
+                            .min_size(Vec2::new(90.0, 26.0));
+                        if ui.add(dl_btn).clicked() {
+                            response = StartupPromptResponse::Download;
                         }
+                    }
+
+                    let later_btn = egui::Button::new(RichText::new("LATER").size(10.5).monospace().color(text_primary))
+                        .corner_radius(egui::CornerRadius::ZERO)
+                        .min_size(Vec2::new(65.0, 26.0));
+                    if ui.add(later_btn).clicked() {
+                        response = StartupPromptResponse::Later;
                     }
                 });
             });
         };
 
-        let id = egui::Id::unique("craft_update.startup_prompt");
-        if self.is_installing {
-            // In the layer of the app's own windows, where one opened later goes above the card.
-            egui::Area::new(id).anchor(Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Middle).show(ctx, |ui| {
-                card_frame(&pal).show(ui, content);
-            });
-        } else {
-            // A click outside the card is no answer: the backdrop's response is left alone.
-            let card = modal_card(id, &pal).show(ctx, content);
-            if card.is_top_modal && take_escape(ctx) {
-                response = StartupPromptResponse::Later;
-            }
+        // A click outside the card is no answer: the backdrop's response is left alone.
+        let card = modal_card(egui::Id::unique("craft_update.startup_prompt"), &pal).show(ctx, content);
+        if card.is_top_modal && take_escape(ctx) {
+            response = StartupPromptResponse::Later;
         }
 
         if response == StartupPromptResponse::Later {
@@ -226,14 +201,20 @@ impl StartupPrompt {
 }
 
 impl StartupPrompt {
-    /// The waiting strip (see [`Self::waiting`]).
-    fn show_waiting(&mut self, ctx: &egui::Context) -> StartupPromptResponse {
+    /// The strip of an update under way: installing, or waiting for the app to close.
+    fn show_strip(&mut self, ctx: &egui::Context) -> StartupPromptResponse {
         let mut response = StartupPromptResponse::Pending;
         let pal = Palette::new(ctx, self.app);
-        let message = self.status_message.clone().unwrap_or_else(|| format!("An update is waiting for {} to close.", self.app.name));
+        let working = self.is_installing && !self.waiting;
+        let (state, action, close_label) = if working {
+            ("Downloading and installing update…".to_string(), "CANCEL", "Cancel the update")
+        } else {
+            (format!("An update is waiting for {} to close.", self.app.name), "CALL OFF", "Call off the update")
+        };
+        let message = self.status_message.clone().unwrap_or(state);
         // Not modal, no backdrop, as wide as its text (at most 340), at the right and above the
         // app's bottom bar (status bar, tabs): the app's dialogs sit in the middle, its controls
-        // along the edges.
+        // along the edges. A window in the middle stays clear of it even when it is the lower one.
         egui::Area::new(egui::Id::unique("craft_update.waiting_strip"))
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -STRIP_LIFT))
             .order(egui::Order::Middle)
@@ -246,13 +227,17 @@ impl StartupPrompt {
                     .show(ui, |ui| {
                         style_card(ui, &pal);
                         ui.horizontal(|ui| {
-                            let text_width = (ctx.content_rect().width() - 24.0 - 150.0).clamp(80.0, STRIP_TEXT);
+                            if working {
+                                ui.add(egui::Spinner::new().size(STRIP_SPINNER));
+                            }
+                            let spinner = if working { STRIP_SPINNER + ui.spacing().item_spacing.x } else { 0.0 };
+                            let text_width = (ctx.content_rect().width() - 24.0 - 150.0 - spinner).clamp(80.0, STRIP_TEXT);
                             ui.scope(|ui| {
                                 ui.set_max_width(text_width);
                                 ui.add(egui::Label::new(RichText::new(&message).size(11.5).color(pal.text_primary)).wrap());
                             });
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let call_off = egui::Button::new(RichText::new("CALL OFF").size(10.5).monospace().color(pal.text_primary))
+                                let call_off = egui::Button::new(RichText::new(action).size(10.5).monospace().color(pal.text_primary))
                                     .corner_radius(egui::CornerRadius::ZERO)
                                     .min_size(Vec2::new(80.0, 24.0));
                                 let call_off = ui.add(call_off);
@@ -262,7 +247,7 @@ impl StartupPrompt {
                                     response = StartupPromptResponse::Later;
                                 }
                                 let (rect, close) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
-                                close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Call off the update"));
+                                close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_label));
                                 let color = if close.hovered() { pal.text_primary } else { pal.text_muted };
                                 // Keyboard focus: the buttons' 2 px ring, as the card's "What's new" link.
                                 if close.has_focus() {
@@ -284,11 +269,13 @@ impl StartupPrompt {
     }
 }
 
-/// How far the waiting strip sits above the window's bottom edge: over the suite's bottom bars
+/// How far the strip sits above the window's bottom edge: over the suite's bottom bars
 /// (status bar, tabs), which are lower than this.
 const STRIP_LIFT: f32 = 48.0;
-/// The widest the waiting strip's text gets.
+/// The widest the strip's text gets.
 const STRIP_TEXT: f32 = 190.0;
+/// The strip's progress indicator, as tall as a line of its text.
+const STRIP_SPINNER: f32 = 14.0;
 
 /// The card's colours for the current theme and app.
 #[derive(Clone, Copy)]
@@ -323,15 +310,13 @@ impl Palette {
 /// The dimmed window and the card on it. A modal: pointer, keyboard focus and screen readers' focus
 /// stay out of the app behind.
 fn modal_card(id: egui::Id, pal: &Palette) -> egui::Modal {
-    egui::Modal::new(id).backdrop_color(Color32::from_black_alpha(150)).frame(card_frame(pal))
-}
-
-fn card_frame(pal: &Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(pal.card_bg)
-        .stroke(egui::Stroke::new(1.0, pal.border_color))
-        .corner_radius(egui::CornerRadius::ZERO)
-        .inner_margin(egui::Margin::symmetric(20, 18))
+    egui::Modal::new(id).backdrop_color(Color32::from_black_alpha(150)).frame(
+        egui::Frame::new()
+            .fill(pal.card_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border_color))
+            .corner_radius(egui::CornerRadius::ZERO)
+            .inner_margin(egui::Margin::symmetric(20, 18)),
+    )
 }
 
 /// Whether the user asked to close the app's window in this frame. It holds for the whole frame,
@@ -1109,28 +1094,54 @@ mod tests {
         assert!(seen > 0, "the catalog lists the suite's own apps");
     }
 
+    /// The strip of an update that installs: what it does and CANCEL, in the corner, inside the
+    /// suite's narrowest window too, and nothing of the offer.
     #[test]
-    fn installing_prompt_paints_status_and_cancel() {
+    fn an_installing_update_is_a_strip_with_cancel() {
+        let mut prompt = prompt_for(true);
+        prompt.is_installing = true;
+        for window in [screen(), Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 480.0))] {
+            let ctx = dark_context();
+            // A new Area first measures itself invisibly; inspect the following visible frame.
+            frame_in(&ctx, &mut prompt, Vec::new(), window);
+            let (response, output) = frame_in(&ctx, &mut prompt, Vec::new(), window);
+            assert_eq!(response, StartupPromptResponse::Pending);
+            let painted = painted_text(&output);
+            assert!(painted.contains("Downloading and installing update…") && painted.contains("CANCEL"), "{painted}");
+            for absent in ["LATER", "DOWNLOAD", "UPDATE AND RESTART", "CALL OFF", "What's new"] {
+                assert!(!painted.contains(absent), "unexpected {absent:?} while installing: {painted:?}");
+            }
+            let strip = rect_fills(&output).into_iter().map(|(r, _)| r).max_by(|a, b| a.area().total_cmp(&b.area())).expect("the strip");
+            assert!(strip.width() <= 360.0 && strip.min.x >= 0.0 && strip.max.x <= window.max.x, "{strip:?} in {window:?}");
+            assert!(strip.min.y > window.center().y + 100.0 && strip.max.y <= window.max.y - 40.0, "{strip:?} isn't in the corner of {window:?}");
+        }
+        // What the updater has to say takes the place of the usual sentence.
+        prompt.status_message = Some("Nearly there".into());
+        let ctx = dark_context();
+        frame(&ctx, &mut prompt, Vec::new());
+        assert!(painted_text(&frame(&ctx, &mut prompt, Vec::new()).1).contains("Nearly there"));
+    }
+
+    /// An installation that failed: the card again, a modal, with the reason in its alert.
+    #[test]
+    fn a_failed_installation_comes_back_as_the_card_with_the_reason() {
         let ctx = dark_context();
         let mut prompt = prompt_for(true);
         prompt.is_installing = true;
+        frame(&ctx, &mut prompt, Vec::new());
+        frame(&ctx, &mut prompt, Vec::new());
+        prompt.is_installing = false;
         prompt.status_message = Some("Couldn't reach GitHub".to_string());
-        // A new Area first measures itself invisibly; inspect the following visible frame.
-        let (sizing, _) = frame(&ctx, &mut prompt, Vec::new());
-        assert_eq!(sizing, StartupPromptResponse::Pending);
+        frame(&ctx, &mut prompt, Vec::new());
         let (response, output) = frame(&ctx, &mut prompt, Vec::new());
         assert_eq!(response, StartupPromptResponse::Pending);
-        assert!(prompt.open);
         let painted = painted_text(&output);
-        for expected in ["PhotoCraft", "Downloading and installing update…", "Couldn't reach GitHub", "CANCEL", "What's new"] {
+        for expected in ["PhotoCraft", "Couldn't reach GitHub", "UPDATE AND RESTART", "LATER", "What's new"] {
             assert!(painted.contains(expected), "missing {expected:?} in painted text {painted:?}");
         }
-        for absent in ["LATER", "DOWNLOAD", "UPDATE AND RESTART"] {
-            assert!(!painted.contains(absent), "unexpected {absent:?} while installing: {painted:?}");
-        }
         let fills = rect_fills(&output);
-        let alert = fills.iter().any(|(_, fill)| *fill == DARK_STATUS);
-        assert!(alert, "status alert frame missing: {fills:?}");
+        assert!(fills.iter().any(|(_, fill)| *fill == DARK_STATUS), "status alert frame missing: {fills:?}");
+        assert!(fills.iter().any(|(r, _)| r.size() == screen().size()), "not a modal: {fills:?}");
     }
 
     fn waiting_prompt() -> StartupPrompt {
@@ -1373,7 +1384,70 @@ mod tests {
         [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]].into_iter().any(|events| run(events, true, false).0)
     }
 
-    /// The app asks "save?" in a window of its own while an update installs: it opens above the card.
+    /// A window of the app's, in the middle of the screen, takes the click while an update installs,
+    /// also when the strip is the upper of the two: the window was there before the update was
+    /// accepted, the user clicked the strip, or the app drew a frame without the strip.
+    #[test]
+    fn the_installing_strip_never_covers_a_window_in_the_middle() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Before {
+            OpenedBeforeTheUpdate,
+            ClickedTheStrip,
+            SkippedAFrame,
+        }
+        let click = |at, pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for before in [Before::OpenedBeforeTheUpdate, Before::ClickedTheStrip, Before::SkippedAFrame] {
+            for window_first in [true, false] {
+                let ctx = dark_context();
+                let mut prompt = prompt_for(true);
+                let mut run = |events: Vec<Event>, window: bool, strip: bool, installing: bool| {
+                    prompt.is_installing = installing;
+                    let mut save = (false, egui::Pos2::ZERO);
+                    let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
+                        if window && window_first {
+                            save = unsaved_window(ui.ctx());
+                        }
+                        if strip {
+                            assert_eq!(prompt.show(ui.ctx()), StartupPromptResponse::Pending);
+                        }
+                        if window && !window_first {
+                            save = unsaved_window(ui.ctx());
+                        }
+                    });
+                    output.textures_delta.clear();
+                    (save, output)
+                };
+                let early = before == Before::OpenedBeforeTheUpdate;
+                run(Vec::new(), early, false, false);
+                run(Vec::new(), early, true, false); // the offer
+                run(Vec::new(), early, true, false);
+                run(Vec::new(), early, true, true); // accepted
+                run(Vec::new(), early, true, true);
+                run(Vec::new(), true, true, true);
+                let (_, output) = run(Vec::new(), true, true, true);
+                if before == Before::ClickedTheStrip {
+                    // On its edge, where no window in the middle can be over it.
+                    let text = text_pos(&output, "Downloading and installing update…").expect("the strip's text");
+                    let strip = rect_fills(&output).into_iter().map(|(r, _)| r).find(|r| r.contains(text) && r.width() > 250.0);
+                    let at = strip.expect("the strip").left_bottom() + egui::vec2(5.0, -5.0);
+                    for events in [vec![Event::PointerMoved(at)], vec![click(at, true)], vec![click(at, false)]] {
+                        run(events, true, true, true);
+                    }
+                }
+                if before == Before::SkippedAFrame {
+                    run(Vec::new(), true, false, true);
+                }
+                run(Vec::new(), true, true, true);
+                let ((_, at), _) = run(Vec::new(), true, true, true);
+                let saved = [vec![Event::PointerMoved(at)], vec![click(at, true)], vec![click(at, false)]]
+                    .into_iter()
+                    .any(|events| run(events, true, true, true).0.0);
+                assert!(saved, "{before:?}, window drawn first: {window_first}");
+            }
+        }
+    }
+
+    /// The app asks "save?" in a window of its own while an update installs: it takes the click.
     #[test]
     fn a_window_the_app_opens_while_an_update_installs_takes_the_click() {
         for window_first in [true, false] {
