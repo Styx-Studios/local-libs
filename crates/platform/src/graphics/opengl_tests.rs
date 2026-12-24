@@ -5,7 +5,7 @@
 use super::{
     launch::{Build, Failure, configured, start},
     launch_tests::{Blank, GPU, LINUX_BUILD, WARP, WINDOWS, WINDOWS_BUILD, backends_of, graphics_error},
-    opengl::{ADAPTER, Answer, FLAG, NO_ADAPTER, is_request, read_answer},
+    opengl::{ADAPTER, Answer, FLAG, NO_ADAPTER, is_request, read_answer, say},
     record::Record,
     record_tests::Folder,
     *,
@@ -13,7 +13,7 @@ use super::{
 use std::{
     cell::Cell,
     ffi::OsString,
-    io::{self, Read},
+    io::{self, Read, Write},
     rc::Rc,
     time::Duration,
 };
@@ -198,6 +198,28 @@ fn only_the_argument_alone_is_a_request() {
     }
 }
 
+/// Keeps each write apart.
+#[derive(Default)]
+struct Writes(Vec<Vec<u8>>);
+
+impl Write for Writes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.push(bytes.to_vec());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_answer_is_written_in_one_piece() {
+    let mut writes = Writes::default();
+    say(ADAPTER, &mut writes).expect("nothing fails here");
+    assert_eq!(writes.0, [format!("\n{ADAPTER}\n").into_bytes()]);
+}
+
 /// The pipe as a driver may leave it, given `at_a_time` bytes for each read.
 struct Pipe<'a> {
     left: &'a [u8],
@@ -248,7 +270,6 @@ mod copies {
     };
     use std::{
         fs::File,
-        io::Write,
         os::windows::fs::OpenOptionsExt,
         path::{Path, PathBuf},
         process::{Command, exit},
@@ -383,8 +404,12 @@ mod copies {
         }
     }
 
-    /// The driver of this computer, which used to fault while OpenGL was taken down, 2 times in 100. At that
-    /// rate one run of this sees it 95 times in 100 (1 - 0.98^150); at 1 in 100, 78 times.
+    /// The answer of a good driver always gets here: the driver of this computer, 150 times. When the exit
+    /// code was the answer, a fault while OpenGL was taken down passed for a dead driver 2 times in 100, and
+    /// this many runs see that 95 times in 100 (1 - 0.98^150).
+    ///
+    /// It does not guard the `forget` that leaves OpenGL up: the copy is ended once it answers, so a fault
+    /// after that goes unseen here, as it does in the app.
     #[test]
     fn a_good_driver_is_good_every_time() {
         for time in 1..=150 {

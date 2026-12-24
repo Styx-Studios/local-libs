@@ -15,6 +15,10 @@
 /// `let opengl = answer_opengl_probe();`, with any name and with or without the path of the function.
 /// Comments and strings count for nothing, and so does a `main` inside another item. In a file with more
 /// than one (each with its `#[cfg]`), all of them have to begin like that. The error says what is wrong.
+///
+/// It reads text and resolves nothing. A function of the same name from somewhere else passes. Rare forms
+/// that would be right are refused: a `let mut`, or a `use` inside `main` before the call, with the line
+/// found in the error, and a `main` inside a macro such as `cfg_if!`, as if there were none.
 pub fn main_answers_first(source: &str) -> Result<(), String> {
     let code = code(source);
     let bodies = main_bodies(&code);

@@ -107,15 +107,20 @@ pub(super) fn answer(limit: Duration, give_up: impl FnOnce() + Send + 'static, t
         log::warn!("graphics: only the app limits the time of its OpenGL probe: {why}");
     }
     let line = if try_driver() { ADAPTER } else { NO_ADAPTER };
-    // On a line of its own, whatever the driver left on the one before.
-    let mut stdout = io::stdout().lock();
-    match write!(stdout, "\n{line}\n").and_then(|()| stdout.flush()) {
+    match say(line, &mut io::stdout().lock()) {
         Ok(()) => 0,
         Err(why) => {
             log::warn!("graphics: the OpenGL probe could not answer: {why}");
             1
         }
     }
+}
+
+/// Writes `line` on a line of its own, whatever the driver left on the one before, and in one piece: what
+/// another thread of the driver writes can't come between its parts.
+pub(super) fn say(line: &str, out: &mut impl Write) -> io::Result<()> {
+    out.write_all(format!("\n{line}\n").as_bytes())?;
+    out.flush()
 }
 
 /// Loads the driver, with an instance of OpenGL alone, and lists its adapters.
