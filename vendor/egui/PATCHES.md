@@ -63,6 +63,52 @@ have their own numbers (`S<n>`), so they never collide with the upstream's `E<n>
 | # | Since | Crate | Change | Upstream | Source in the suite |
 |---|---|---|---|---|---|
 | S1 | 2026-11-19 (called E22 in the suite before the upstream took that number) | egui | the window title bar's close X paints the hover/press background (`weak_bg_fill`) like any other button | not proposed | suite shell (dialog X with hover) |
+| S2 | 2026-12-23 | eframe, egui-winit | Windows: `App::on_session_end` when the user signs out or the system shuts down, followed by the save a close does, on disk before Windows gets its answer; needs winit W45. See below | not proposed | whole suite: work since the last autosave, and eframe's own storage, were lost at sign-out |
+
+### S2: the end of the Windows session
+
+A sign-out or a shutdown sends `WM_QUERYENDSESSION` and `WM_ENDSESSION`, never `WM_CLOSE`, and kills the
+process: `App::save` and `App::on_exit` did not run. Now, for each phase of winit's `SessionEnding`
+(`Query`, `Ending`, `Cancelled`), inside the message and so before Windows is answered:
+
+1. eframe calls `App::on_session_end(&mut self, ending: &SessionEnding)`; the default does nothing.
+2. For `Query` and `Ending`, it saves as a normal close does (`persistence` feature: root window
+   geometry, egui memory, `App::save`), for every app, whether or not it implements the method.
+3. It waits for the write. `FileStorage::flush` writes on a thread, which would die with the process
+   and leave a truncated `app.ron`; the new `Storage::finish_flush` (default: nothing) joins it.
+
+`App::on_exit` is not called: the session may still go on. Nothing is repainted. Every window gets the
+messages, hidden ones too (an app in the tray), and `SessionEndPhases` lets each phase through once.
+Both renderers go through the same `EpiIntegration::session_ending`.
+
+**For the author of an app.** Implement `on_session_end` when there is work that `App::save` does not
+write (a document, a recovery copy):
+
+- Do: write it synchronously and quickly, on this thread, at `Query` and again at `Ending` if it
+  changed. Windows gives about 5 s in all, and the save of step 2 comes after yours.
+- Don't: open a dialog; send `ViewportCommand::CancelClose` or count on any other viewport command
+  (they run in a later frame, which may not come); wait for another thread that may take long or need
+  this one; call COM objects of other threads or processes (Windows refuses, the message being sent
+  from another process).
+- Don't treat it as a close: keep the recovery copy and the document open. After `Cancelled` the app
+  goes on as if nothing had happened.
+- An installer that needs a file in use sends the same messages with `close_app` set.
+- With a blocking native dialog open (opened from `App::ui` or `App::logic`) the call only comes when
+  the dialog returns, probably too late; winit logs a warning. Autosave is still what covers that.
+
+**Files.** `egui-winit/src/lib.rs`: the opt-in for every window (`with_session_end_events`, in
+`create_winit_window_attributes_with_startup_notify`) and the variant in the two exhaustive matches.
+`eframe/src/epi.rs`: `on_session_end`, `finish_flush`, the re-export of `SessionEnding` and
+`SessionEndPhase`. `eframe/src/native/`: `session_end.rs` (one report per phase), `run.rs` (the event is
+taken before anything else sees it), `winit_integration.rs`, `glow_integration.rs` and
+`wgpu_integration.rs` (`WinitApp::session_ending`), `epi_integration.rs`, `file_storage.rs`.
+
+**On a rebase.** A new renderer needs `WinitApp::session_ending` (it has no default, so it does not
+compile without). A window created without egui-winit's attributes does not report the end of the
+session. The tests are the `session_end` ones of `cargo test -p eframe --lib` with `persistence`
+(`cargo xtask libs` of local-app-template runs them, on Windows). This workspace's `[patch]` names a winit
+without W45: to build here, give cargo the vendored one
+(`--config "patch.crates-io.winit.path='<path to libs/winit>'"`).
 
 ## Local migration follow-ups (not yet committed)
 
