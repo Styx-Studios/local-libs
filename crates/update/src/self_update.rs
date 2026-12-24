@@ -611,6 +611,28 @@ pub fn update(
     running_version: Option<&str>,
     restart_args: &[OsString],
 ) -> Result<(), String> {
+    update_with(app, install, release, platform, http, paths, stop, phase, last, running_version, restart_args, &process::spawn_detached)
+}
+
+/// Starts the restart helper: [`process::spawn_detached`], or a test's own.
+type Start<'a> = &'a dyn Fn(std::process::Command) -> Result<(), String>;
+
+/// [`update`], with the helper started by `start`.
+#[allow(clippy::too_many_arguments)]
+fn update_with(
+    app: &App,
+    install: &Install,
+    release: &Release,
+    platform: Platform,
+    http: &Http,
+    paths: &Paths,
+    stop: &Stop,
+    phase: &mut dyn FnMut(JobPhase),
+    last: &dyn Fn() -> Result<(), String>,
+    running_version: Option<&str>,
+    restart_args: &[OsString],
+    start: Start<'_>,
+) -> Result<(), String> {
     crate::test_mode::refuse()?;
     // Before the download: an update that could not start the app again is not begun.
     check_restart_args(app, restart_args)?;
@@ -643,7 +665,7 @@ pub fn update(
         if let Err(e) = write_pending(paths, crate::now() + i64::try_from(CLOSE_WAIT.as_secs()).unwrap_or(i64::MAX)) {
             return unmark_unless_scheduled(paths, Err(e));
         }
-        return unmark_unless_scheduled(paths, relaunch_after_exit(app, std::process::id(), paths, &relaunch_command(exe, restart_args)));
+        return unmark_unless_scheduled(paths, relaunch_after_exit(app, std::process::id(), paths, &relaunch_command(exe, restart_args), start));
     }
     let (asset, _) = pick_asset(release, &[app.id], platform, &[install.kind()])
         .ok_or_else(|| format!("{} {} has no {} for {}", app.name, release.version_label(), install.kind().label(), platform.label()))?;
@@ -674,20 +696,20 @@ pub fn update(
                 let placed = install::macos::install_dmg(app, &file, Some(&existing), None, false, paths, &install::macos::Expect::release(release));
                 let _ = std::fs::remove_file(&file);
                 let placed = placed?;
-                relaunch_after_exit(app, pid, paths, &relaunch_bundle_command(&placed, restart_args))
+                relaunch_after_exit(app, pid, paths, &relaunch_bundle_command(&placed, restart_args), start)
             }
             #[cfg(target_os = "linux")]
             Install::AppImage(path) => {
                 replace_appimage(&file, path)?;
                 let _ = std::fs::remove_file(&file);
-                relaunch_after_exit(app, pid, paths, &relaunch_command(path, restart_args))
+                relaunch_after_exit(app, pid, paths, &relaunch_command(path, restart_args), start)
             }
             #[cfg(target_os = "linux")]
             Install::Package(kind, exe) => {
                 let result = install::linux::install_package(*kind, &file, &sha256, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_after_exit(app, pid, paths, &relaunch_command(exe, restart_args))
+                relaunch_after_exit(app, pid, paths, &relaunch_command(exe, restart_args), start)
             }
             #[cfg(target_os = "linux")]
             Install::Flatpak => {
@@ -701,10 +723,10 @@ pub fn update(
                 let result = install::linux::install_flatpak_bundle(&file, &sha256, system, stop, phase);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_flatpak_after_exit(app, paths, restart_args)
+                relaunch_flatpak_after_exit(app, paths, restart_args, start)
             }
             #[cfg(windows)]
-            Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?, &sha256, restart_args),
+            Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?, &sha256, restart_args, start),
             #[cfg(windows)]
             Install::Portable(exe) => {
                 exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
@@ -716,6 +738,7 @@ pub fn update(
                     &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
                     &sha256,
                     restart_args,
+                    start,
                 )
             }
             #[cfg(windows)]
@@ -729,6 +752,7 @@ pub fn update(
                     &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
                     &sha256,
                     restart_args,
+                    start,
                 )
             }
             #[cfg(unix)]
@@ -736,7 +760,7 @@ pub fn update(
                 let result = replace_standalone(app, &file, exe);
                 let _ = std::fs::remove_file(&file);
                 result?;
-                relaunch_after_exit(app, pid, paths, &relaunch_command(exe, restart_args))
+                relaunch_after_exit(app, pid, paths, &relaunch_command(exe, restart_args), start)
             }
             #[allow(unreachable_patterns)]
             _ => {
@@ -894,8 +918,8 @@ fn relaunch_bundle_command<'a>(bundle: &'a Path, args: &'a [OsString]) -> Vec<&'
 /// The update is already in place: a copy still open after [`CLOSE_WAIT`] is not started again,
 /// and its next start is the new version.
 #[cfg(unix)]
-fn relaunch_after_exit(app: &App, pid: u32, paths: &Paths, command: &[&std::ffi::OsStr]) -> Result<(), String> {
-    process::spawn_detached(helper_command(app, pid, CLOSE_WAIT, &pending_file(paths), &window_lock_file(paths), &helper_log_file(paths), command))
+fn relaunch_after_exit(app: &App, pid: u32, paths: &Paths, command: &[&std::ffi::OsStr], start: Start<'_>) -> Result<(), String> {
+    start(helper_command(app, pid, CLOSE_WAIT, &pending_file(paths), &window_lock_file(paths), &helper_log_file(paths), command))
         .map_err(|e| format!("couldn't schedule the restart ({e})"))
 }
 
@@ -982,7 +1006,7 @@ fn flatpak_host_pid() -> Option<u32> {
 
 /// Starts a host helper that waits for this Flatpak instance to exit, then relaunches it via Flatpak on the host.
 #[cfg(target_os = "linux")]
-fn relaunch_flatpak_after_exit(app: &App, paths: &Paths, restart_args: &[OsString]) -> Result<(), String> {
+fn relaunch_flatpak_after_exit(app: &App, paths: &Paths, restart_args: &[OsString], start: Start<'_>) -> Result<(), String> {
     let host_pid = flatpak_host_pid();
     let instance_id = flatpak_instance_id();
     // Each wait clause polls until the old process is gone, then execs the relaunch command.
@@ -1009,7 +1033,7 @@ fn relaunch_flatpak_after_exit(app: &App, paths: &Paths, restart_args: &[OsStrin
         (None, None) => return Err(format!("{} is updated; quit and reopen it to start the new version", app.name)),
     };
     let script = format!("({wait_clause}) &");
-    process::spawn_detached(flatpak_restart_command(app, &script, &target_arg, &pending_file(paths), &window_lock_file(paths), restart_args))
+    start(flatpak_restart_command(app, &script, &target_arg, &pending_file(paths), &window_lock_file(paths), restart_args))
         .map_err(|e| format!("couldn't schedule the Flatpak restart ({e})"))
 }
 
@@ -1125,7 +1149,17 @@ const PORTABLE_STAGING: &str = "launcher-update";
 /// `pid` to exit, does `finish` and starts `exe` with `restart_args`. Run from the cache, the helper doesn't hold the
 /// installed exe that the step replaces.
 #[cfg(windows)]
-fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finish, sha256: &str, restart_args: &[OsString]) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn windows_helper(
+    app: &App,
+    paths: &Paths,
+    pid: u32,
+    exe: &Path,
+    finish: &Finish,
+    sha256: &str,
+    restart_args: &[OsString],
+    start: Start<'_>,
+) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| format!("couldn't find this program ({e})"))?;
     let dir = paths.cache.join(HELPER_DIR);
     // The previous update's copy, when it's still there.
@@ -1136,7 +1170,7 @@ fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finis
     let mut cmd = process::command(&helper);
     cmd.args(helper_args(pid, exe, finish, sha256, restart_args));
     clear_pretend_version(&mut cmd, app);
-    process::spawn_detached(cmd).map_err(|e| format!("couldn't schedule the update ({e})"))
+    start(cmd).map_err(|e| format!("couldn't schedule the update ({e})"))
 }
 
 /// Finishes an update when this program was started as the update helper; `args` are its
@@ -1860,6 +1894,98 @@ mod tests {
         }
     }
 
+    /// A portable copy of Local Writer in `dir`, with its own folders, and a newer release of it
+    /// that a loopback server hands out: the copy's program, the release, and the requests seen.
+    #[cfg(windows)]
+    fn portable_with_an_update(dir: &Path) -> (PathBuf, Release, std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        use crate::http::tests::{Reply, body, serve};
+        std::fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("localwriter.exe");
+        std::fs::write(&exe, "0.1.0").unwrap();
+        std::fs::write(dir.join("portable.txt"), "").unwrap();
+        let (zip, sha) = body();
+        let (url, requests) = serve(zip.clone(), vec![Reply::Full]);
+        let asset =
+            crate::release::Asset { name: "localwriter-9.0.0-windows-x64-portable.zip".into(), size: zip.len() as u64, url, sha256: Some(sha) };
+        (exe, Release { tag: "v9.0.0".into(), version: version::parse("9.0.0"), assets: vec![asset], ..Release::default() }, requests)
+    }
+
+    /// The whole way of the arguments but the start itself: an update downloads (from this machine)
+    /// and hands the helper, on its command line, the arguments it was given.
+    #[cfg(windows)]
+    #[test]
+    fn an_update_gives_the_helper_the_apps_arguments() {
+        let app = &crate::suite::LOCALWRITER;
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, release, _) = portable_with_an_update(dir.path());
+        let paths = Paths::for_exe(app, &exe).unwrap();
+        let platform = Platform { os: crate::Os::Windows, arch: crate::Arch::X64 };
+        let http = Http::new(crate::TEST_AGENT).unwrap();
+        for install in [Install::Portable(exe.clone()), Install::Standalone(exe.clone())] {
+            let started = std::cell::RefCell::new(Vec::new());
+            let start = |cmd: std::process::Command| {
+                started.borrow_mut().push(cmd.get_args().map(OsString::from).collect::<Vec<_>>());
+                Ok(())
+            };
+            let args = awkward_args();
+            let stop = Stop::default();
+            let done = update_with(app, &install, &release, platform, &http, &paths, &stop, &mut |_| {}, &|| Ok(()), Some("0.1.0"), &args, &start);
+            assert_eq!(done, Ok(()), "{install:?}");
+            let started = started.into_inner();
+            assert_eq!(started.len(), 1, "{install:?}");
+            assert_eq!(parse_helper_args(&started[0]).expect("the helper's arguments").restart_args, args, "{install:?}");
+        }
+    }
+
+    /// Too many arguments: the error comes before a byte is asked for, and nothing is started.
+    #[cfg(windows)]
+    #[test]
+    fn arguments_over_the_limit_stop_the_update_before_the_download() {
+        let app = &crate::suite::LOCALWRITER;
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, release, requests) = portable_with_an_update(dir.path());
+        let paths = Paths::for_exe(app, &exe).unwrap();
+        let platform = Platform { os: crate::Os::Windows, arch: crate::Arch::X64 };
+        let http = Http::new(crate::TEST_AGENT).unwrap();
+        let args = [OsString::from("x".repeat(MAX_RESTART_UNITS))];
+        let mut phases = Vec::new();
+        let start = |_| -> Result<(), String> { panic!("started the helper") };
+        let error = update_with(
+            app,
+            &Install::Portable(exe),
+            &release,
+            platform,
+            &http,
+            &paths,
+            &Stop::default(),
+            &mut |phase| phases.push(phase),
+            &|| panic!("reached the restart"),
+            Some("0.1.0"),
+            &args,
+            &start,
+        )
+        .unwrap_err();
+        assert!(error.contains("wasn't updated"), "{error}");
+        assert!(phases.is_empty(), "{phases:?}");
+        assert!(requests.lock().unwrap().is_empty(), "it asked for the download");
+    }
+
+    /// The helper's last step gives the program its arguments. `cmd` stands in for the app: asked
+    /// to, it makes a folder; without arguments it only ends.
+    #[cfg(windows)]
+    #[test]
+    fn the_app_is_started_with_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made");
+        let args = [OsString::from("/d"), "/c".into(), "mkdir".into(), made.clone().into()];
+        assert_eq!(start_again(&system_program("cmd.exe"), &args), Ok(()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !made.is_dir() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(made.is_dir(), "the program got no arguments");
+    }
+
     /// The length counted is the one Windows gets, and the longest list let through still starts.
     #[cfg(windows)]
     #[test]
@@ -2517,7 +2643,14 @@ mod tests {
         let paths = Paths::under(dir.path());
         write_pending(&paths, crate::now() + 600).unwrap();
         let mut old = std::process::Command::new("sleep").arg("1").spawn().unwrap();
-        relaunch_after_exit(&crate::suite::LAUNCHER, old.id(), &paths, &[std::ffi::OsStr::new("touch"), marker.as_os_str()]).unwrap();
+        relaunch_after_exit(
+            &crate::suite::LAUNCHER,
+            old.id(),
+            &paths,
+            &[std::ffi::OsStr::new("touch"), marker.as_os_str()],
+            &process::spawn_detached,
+        )
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert!(!marker.exists(), "started while the old launcher was still running");
         old.wait().unwrap();
