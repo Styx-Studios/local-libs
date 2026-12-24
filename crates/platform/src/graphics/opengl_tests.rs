@@ -260,6 +260,9 @@ mod copies {
     const HELD: &str = "CRAFT_PLATFORM_TEST_COPY_HOLDS";
     /// Of a test that waits for something that does come, on however slow a machine.
     const PLENTY: Duration = Duration::from_secs(60);
+    /// How long an ended copy may take to be gone. Less than a minute: that is when the test runner in a copy
+    /// says the test is slow, and falls over if the pipe is closed.
+    const GONE: Duration = Duration::from_secs(15);
     /// What a copy that hangs waits for. It is ended long before.
     const HANGS: Duration = Duration::from_secs(150);
     const FAULT: i32 = 0xc000_0005_u32.cast_signed();
@@ -294,7 +297,7 @@ mod copies {
     /// Whether the copy that held `path` is gone, or goes soon: ending a process takes the system a moment.
     fn let_go(path: &Path) -> bool {
         let started = Instant::now();
-        while started.elapsed() < PLENTY {
+        while started.elapsed() < GONE {
             if std::fs::read(path).is_ok_and(|text| text == b"held") {
                 return true;
             }
@@ -313,6 +316,10 @@ mod copies {
             "is the real one" => exit(answer(HANGS, never, opengl_has_an_adapter)),
             "has an adapter" => exit(answer(HANGS, never, || true)),
             "has no adapter" => exit(answer(HANGS, never, || false)),
+            "answers after half a line" => {
+                write("a driver's own output");
+                exit(answer(HANGS, never, || true));
+            }
             "answers and faults" => {
                 answer(HANGS, never, || true);
                 exit(FAULT);
@@ -364,6 +371,7 @@ mod copies {
         for (role, expected) in [
             ("has an adapter", LOADS),
             ("has no adapter", Answer::Loads { adapter: false }),
+            ("answers after half a line", LOADS),
             ("answers and faults", LOADS),
             ("faults", ENDED),
             ("ends well and says nothing", Answer::Ended(Some(0))),
