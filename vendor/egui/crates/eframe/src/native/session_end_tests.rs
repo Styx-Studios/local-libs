@@ -297,7 +297,14 @@ fn the_glow_renderer_saves_its_window_and_app_to_disk() {
                 event_loop, "test", options, None, creator,
             )
         });
-        println!("{NO_OPENGL}: {err}\n{SESSION_END_REACHED_THE_APP}");
+        match err {
+            crate::Error::Glutin(_)
+            | crate::Error::NoGlutinConfigs(..)
+            | crate::Error::OpenGL(_) => {
+                println!("{NO_OPENGL}: {err}\n{SESSION_END_REACHED_THE_APP}");
+            }
+            err => panic!("{err}"),
+        }
     });
     if let Some(reason) = output.lines().find(|line| line.contains(NO_OPENGL)) {
         // Not `eprintln!`, which the test harness hides when the test passes.
