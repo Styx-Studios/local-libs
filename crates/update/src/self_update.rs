@@ -855,9 +855,12 @@ fn check_restart_args(app: &App, args: &[OsString]) -> Result<(), String> {
         return Err(format!("{} can't be started again with {FINISH_FLAG}, so it wasn't updated", app.name));
     }
     #[cfg(windows)]
-    if command_line_units(args) > MAX_RESTART_UNITS {
+    let too_many = command_line_units(args) > MAX_RESTART_UNITS;
+    #[cfg(not(windows))]
+    let too_many = argument_bytes(args) > MAX_RESTART_BYTES;
+    if too_many {
         return Err(format!(
-            "{0} was opened with more files or options than Windows lets an update pass on, so it wasn't updated. Close {0}, open it without them, then update again",
+            "{0} was opened with more files or options than an update can pass on, so it wasn't updated. Close {0}, open it without them, then update again",
             app.name
         ));
     }
@@ -868,6 +871,18 @@ fn check_restart_args(app: &App, args: &[OsString]) -> Result<(), String> {
 /// for the whole line; the rest is for the helper's own paths.
 #[cfg(windows)]
 const MAX_RESTART_UNITS: usize = 24_000;
+
+/// The most `args` may take elsewhere, in bytes. Linux allows 128 KiB for one argument and at least
+/// that for all of them with the environment, macOS 1 MiB for it all; the restart comes after the
+/// update is in place, too late to find out.
+#[cfg_attr(windows, allow(dead_code))]
+const MAX_RESTART_BYTES: usize = 64 * 1024;
+
+/// What `args` take of a new Unix process: each with the zero that ends it and its pointer.
+#[cfg_attr(windows, allow(dead_code))]
+fn argument_bytes(args: &[OsString]) -> usize {
+    args.iter().map(|arg| arg.as_encoded_bytes().len() + 1 + size_of::<usize>()).sum()
+}
 
 /// What `args` take of a Windows command line, in UTF-16 units: each with the space before it and
 /// the quotes and backslashes `std::process::Command` adds to keep it one argument.
@@ -1885,13 +1900,29 @@ mod tests {
         assert!(helper.contains(FINISH_FLAG), "{helper}");
         let files = |n: usize| (0..n).map(|i| OsString::from(format!(r"C:\Users\Ann Lee\Pictures\{i:05}.png"))).collect::<Vec<_>>();
         assert_eq!(check_restart_args(app, &files(100)), Ok(()));
-        let many = check_restart_args(app, &files(2000));
-        if cfg!(windows) {
-            let error = many.unwrap_err();
-            assert!(error.contains("wasn't updated") && !error.contains("Ann Lee"), "{error}");
-        } else {
-            assert_eq!(many, Ok(()));
-        }
+        let many = check_restart_args(app, &files(2000)).unwrap_err();
+        assert!(many.contains("wasn't updated") && !many.contains("Ann Lee"), "{many}");
+        // One long argument alone, over what Linux lets a single one take.
+        assert!(check_restart_args(app, &["x".repeat(128 * 1024).into()]).is_err());
+    }
+
+    /// The Unix count, on every platform: the zeros and pointers of many short arguments weigh more
+    /// than their letters.
+    #[test]
+    fn the_unix_length_counts_each_arguments_overhead() {
+        let overhead = 1 + size_of::<usize>();
+        assert_eq!(argument_bytes(&[]), 0);
+        assert_eq!(argument_bytes(&["".into(), "abc".into(), "ção".into()]), 3 * overhead + 3 + 5);
+        assert!(argument_bytes(&vec!["a".into(); 8000]) > MAX_RESTART_BYTES);
+    }
+
+    /// The longest list let through does start on this system.
+    #[cfg(unix)]
+    #[test]
+    fn the_longest_argument_let_through_still_starts() {
+        let longest = OsString::from("x".repeat(MAX_RESTART_BYTES - 1 - size_of::<usize>()));
+        assert_eq!(check_restart_args(&crate::suite::LOCALWRITER, std::slice::from_ref(&longest)), Ok(()));
+        assert!(std::process::Command::new("true").arg(longest).status().unwrap().success());
     }
 
     /// A portable copy of Local Writer in `dir`, with its own folders, and a newer release of it
