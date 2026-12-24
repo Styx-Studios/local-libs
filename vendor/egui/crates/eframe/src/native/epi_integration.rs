@@ -511,6 +511,31 @@ impl EpiIntegration {
             storage.flush();
         }
     }
+
+    /// The user's session is ending, or that was called off.
+    ///
+    /// Calls [`epi::App::on_session_end`] and, unless the session goes on, saves like a normal
+    /// close does and waits for the write: the process may be killed once this returns.
+    /// [`epi::App::on_exit`] is not called, since the app may still live on.
+    pub fn session_ending(
+        &mut self,
+        app: &mut dyn epi::App,
+        window: Option<&winit::window::Window>,
+        ending: &epi::SessionEnding,
+    ) {
+        profiling::function_scope!();
+        {
+            profiling::scope!("App::on_session_end");
+            app.on_session_end(ending);
+        }
+        if ending.phase != epi::SessionEndPhase::Cancelled {
+            self.save(app, window);
+            // `flush` writes on a thread of its own, which would die with the process.
+            if let Some(storage) = self.frame.storage_mut() {
+                storage.finish_flush();
+            }
+        }
+    }
 }
 
 fn load_default_egui_icon() -> egui::IconData {
@@ -543,4 +568,130 @@ pub fn load_egui_memory(_storage: Option<&dyn epi::Storage>) -> Option<egui::Mem
     }
     #[cfg(not(feature = "persistence"))]
     None
+}
+
+#[cfg(all(test, feature = "persistence"))]
+mod tests {
+    use egui_winit::WindowSettings;
+    use web_time::Instant;
+
+    use super::EpiIntegration;
+    use crate::epi::{self, SessionEndPhase, SessionEnding};
+    use crate::native::{app_icon::AppTitleIconSetter, file_storage::FileStorage};
+
+    const KEY: &str = "work";
+
+    /// Long enough that a write left to a background thread is not on disk right away.
+    const FILLER_LEN: usize = 4 << 20;
+
+    #[derive(Default)]
+    struct Probe {
+        calls: Vec<String>,
+        work: String,
+    }
+
+    impl epi::App for Probe {
+        fn ui(&mut self, _: &mut egui::Ui, _: &mut epi::Frame) {}
+
+        fn on_session_end(&mut self, ending: &SessionEnding) {
+            self.calls
+                .push(format!("on_session_end {:?}", ending.phase));
+            self.work = format!("{:?} {}", ending.phase, "x".repeat(FILLER_LEN));
+        }
+
+        fn save(&mut self, storage: &mut dyn epi::Storage) {
+            self.calls.push("save".to_owned());
+            storage.set_string(KEY, self.work.clone());
+        }
+
+        #[cfg(feature = "glow")]
+        fn on_exit(&mut self, _: Option<&glow::Context>) {
+            self.calls.push("on_exit".to_owned());
+        }
+
+        #[cfg(not(feature = "glow"))]
+        fn on_exit(&mut self) {
+            self.calls.push("on_exit".to_owned());
+        }
+    }
+
+    fn integration(storage: Box<dyn epi::Storage>) -> EpiIntegration {
+        let egui_ctx = egui::Context::default();
+        let mut frame = epi::Frame::_new_kittest();
+        frame.storage = Some(storage);
+        EpiIntegration {
+            frame,
+            last_auto_save: Instant::now(),
+            beginning: Instant::now(),
+            is_first_frame: true,
+            egui_ctx,
+            pending_raw_input: Default::default(),
+            pending_full_output: Default::default(),
+            close: false,
+            can_drag_window: false,
+            persist_window: false,
+            restored_window_settings: None::<WindowSettings>,
+            normal_geometry: None,
+            app_icon_setter: AppTitleIconSetter::new("test".to_owned(), None),
+        }
+    }
+
+    /// A file of this test's own, removed on every way out.
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn a_session_end_is_saved_to_disk_before_it_returns_and_is_no_exit() {
+        let file = TempFile(std::env::temp_dir().join(format!(
+            "eframe-session-end-test-{}.ron",
+            std::process::id()
+        )));
+        let mut integration = integration(Box::new(FileStorage::from_ron_filepath(&file.0)));
+        let mut app = Probe::default();
+        // What a new process would find if this one were killed now.
+        let work_on_disk = || {
+            let storage = FileStorage::from_ron_filepath(&file.0);
+            let work = epi::Storage::get_string(&storage, KEY)?;
+            let (phase, filler) = work.split_once(' ')?;
+            assert_eq!(filler.len(), FILLER_LEN);
+            assert!(
+                epi::Storage::get_string(&storage, super::STORAGE_EGUI_MEMORY_KEY).is_some(),
+                "the egui memory is saved too"
+            );
+            Some(phase.to_owned())
+        };
+        let ending = |phase| SessionEnding {
+            phase,
+            close_app: false,
+            critical: false,
+            log_off: false,
+        };
+
+        integration.session_ending(&mut app, None, &ending(SessionEndPhase::Query));
+        assert_eq!(work_on_disk().as_deref(), Some("Query"));
+
+        integration.session_ending(&mut app, None, &ending(SessionEndPhase::Ending));
+        assert_eq!(work_on_disk().as_deref(), Some("Ending"));
+
+        // Called off: the app hears of it, and there is nothing to hurry for.
+        integration.session_ending(&mut app, None, &ending(SessionEndPhase::Cancelled));
+        assert_eq!(work_on_disk().as_deref(), Some("Ending"));
+
+        assert_eq!(
+            app.calls,
+            [
+                "on_session_end Query",
+                "save",
+                "on_session_end Ending",
+                "save",
+                "on_session_end Cancelled",
+            ]
+        );
+        assert!(!integration.should_close());
+    }
 }

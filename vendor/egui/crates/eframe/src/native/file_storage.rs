@@ -192,6 +192,15 @@ impl crate::Storage for FileStorage {
             }
         }
     }
+
+    fn finish_flush(&mut self) {
+        if let Some(join_handle) = self.last_save_join_handle.take() {
+            profiling::scope!("wait_for_save");
+            if join_handle.join().is_err() {
+                log::warn!("The thread saving the app state panicked");
+            }
+        }
+    }
 }
 
 fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) {
