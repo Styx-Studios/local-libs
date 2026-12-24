@@ -72,6 +72,9 @@ mod launch_tests;
 mod notice;
 #[cfg(test)]
 mod notice_tests;
+mod opengl;
+#[cfg(test)]
+mod opengl_tests;
 mod order;
 #[cfg(test)]
 mod order_tests;
@@ -94,6 +97,7 @@ use eframe::{
 };
 pub use launch::Launch;
 pub use notice::FailureText;
+pub use opengl::{OpenGlProbe, answer_opengl_probe};
 pub use probe::probe_dx12;
 
 /// What the probe learned about one DirectX 12 adapter.

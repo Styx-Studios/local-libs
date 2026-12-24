@@ -2,7 +2,7 @@
 
 use super::{
     launch::{Configured, Launch, configure_asked, configured},
-    launch_tests::{LINUX_BUILD, WINDOWS_BUILD},
+    launch_tests::{LINUX_BUILD, WINDOWS_BUILD, build},
     order_tests::info,
     record::{Record, adapter, chosen, compiler, start},
     *,
@@ -67,7 +67,7 @@ fn open(path: Option<PathBuf>, outcomes: Vec<Option<Error>>) -> Option<String> {
     let _ = Launch::new("test-app").record_in(path).run_with(
         options,
         Box::new(|_| Ok(Box::new(Blank))),
-        WINDOWS_BUILD,
+        build(WINDOWS_BUILD),
         |options, record| {
             configured(options, Platform::Windows { dx12_graphics: true }, WINDOWS_BUILD, None, None, |_| {
                 record.line("the probe");

@@ -26,6 +26,12 @@ eframe = ["dep:eframe", "dep:log", "dep:rfd", "dep:winapi-util"]
 name = "no_graphics"
 required-features = ["eframe"]
 
+# An app that tries its OpenGL driver in a copy of itself: it needs a `main` of its own, as an app has.
+[[test]]
+name = "opengl_probe"
+harness = false
+required-features = ["eframe"]
+
 [dependencies]
 egui = { workspace = true, optional = true }
 # The app's own eframe (the vendored fork, through the app's [patch]); `wgpu` for the instance types.
