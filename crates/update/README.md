@@ -36,8 +36,9 @@ a one-off command, no).
 - Don't put a secret there that wasn't on the original command line: other programs of the same user
   can read a process's command line. The helper's log records only how many arguments there were.
 - Arguments that can't be passed on are an error before the download, never cut: more than about
-  24,000 characters on Windows (its limit for the whole command line is 32,767), or a first argument
-  that is the helper's own `--finish-update`.
+  24,000 characters on Windows (its limit for the whole command line is 32,767) or 64 KiB elsewhere
+  (Linux allows 128 KiB for one argument), or a first argument that is the helper's own
+  `--finish-update`.
 
 ## Test mode
 
