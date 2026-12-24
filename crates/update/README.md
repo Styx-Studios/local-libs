@@ -90,8 +90,10 @@ lock waits for nothing (the app crashed or was killed): the next window calls it
 
 ## Calling the update off from the keyboard
 
-The strip never takes the keyboard focus: the app keeps it. Tab reaches CALL OFF and the X (its
-accessible name is "Call off the update"). An app can also offer it as a command or menu item that
+The strip never takes the keyboard focus: the app keeps it. Tab reaches its button (CANCEL or CALL
+OFF) and the X (its accessible name is "Cancel the update" or "Call off the update"), and Enter or
+Space presses them. Esc never ends an update: it answers only the modal cards (LATER on the offer,
+close on a result), and only while the card is the topmost modal. An app can also offer it as a command or menu item that
 calls `Updater::call_off()`, which does what CALL OFF does and returns false when no update waits.
 
 ## Logs

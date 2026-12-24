@@ -16,7 +16,7 @@ pub enum StartupPromptResponse {
     /// User chose to download manually via browser.
     Download,
     /// User dismissed the dialog for now (LATER, the X or Esc), or is closing the app's window.
-    /// While an update installs it cancels that update (CANCEL, the X, or Esc while CANCEL has the focus).
+    /// While an update installs it cancels that update (CANCEL or the X, never Esc).
     Later,
 }
 
@@ -241,9 +241,9 @@ impl StartupPrompt {
                                     .corner_radius(egui::CornerRadius::ZERO)
                                     .min_size(Vec2::new(80.0, 24.0));
                                 let call_off = ui.add(call_off);
-                                // Esc calls it off only from the strip's own button: otherwise it
-                                // belongs to the app (its close dialog's Cancel, above all).
-                                if call_off.clicked() || escape_on(&call_off) {
+                                // Never Esc, not even with the focus here: the strip is in the app's
+                                // Tab order, and Esc pressed out of habit would undo the update unnoticed.
+                                if call_off.clicked() {
                                     response = StartupPromptResponse::Later;
                                 }
                                 let (rect, close) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
@@ -328,13 +328,6 @@ fn window_closing(ctx: &egui::Context) -> bool {
 /// Takes an Esc pressed in this frame.
 fn take_escape(ctx: &egui::Context) -> bool {
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-}
-
-/// Takes an Esc pressed while `button` had the focus. egui drops the focus on Esc before anything
-/// is drawn, so the focus of the frame before counts.
-fn escape_on(button: &egui::Response) -> bool {
-    let focused = button.has_focus() || button.ctx.memory(|m| m.had_focus_last_frame(button.id));
-    focused && take_escape(&button.ctx)
 }
 
 /// The card's content width: 400, but never wider than the window minus the card's own margins and stroke
@@ -1519,19 +1512,34 @@ mod tests {
         assert_eq!(press(true, &mut |ctx| prompt.show(ctx) == StartupPromptResponse::Later), (0, true), "installing");
     }
 
-    /// The strip's CALL OFF, reached with Tab, takes Esc.
+    /// Esc never ends an update under way, not even with the focus on the strip's button, where a
+    /// press out of habit would undo it unnoticed; Enter and Space on the button do.
     #[test]
-    fn esc_on_call_off_calls_the_update_off() {
+    fn esc_never_cancels_from_the_strip_and_enter_does() {
         let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-        let ctx = dark_context();
-        let mut prompt = waiting_prompt();
-        frame(&ctx, &mut prompt, Vec::new());
-        frame(&ctx, &mut prompt, Vec::new());
-        let (response, _) = frame(&ctx, &mut prompt, vec![key(Key::Escape)]);
-        assert_eq!(response, StartupPromptResponse::Pending, "without the focus Esc is the app's");
-        frame(&ctx, &mut prompt, vec![key(Key::Tab)]);
-        let (response, _) = frame(&ctx, &mut prompt, vec![key(Key::Escape)]);
-        assert_eq!(response, StartupPromptResponse::Later);
+        let mut installing = prompt_for(true);
+        installing.is_installing = true;
+        for (what, strip) in [("CALL OFF", waiting_prompt()), ("CANCEL", installing)] {
+            // The strip's button, then its X.
+            for tabs in [1, 2] {
+                for (press, expected) in [
+                    (Key::Escape, StartupPromptResponse::Pending),
+                    (Key::Enter, StartupPromptResponse::Later),
+                    (Key::Space, StartupPromptResponse::Later),
+                ] {
+                    let ctx = dark_context();
+                    let mut prompt = strip.clone();
+                    frame(&ctx, &mut prompt, Vec::new());
+                    frame(&ctx, &mut prompt, Vec::new());
+                    for _ in 0..tabs {
+                        frame(&ctx, &mut prompt, vec![key(Key::Tab)]);
+                    }
+                    assert!(ctx.memory(|m| m.focused()).is_some(), "{what}: Tab reached nothing");
+                    let (response, _) = frame(&ctx, &mut prompt, vec![key(press)]);
+                    assert_eq!(response, expected, "{what}, {tabs} Tab, {press:?}");
+                }
+            }
+        }
     }
 
     /// Clicks the app's button at the corner of the window, outside the card `show` draws: whether
