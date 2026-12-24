@@ -671,12 +671,7 @@ mod tests {
             );
             Some(phase.to_owned())
         };
-        let ending = |phase| SessionEnding {
-            phase,
-            close_app: false,
-            critical: false,
-            log_off: false,
-        };
+        let ending = SessionEnding::new;
 
         integration.session_ending(&mut app, None, &ending(SessionEndPhase::Query));
         assert_eq!(work_on_disk().as_deref(), Some("Query"));

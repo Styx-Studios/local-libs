@@ -231,7 +231,9 @@ pub trait App {
     /// no other notice: [`Self::on_exit`] is not called, and neither [`Self::logic`] nor
     /// [`Self::ui`] may run again.
     ///
-    /// Called once per phase, however many windows the app has, hidden windows included:
+    /// Called for each phase, hidden windows included. The system asks all the windows of the app
+    /// one phase at a time, and that is one call per phase; should it take each window through all
+    /// of them in turn, it is one per window. So handling a phase twice must do no harm:
     /// * [`SessionEndPhase::Query`]: the session is about to end.
     /// * [`SessionEndPhase::Ending`]: it is ending.
     /// * [`SessionEndPhase::Cancelled`]: it was called off, and the app goes on.
@@ -245,6 +247,8 @@ pub trait App {
     ///   and again at `Ending` if it changed: `Ending` may come without a `Query`.
     /// * Don't treat it as closing: the session can still go on, so don't discard a recovery copy,
     ///   delete temporary files or drop the document.
+    /// * Don't panic: this runs inside the system's message, and with `panic = "abort"` the process
+    ///   ends right here, before [`Self::save`]. Handle every error.
     /// * Don't open a dialog, and don't ask the user anything: nobody will answer it.
     /// * Don't send [`egui::ViewportCommand::CancelClose`]: there is no close to cancel, and
     ///   viewport commands only run in a later frame, which may not come.

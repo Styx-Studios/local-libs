@@ -41,8 +41,12 @@ mod windows {
     ];
 
     fn expected_events() -> Vec<SessionEnding> {
-        let event =
-            |phase, critical, log_off| SessionEnding { phase, close_app: false, critical, log_off };
+        let event = |phase, critical, log_off| {
+            let mut event = SessionEnding::new(phase);
+            event.critical = critical;
+            event.log_off = log_off;
+            event
+        };
         vec![
             event(SessionEndPhase::Query, false, false),
             event(SessionEndPhase::Cancelled, false, false),

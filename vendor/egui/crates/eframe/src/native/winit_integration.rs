@@ -118,7 +118,7 @@ pub trait WinitApp {
 
     /// Tell the app about the end of the user's session, and save its state before returning.
     ///
-    /// Called once per phase, see [`super::session_end::SessionEndPhases`].
+    /// Called for each new phase, see [`super::session_end::SessionEndPhases`].
     fn session_ending(&mut self, ending: &winit::event::SessionEnding);
 
     fn run_ui_and_paint(

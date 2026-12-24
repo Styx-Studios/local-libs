@@ -84,7 +84,10 @@ process: `App::save` and `App::on_exit` did not run. Now, for each phase of wini
    stays. A temporary file left by a killed process goes at a later start, once it is an hour old.
 
 `App::on_exit` is not called: the session may still go on. Nothing is repainted. Every window gets the
-messages, hidden ones too (an app in the tray), and `SessionEndPhases` lets each phase through once.
+messages, hidden ones too (an app in the tray), and `SessionEndPhases` drops the
+repetitions of a phase in a row: one report per phase, as long as Windows takes all the windows through
+one phase before the next. If it took them one by one (`Query`, `Ending`, `Query`, `Ending`), each window's
+would be reported; the save is idempotent, and dropping a real one would lose work.
 Both renderers go through the same `EpiIntegration::session_ending`.
 
 **For the author of an app.** Implement `on_session_end` when there is work that `App::save` does not
@@ -96,6 +99,8 @@ write (a document, a recovery copy):
   (they run in a later frame, which may not come); wait for another thread that may take long or need
   this one; call COM objects of other threads or processes (Windows refuses, the message being sent
   from another process).
+- Don't panic, in it or in `App::save`: it runs inside the window procedure, and an app with
+  `panic = "abort"` in release (Image and Keys) ends right there, with nothing saved.
 - Don't treat it as a close: keep the recovery copy and the document open. After `Cancelled` the app
   goes on as if nothing had happened.
 - An installer that needs a file in use sends the same messages with `close_app` set.
@@ -105,7 +110,7 @@ write (a document, a recovery copy):
 **Files.** `egui-winit/src/lib.rs`: the opt-in for every window (`with_session_end_events`, in
 `create_winit_window_attributes_with_startup_notify`) and the variant in the two exhaustive matches.
 `eframe/src/epi.rs`: `on_session_end`, `finish_flush`, the re-export of `SessionEnding` and
-`SessionEndPhase`. `egui-winit/src/window_settings.rs`: the minimized window. `eframe/src/native/`: `session_end.rs` (one report per phase), `run.rs` (the event is
+`SessionEndPhase`. `egui-winit/src/window_settings.rs`: the minimized window. `eframe/src/native/`: `session_end.rs` (which reports are new), `run.rs` (the event is
 taken before anything else sees it), `winit_integration.rs`, `glow_integration.rs` and
 `wgpu_integration.rs` (`WinitApp::session_ending`), `epi_integration.rs`, `file_storage.rs`.
 

@@ -471,6 +471,8 @@ pub enum WindowEvent {
 }
 
 /// How far the end of the user's session is. See [`WindowEvent::SessionEnding`].
+///
+/// Exhaustive on purpose: a new phase must make every app decide what to do in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionEndPhase {
     /// The session is about to end; it can still be called off.
@@ -487,6 +489,7 @@ pub enum SessionEndPhase {
 ///
 /// With every flag `false` the system is shutting down or restarting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct SessionEnding {
     pub phase: SessionEndPhase,
 
@@ -499,6 +502,13 @@ pub struct SessionEnding {
 
     /// The user is signing out (`ENDSESSION_LOGOFF`).
     pub log_off: bool,
+}
+
+impl SessionEnding {
+    /// A `phase` with every flag `false`, for the tests of an app.
+    pub const fn new(phase: SessionEndPhase) -> Self {
+        Self { phase, close_app: false, critical: false, log_off: false }
+    }
 }
 
 /// Identifier of an input device.
