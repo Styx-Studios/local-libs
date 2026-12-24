@@ -1,23 +1,29 @@
 //! The OpenGL driver tried in a copy of the app: when it is, what each answer does to the starts, and
-//! what a copy that ends well, dies or hangs answers. The copies here are this test program;
+//! what is learned from a copy that answers, ends or hangs. The copies here are this test program;
 //! `tests/opengl_probe.rs` is a whole app with the real driver.
 
 use super::{
     launch::{Build, Failure, configured, start},
     launch_tests::{Blank, GPU, LINUX_BUILD, WARP, WINDOWS, WINDOWS_BUILD, backends_of, graphics_error},
-    opengl::{Answer, FLAG, LOADED, LOADED_NO_ADAPTER, is_request},
+    opengl::{ADAPTER, Answer, FLAG, NO_ADAPTER, is_request, read_answer},
     record::Record,
     record_tests::Folder,
     *,
 };
-use std::{cell::Cell, ffi::OsString, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    io::{self, Read},
+    rc::Rc,
+    time::Duration,
+};
 
 const X86: Platform = Platform::Windows { dx12_graphics: false };
 const DX12: Backends = Backends::DX12;
 const GL: Backends = Backends::GL;
 const BOTH: Backends = Backends::DX12.union(Backends::GL);
 const LOADS: Answer = Answer::Loads { adapter: true };
-const DIED: Answer = Answer::Died(Some(0xc000_0005_u32.cast_signed()));
+const ENDED: Answer = Answer::Ended(Some(0xc000_0005_u32.cast_signed()));
 const STUCK: Answer = Answer::Stuck(Duration::from_secs(10));
 
 fn unasked() -> Answer {
@@ -95,7 +101,7 @@ fn an_opengl_that_does_not_load_is_in_no_start_and_in_the_list_of_what_was_tried
         // Nothing else draws in a 32-bit build.
         (X86, &[], &[], &[GL]),
     ] {
-        for answer in [DIED, STUCK, Answer::Died(None), Answer::Died(Some(0))] {
+        for answer in [ENDED, STUCK, Answer::Ended(None), Answer::Ended(Some(0))] {
             let run = run(platform, None, found, Some(answer.clone()));
             assert_eq!((run.starts.as_slice(), run.asked), (expected, 1), "{platform:?} {found:?} {answer:?}");
             let failure = run.failure.expect("nothing opened");
@@ -109,12 +115,12 @@ fn an_opengl_that_does_not_load_is_in_no_start_and_in_the_list_of_what_was_tried
 #[test]
 fn the_driver_is_not_tried_where_opengl_is_not_the_librarys_choice() {
     for chosen in [GL, BOTH, DX12] {
-        let run = run(WINDOWS, Some(chosen), &[WARP], Some(DIED));
+        let run = run(WINDOWS, Some(chosen), &[WARP], Some(ENDED));
         assert_eq!((run.starts, run.asked), (vec![chosen], 0), "WGPU_BACKEND chose");
     }
-    let elsewhere = run(Platform::Other, None, &[], Some(DIED));
+    let elsewhere = run(Platform::Other, None, &[], Some(ENDED));
     assert_eq!((elsewhere.starts.len(), elsewhere.asked), (1, 0), "off Windows");
-    let own_instance = run_configured(WINDOWS_BUILD, Some(DIED), |options| {
+    let own_instance = run_configured(WINDOWS_BUILD, Some(ENDED), |options| {
         set_backends(options, Backends::empty());
         launch::Configured { choice: None, chosen_by_user: false }
     });
@@ -142,9 +148,9 @@ fn the_record_has_the_answer_in_one_line_before_the_start_it_decides() {
     for (answer, line) in [
         (LOADS, "it loads ("),
         (Answer::Loads { adapter: false }, "nothing failed, and it has no adapter ("),
-        (DIED, "it ended the copy (exit code 0xc0000005); OpenGL is left out ("),
-        (Answer::Died(Some(101)), "it ended the copy (exit code 101); OpenGL is left out ("),
-        (STUCK, "still loading after 10s, and the copy was ended; OpenGL is left out ("),
+        (ENDED, "the copy ended before answering (exit code 0xc0000005); OpenGL is left out ("),
+        (Answer::Ended(Some(101)), "the copy ended before answering (exit code 101); OpenGL is left out ("),
+        (STUCK, "no answer after 10s, and the copy was ended; OpenGL is left out ("),
         (unasked(), "not known, the copy did not run (no such file); OpenGL stays ("),
     ] {
         let record = run(WINDOWS, None, &[WARP], Some(answer)).record;
@@ -155,16 +161,26 @@ fn the_record_has_the_answer_in_one_line_before_the_start_it_decides() {
         assert!(lines[place + 1].starts_with("Start 1: DirectX 12"), "{record}");
         assert_eq!(record.matches("OpenGL driver").count(), 1, "{record}");
     }
-    let record = run(X86, None, &[], Some(DIED)).record;
+    let record = run(X86, None, &[], Some(ENDED)).record;
     assert!(record.ends_with("\nNo start: nothing is left to draw the window\n"), "{record}");
 }
 
 #[test]
 fn the_message_says_what_became_of_opengl() {
     for (platform, found, answer, listed) in [
-        (WINDOWS, &[WARP][..], DIED, "- OpenGL: the video driver ended the process that loaded it (exit code 0xc0000005)\n- DirectX 12: "),
-        (WINDOWS, &[WARP], STUCK, "- OpenGL: the video driver did not finish loading in 10s\n- DirectX 12: "),
-        (X86, &[], DIED, "- OpenGL: the video driver ended the process that loaded it (exit code 0xc0000005)\n\nUpdating the video driver"),
+        (
+            WINDOWS,
+            &[WARP][..],
+            ENDED,
+            "- OpenGL: the process that tried the OpenGL driver ended before answering (exit code 0xc0000005)\n- DirectX 12: ",
+        ),
+        (WINDOWS, &[WARP], STUCK, "- OpenGL: the process that tried the OpenGL driver did not answer in 10s\n- DirectX 12: "),
+        (
+            X86,
+            &[],
+            ENDED,
+            "- OpenGL: the process that tried the OpenGL driver ended before answering (exit code 0xc0000005)\n\nUpdating the video driver",
+        ),
     ] {
         let failure = run(platform, None, found, Some(answer)).failure.expect("nothing opened");
         let message = notice::body(&FailureText::default(), "Test App", WINDOWS_BUILD, &failure, None);
@@ -182,14 +198,44 @@ fn only_the_argument_alone_is_a_request() {
     }
 }
 
-#[test]
-fn only_a_copy_that_got_to_the_end_answers_for_the_driver() {
-    assert_eq!(Answer::of_exit(Some(LOADED)), LOADS);
-    assert_eq!(Answer::of_exit(Some(LOADED_NO_ADAPTER)), Answer::Loads { adapter: false });
-    // 0 and 2 are what an app that opened, or refused the argument, ends with.
-    for code in [None, Some(0), Some(1), Some(2), Some(101), Some(0xc000_0005_u32.cast_signed())] {
-        assert_eq!(Answer::of_exit(code), Answer::Died(code));
+/// The pipe as a driver may leave it, given `at_a_time` bytes for each read.
+struct Pipe<'a> {
+    left: &'a [u8],
+    at_a_time: usize,
+}
+
+impl Read for Pipe<'_> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let most = self.at_a_time.min(into.len());
+        self.left.read(&mut into[..most])
     }
+}
+
+#[test]
+fn only_a_whole_line_is_an_answer() {
+    let long = "x".repeat(1000);
+    for (written, answer) in [
+        (format!("\n{ADAPTER}\n"), Some(true)),
+        (format!("\n{NO_ADAPTER}\n"), Some(false)),
+        (format!("{ADAPTER}\n"), Some(true)),
+        (format!("a driver's\noutput{long}\n{ADAPTER}\nand more"), Some(true)),
+        (format!("{NO_ADAPTER}\n{ADAPTER}\n"), Some(false)),
+        (String::new(), None),
+        ("\n\n\n".into(), None),
+        // Cut short, or with something around it.
+        (ADAPTER.into(), None),
+        (format!("{}\n", &ADAPTER[..ADAPTER.len() - 1]), None),
+        (format!("{ADAPTER}s\n"), None),
+        (format!("{ADAPTER}{long}\n"), None),
+        (format!("{long}{ADAPTER}\n"), None),
+        (format!(" {ADAPTER}\n"), None),
+    ] {
+        for at_a_time in [1, 7, 256] {
+            assert_eq!(read_answer(Pipe { left: written.as_bytes(), at_a_time }), answer, "{written:?}, {at_a_time} at a time");
+        }
+    }
+    let not_text = [b"\xff\xfe\0\n", ADAPTER.as_bytes(), b"\n"].concat();
+    assert_eq!(read_answer(not_text.as_slice()), Some(true));
 }
 
 /// Copies that are this test program, told what to do by their environment.
@@ -198,14 +244,25 @@ mod copies {
     use super::*;
     use crate::graphics::{
         answer_opengl_probe,
-        opengl::{GUARD, OpenGlProbe, ask},
+        opengl::{GUARD, OpenGlProbe, answer, ask, opengl_has_an_adapter},
     };
-    use std::{fs::File, io::Write, os::windows::fs::OpenOptionsExt, path::Path, process::Command, time::Instant};
+    use std::{
+        fs::File,
+        io::Write,
+        os::windows::fs::OpenOptionsExt,
+        path::{Path, PathBuf},
+        process::{Command, exit},
+        thread::sleep,
+        time::Instant,
+    };
 
     const ROLE: &str = "CRAFT_PLATFORM_TEST_COPY";
     const HELD: &str = "CRAFT_PLATFORM_TEST_COPY_HOLDS";
-    /// Of a test that waits for the end of a copy that does end.
+    /// Of a test that waits for something that does come, on however slow a machine.
     const PLENTY: Duration = Duration::from_secs(60);
+    /// What a copy that hangs waits for. It is ended long before.
+    const HANGS: Duration = Duration::from_secs(150);
+    const FAULT: i32 = 0xc000_0005_u32.cast_signed();
 
     fn copy(role: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().expect("this program"));
@@ -213,58 +270,153 @@ mod copies {
         command
     }
 
+    /// Writes as a driver would, past the test runner's capture.
+    fn write(text: &str) {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()).expect("stdout");
+    }
+
+    /// Opens a file that nobody else can open while this process lives.
+    fn hold() -> File {
+        let path = std::env::var_os(HELD).expect("the file");
+        let mut held = File::options().write(true).create_new(true).share_mode(0).open(path).expect("the file");
+        held.write_all(b"held").expect("the file");
+        held
+    }
+
+    /// The file for a copy to [`hold`].
+    fn to_hold(folder: &Folder) -> PathBuf {
+        let held = folder.file().with_file_name("held");
+        std::fs::create_dir_all(held.parent().expect("a folder")).expect("a folder");
+        held
+    }
+
+    /// Whether the copy that held `path` is gone, or goes soon: ending a process takes the system a moment.
+    fn let_go(path: &Path) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < PLENTY {
+            if std::fs::read(path).is_ok_and(|text| text == b"held") {
+                return true;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     /// What the copies run; nothing in any other run.
     #[test]
     fn a_copy() {
         let Ok(role) = std::env::var(ROLE) else { return };
+        // Nothing here calls `abort`, or faults: Windows would log an error of this program in every run.
+        let never = || exit(99);
         match role.as_str() {
-            "loads" => std::process::exit(LOADED),
-            "has no adapter" => std::process::exit(LOADED_NO_ADAPTER),
-            "faults" => std::process::exit(0xc000_0005_u32.cast_signed()),
-            "aborts" => std::process::abort(),
+            "is the real one" => exit(answer(HANGS, never, opengl_has_an_adapter)),
+            "has an adapter" => exit(answer(HANGS, never, || true)),
+            "has no adapter" => exit(answer(HANGS, never, || false)),
+            "answers and faults" => {
+                answer(HANGS, never, || true);
+                exit(FAULT);
+            }
+            "answers and hangs" => {
+                let _held = hold();
+                answer(HANGS, never, || true);
+                sleep(HANGS);
+            }
+            "faults" => exit(FAULT),
+            "ends well and says nothing" => exit(0),
+            "writes something else" => {
+                // More than a pipe holds.
+                for _ in 0..20_000 {
+                    write("a driver's own output\n");
+                }
+                write(ADAPTER);
+                exit(0);
+            }
+            "never stops writing" => {
+                let _held = hold();
+                loop {
+                    write("a driver's own output");
+                }
+            }
             // An app that opened in the place of the copy, and got as far as its own probe.
             "is the app" => {
                 let refused = matches!(answer_opengl_probe().ask(), Answer::Unasked(_));
-                std::process::exit(if refused { 40 } else { 41 });
+                exit(if refused { 40 } else { 41 });
             }
             "hangs" => {
-                // Nobody else opens the file while this process lives.
-                let held = std::env::var_os(HELD).expect("the file");
-                let mut held = File::options().write(true).create_new(true).share_mode(0).open(held).expect("the file");
-                held.write_all(b"held").expect("the file");
-                std::thread::sleep(PLENTY);
+                let _held = hold();
+                sleep(HANGS);
             }
+            "is left alone" => exit(answer(
+                Duration::from_millis(200),
+                || exit(77),
+                || {
+                    sleep(HANGS);
+                    true
+                },
+            )),
             role => panic!("no such role: {role}"),
         }
     }
 
     #[test]
-    fn a_copy_that_ends_answers_with_its_exit_code() {
-        for (role, answer) in [
-            ("loads", LOADS),
+    fn what_counts_is_the_answer_and_not_how_the_copy_ends() {
+        for (role, expected) in [
+            ("has an adapter", LOADS),
             ("has no adapter", Answer::Loads { adapter: false }),
-            ("faults", DIED),
-            // `abort` is a fast fail: STATUS_STACK_BUFFER_OVERRUN.
-            ("aborts", Answer::Died(Some(0xc000_0409_u32.cast_signed()))),
+            ("answers and faults", LOADS),
+            ("faults", ENDED),
+            ("ends well and says nothing", Answer::Ended(Some(0))),
+            ("writes something else", Answer::Ended(Some(0))),
             // A panic.
-            ("", Answer::Died(Some(101))),
+            ("", Answer::Ended(Some(101))),
         ] {
-            assert_eq!(ask(&mut copy(role), PLENTY), answer, "{role:?}");
+            assert_eq!(ask(&mut copy(role), PLENTY), expected, "{role:?}");
+        }
+    }
+
+    /// The driver of this computer, which used to fault while OpenGL was taken down, 2 times in 100. At that
+    /// rate one run of this sees it 95 times in 100 (1 - 0.98^150); at 1 in 100, 78 times.
+    #[test]
+    fn a_good_driver_is_good_every_time() {
+        for time in 1..=150 {
+            let answer = ask(&mut copy("is the real one"), PLENTY);
+            // A build machine may have no OpenGL that wgpu takes.
+            assert!(matches!(answer, Answer::Loads { .. }), "time {time}: {answer:?}");
         }
     }
 
     #[test]
-    fn a_copy_that_hangs_is_ended_at_the_deadline() {
+    fn a_copy_that_answered_is_ended_at_once() {
         let folder = Folder::new();
-        let held = folder.file().with_file_name("held");
-        std::fs::create_dir_all(held.parent().expect("a folder")).expect("a folder");
-        let deadline = Duration::from_secs(5);
+        let held = to_hold(&folder);
         let started = Instant::now();
-        let answer = ask(copy("hangs").env(HELD, &held), deadline);
-        let took = started.elapsed();
-        assert_eq!(answer, Answer::Stuck(deadline));
-        assert!(took >= deadline && took < deadline + Duration::from_secs(5), "{took:?}");
-        assert_eq!(std::fs::read(&held).expect("the copy is still there, or never ran"), b"held");
+        assert_eq!(ask(copy("answers and hangs").env(HELD, &held), PLENTY), LOADS);
+        assert!(started.elapsed() < PLENTY, "it waited for the copy: {:?}", started.elapsed());
+        assert!(let_go(&held), "the copy is still there");
+    }
+
+    #[test]
+    fn a_copy_that_does_not_answer_is_ended_at_the_deadline() {
+        for role in ["hangs", "never stops writing"] {
+            let folder = Folder::new();
+            let held = to_hold(&folder);
+            // A slow machine may not get the copy as far as the file in the first of them.
+            let deadline = [3, 15, 60].map(Duration::from_secs).into_iter().find(|&deadline| {
+                let started = Instant::now();
+                assert_eq!(ask(copy(role).env(HELD, &held), deadline), Answer::Stuck(deadline), "{role:?}");
+                let took = started.elapsed();
+                assert!(took >= deadline && took < deadline + Duration::from_secs(30), "{role:?}: {took:?}");
+                held.exists()
+            });
+            assert!(deadline.is_some(), "{role:?}: the copy never ran");
+            assert!(let_go(&held), "{role:?}: the copy is still there");
+        }
+    }
+
+    #[test]
+    fn a_copy_whose_app_is_gone_ends_by_itself() {
+        assert_eq!(ask(&mut copy("is left alone"), PLENTY), Answer::Ended(Some(77)));
     }
 
     #[test]
@@ -276,7 +428,7 @@ mod copies {
 
     #[test]
     fn whatever_opens_in_the_place_of_the_copy_starts_no_other() {
-        assert_eq!(ask(&mut copy("is the app"), PLENTY), Answer::Died(Some(40)));
+        assert_eq!(ask(&mut copy("is the app"), PLENTY), Answer::Ended(Some(40)));
         assert!(matches!(OpenGlProbe { inside: true }.ask(), Answer::Unasked(_)));
         assert!(std::env::var_os(GUARD).is_none() && !answer_opengl_probe().inside, "this process is no copy");
     }

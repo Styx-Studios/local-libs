@@ -87,8 +87,8 @@ impl Launch {
     ///
     /// The copy runs at most once per opening, and only when OpenGL is about to be used: never on a
     /// computer that draws with a DirectX 12 GPU (unless that start fails), when `WGPU_BACKEND` chose, or
-    /// in an app that brings an instance of its own. When the driver ends the copy, or is still loading
-    /// after 10 seconds, the starts go on without OpenGL, on whatever DirectX 12 has (WARP, usually), and
+    /// in an app that brings an instance of its own. When the copy ends without answering, or has not
+    /// answered after 10 seconds, the starts go on without OpenGL, on whatever DirectX 12 has (WARP, usually), and
     /// the message of a window that never opens lists it among what was tried. When the copy can't be
     /// started, OpenGL stays, as without this.
     pub fn probe_opengl(mut self, probe: OpenGlProbe) -> Self {
