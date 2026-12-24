@@ -2015,20 +2015,56 @@ mod tests {
         assert!(requests.lock().unwrap().is_empty(), "it asked for the download");
     }
 
-    /// The helper's last step gives the program its arguments. `cmd` stands in for the app: asked
-    /// to, it makes a folder; without arguments it only ends.
+    /// Where the program that [`the_app_is_started_with_its_arguments`] starts writes what it got.
+    #[cfg(windows)]
+    const STARTED_DIR: &str = "CRAFT_UPDATE_STARTED_DIR";
+
+    /// The helper's last step gives the program its arguments, whole. This test's own program stands
+    /// in for the app, told by them to run [`the_app_that_is_started`]. A process in between carries
+    /// the folder in its environment, which the started program inherits.
     #[cfg(windows)]
     #[test]
     fn the_app_is_started_with_its_arguments() {
+        // The test runner only takes Unicode arguments, and leaves those after `--` to the test.
+        let sent: Vec<OsString> = ["--exact", "self_update::tests::the_app_that_is_started", "--"]
+            .map(OsString::from)
+            .into_iter()
+            .chain(awkward_args().into_iter().filter(|a| a.to_str().is_some()))
+            .collect();
+        if let Some(dir) = std::env::var_os(STARTED_DIR) {
+            // Once: a start that lost the arguments runs every test, this one again.
+            if std::fs::File::create_new(Path::new(&dir).join("once")).is_ok() {
+                assert_eq!(start_again(&std::env::current_exe().unwrap(), &sent), Ok(()));
+            }
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        let made = dir.path().join("made");
-        let args = [OsString::from("/d"), "/c".into(), "mkdir".into(), made.clone().into()];
-        assert_eq!(start_again(&system_program("cmd.exe"), &args), Ok(()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "self_update::tests::the_app_is_started_with_its_arguments"])
+            .env(STARTED_DIR, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let got = dir.path().join("got.json");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !made.is_dir() && std::time::Instant::now() < deadline {
+        while !got.is_file() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(made.is_dir(), "the program got no arguments");
+        let got: Vec<String> = serde_json::from_slice(&std::fs::read(&got).expect("the started program wrote nothing")).unwrap();
+        assert_eq!(got.into_iter().map(OsString::from).collect::<Vec<_>>(), sent);
+    }
+
+    /// The program [`the_app_is_started_with_its_arguments`] starts; nothing in any other run.
+    #[cfg(windows)]
+    #[test]
+    fn the_app_that_is_started() {
+        let Some(dir) = std::env::var_os(STARTED_DIR) else { return };
+        let got: Vec<String> = std::env::args().skip(1).collect();
+        // Whole or not there at all; a folder already gone isn't made again.
+        let part = Path::new(&dir).join("part");
+        if std::fs::write(&part, serde_json::to_vec(&got).unwrap()).is_ok() {
+            std::fs::rename(&part, Path::new(&dir).join("got.json")).unwrap();
+        }
     }
 
     /// The length counted is the one Windows gets, and the longest list let through still starts.
