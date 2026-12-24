@@ -548,7 +548,7 @@ fn load_default_egui_icon() -> egui::IconData {
 const STORAGE_EGUI_MEMORY_KEY: &str = "egui";
 
 #[cfg(feature = "persistence")]
-const STORAGE_WINDOW_KEY: &str = "window";
+pub(super) const STORAGE_WINDOW_KEY: &str = "window";
 
 pub fn load_window_settings(_storage: Option<&dyn epi::Storage>) -> Option<WindowSettings> {
     profiling::function_scope!();

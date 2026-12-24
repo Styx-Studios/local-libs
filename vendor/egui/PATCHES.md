@@ -110,6 +110,11 @@ session. The tests are the `session_end` ones of `cargo test -p eframe --lib` wi
 without W45: to build here, give cargo the vendored one
 (`--config "patch.crates-io.winit.path='<path to libs/winit>'"`).
 
+`run.rs` + `session_end_tests.rs` run each real renderer in a child process, with its hidden window and
+its painter, from the message to the window geometry and the app's data on disk. wgpu uses the software
+adapter of Windows (feature `wgpu`, for its DX12 backend); glow needs an OpenGL driver, and without one
+(the CI) its test prints `NOT TESTED` and passes.
+
 ## Local migration follow-ups (not yet committed)
 
 ### Local E4/P2b: bounded asynchronous Wayland clipboard and PRIMARY bridge
