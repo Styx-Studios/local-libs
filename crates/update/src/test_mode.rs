@@ -8,8 +8,9 @@
 //! Unlike the switches a release build ignores (`CRAFT_UPDATE_DEV` and the pretend versions), this
 //! one holds in a release build: a window test runs the published program. It can only turn updates
 //! off, never make the app believe, fetch or run anything. What it could be misused for is keeping
-//! an app old, so it is never silent: the check at start and Check for Updates both answer
-//! `Status::Failed` with [`refuse`]'s text, which names the variable.
+//! an app old, so a check the user asks for never says "up to date": it answers `Status::Failed`
+//! with [`refuse`]'s text, which names the variable. The start only logs it: some apps open a
+//! window for a failed check, which would cover the test.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
