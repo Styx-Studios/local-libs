@@ -1,4 +1,4 @@
-//! Craft suite patch (S2): the end of the user's session, reported once per phase.
+//! Craft suite patch (S2): one report per phase for all the windows.
 
 use winit::{event::SessionEndPhase, window::WindowId};
 
@@ -16,6 +16,10 @@ impl SessionEndPhases {
     ///
     /// A window reports each phase once, so the same phase again from the window that opened it is
     /// a new round (a `Query` whose outcome never came), and counts.
+    ///
+    /// Only repetitions in a row are dropped. A system that took each window through `Query` and
+    /// `Ending` before the next would have every one of them reported: that cannot be told from a
+    /// new round, and saving once more is harmless, while missing the last chance to save is not.
     pub(super) fn is_new(&mut self, window_id: WindowId, phase: SessionEndPhase) -> bool {
         let repeated = self
             .current
@@ -59,6 +63,15 @@ mod tests {
         ];
         for (i, (window, phase, new)) in reports.into_iter().enumerate() {
             assert_eq!(phases.is_new(window, phase), new, "report {i}: {phase:?}");
+        }
+    }
+
+    #[test]
+    fn windows_taken_through_the_phases_one_by_one_are_all_reported() {
+        let [a, b] = [1_u64, 2].map(WindowId::from);
+        let mut phases = SessionEndPhases::default();
+        for (window, phase) in [(a, Query), (a, Ending), (b, Query), (b, Ending)] {
+            assert!(phases.is_new(window, phase), "{window:?} {phase:?}");
         }
     }
 

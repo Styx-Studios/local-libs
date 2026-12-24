@@ -1344,12 +1344,7 @@ mod tests {
         use winit::event::{SessionEndPhase, SessionEnding};
 
         let mut wrapper = WinitAppWrapper::new(SessionEndProbe::default(), true);
-        let ending = |phase| SessionEnding {
-            phase,
-            close_app: false,
-            critical: false,
-            log_off: true,
-        };
+        let ending = SessionEnding::new;
         let phases = [SessionEndPhase::Query, SessionEndPhase::Ending];
         for phase in phases {
             for window in [1_u64, 2, 3] {
