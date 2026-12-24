@@ -227,9 +227,16 @@ impl Updater {
     }
 
     /// Dismisses an update that is offered, as its LATER does: nothing is recorded, and the next
-    /// check offers it again. For an app about to open an [`egui::Window`] of its own, which the
-    /// offer would cover (a quit command that asks to save first). False when none is offered; an
-    /// update that installs or waits for the app to close is left alone.
+    /// start or requested check offers it again. An update that installs or waits for the app to
+    /// close is left alone, so it can be called at any time. An app calls it:
+    ///
+    /// - before it opens an [`egui::Window`] of its own, which the offer would cover (a quit or
+    ///   close-document command that asks to save first);
+    /// - when it holds back a close in a pass where it draws no card, or that it discards: the card
+    ///   steps aside by itself only in the pass that sees the request.
+    ///
+    /// The result of a requested check is another card: [`Self::dismiss_status`] ends that one.
+    /// The answer, whether an offer was there, is only information.
     pub fn dismiss_offer(&mut self) -> bool {
         let offered = self.install.is_none() && self.prompt.as_ref().is_some_and(|prompt| !prompt.waiting);
         if offered {
