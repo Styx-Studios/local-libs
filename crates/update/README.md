@@ -13,9 +13,17 @@ if the user had asked, so its own "save before closing?" still runs; `Action::Op
 - An app that can hold unsaved work calls `show_if(ctx, can_start)`, with `can_start` false while it
   does. `show(ctx)` is `show_if(ctx, true)`: with it the update is scheduled first, and a close the
   user then cancels leaves the helper waiting for an app that stays open.
-- The cards are `egui::Modal`: the app behind them gets no pointer and no keyboard. A dialog the app
-  opens while a card is up should be an `egui::Modal` too, which goes on top; an `egui::Window` stays
-  under the card until it is answered.
+- The offer and the result of a check are `egui::Modal`: the widgets behind them get no click and no
+  focus. Raw input (`ctx.input(|i| i.key_pressed(..))`) still reaches the app, as with any modal: an
+  app doesn't act on raw keys while `ctx.memory(|m| m.top_modal_layer())` is some layer that isn't
+  the one it draws in.
+- When the user closes the app's window, both step aside in that frame (the offer as with LATER), so
+  the app's "save before closing?" comes on a clear screen. The app does nothing for it.
+- What the crate can't see is a quit command of the app's own (Ctrl+Q). Before opening an
+  `egui::Window` over an offer, call `dismiss_offer()`: the window would stay under it. An
+  `egui::Modal` of the app's goes on top by itself, and takes Esc.
+- While an update downloads and installs, the card is not modal: the app stays usable, its windows
+  open above the card, and Esc cancels the update only while CANCEL has the focus.
 
 ## Restart arguments
 
