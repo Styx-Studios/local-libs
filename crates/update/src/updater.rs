@@ -384,8 +384,8 @@ impl Updater {
     ///
     /// The offer is an [`egui::Modal`]: an [`egui::Window`] the app opens while it is up stays under
     /// it, so the app calls [`Self::dismiss_offer`] first. Not when the user closes the app's window:
-    /// the offer steps aside by itself. The card of an update that installs and the strip of one that
-    /// waits for the app to close are not modal.
+    /// the offer steps aside by itself. An update that installs, or waits for the app to close, is a
+    /// strip in the corner, not modal.
     pub fn show(&mut self, ctx: &egui::Context) -> Action {
         self.show_if(ctx, true)
     }

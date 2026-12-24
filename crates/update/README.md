@@ -22,8 +22,9 @@ if the user had asked, so its own "save before closing?" still runs; `Action::Op
 - What the crate can't see is a quit command of the app's own (Ctrl+Q). Before opening an
   `egui::Window` over an offer, call `dismiss_offer()`: the window would stay under it. An
   `egui::Modal` of the app's goes on top by itself, and takes Esc.
-- While an update downloads and installs, the card is not modal: the app stays usable, its windows
-  open above the card, and Esc cancels the update only while CANCEL has the focus.
+- Only questions and results are cards. An update that downloads and installs, or that waits for the
+  app to close, is the strip in the corner (see "The strip"): the app stays usable, and a window in
+  its middle is never covered. If the installation fails, the card comes back with the reason.
 
 ## Restart arguments
 
@@ -75,14 +76,14 @@ Every window of an app holds a shared lock on `<cache>/window.lock` while it liv
 holds it, nothing is installed under it and no second copy is started. A background agent or an MCP
 server of the same program has no `Updater`, so it never counts.
 
-## The waiting strip
+## The strip
 
-Once an update is scheduled it waits for the app to close. The prompt is then a small strip, not
-modal and with no backdrop: as wide as its text (at most about 340 points), at the right edge and
-48 points above the bottom, so it covers neither the app's bottom bar (status bar, tabs) nor the
-dialogs the app shows in the middle (the "Unsaved Changes" its close asks). It offers CALL OFF and
-the X; Esc calls it off only while CALL OFF has the focus, otherwise Esc stays the app's. A second
-copy of the app sees the same waiting update and says so; calling it off there calls it off for
+From the moment the user accepts an update the prompt is a small strip, not modal and with no
+backdrop: as wide as its text (at most about 360 points), at the right edge and 48 points above the
+bottom, so it covers neither the app's bottom bar (status bar, tabs) nor the dialogs the app shows in
+the middle (the "Unsaved Changes" its close asks). While the update downloads and installs it shows
+the progress indicator and CANCEL; once it is scheduled and waits for the app to close, CALL OFF. The
+X does the same as the button. A second copy of the app sees the same waiting update and says so; calling it off there calls it off for
 every window. It drops the strip once the update is gone (on Linux, a package that now holds the
 release is then offered as a restart). An update said to wait while no window holds the window
 lock waits for nothing (the app crashed or was killed): the next window calls it off at start.
