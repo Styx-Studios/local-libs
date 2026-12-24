@@ -23,6 +23,19 @@ jobs:
           persist-credentials: false
       - run: bash scripts/check-hashes.sh
 
+  format:
+    name: The crates are formatted
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+          components: rustfmt
+      - run: bash scripts/check-format.sh
+
   tests:
     # The crates build inside an app's workspace, so they are tested in the template's: its
     # libs/craft-libs/crates get this checkout's crates and `cargo xtask libs` runs there. A change
