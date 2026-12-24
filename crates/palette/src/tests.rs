@@ -35,6 +35,69 @@ fn a_label_that_starts_with_the_query_comes_first() {
     assert_eq!(filter("zoom", &commands), vec![1, 0]);
 }
 
+/// What the row shows, typed as it is shown, finds the row: the punctuation splits the query as it splits the label.
+#[test]
+fn a_label_typed_as_it_is_shown_finds_its_command() {
+    let labels = [
+        "Tema: Escuro",
+        "Importar/Exportar",
+        "Auto-salvar",
+        "Configurações…",
+        "Colar (sem formatação)",
+        "(Re)abrir",
+        "Zoom: 100%",
+        "Seleção → Início",
+    ];
+    let commands: Vec<Command> = labels.iter().map(|label| Command::new(*label, *label, "Exibir")).collect();
+    for (index, label) in labels.iter().enumerate() {
+        for query in [(*label).to_string(), label.to_uppercase(), format!("  {label} "), format!("{label} exibir")] {
+            assert_eq!(filter(&query, &commands), vec![index], "{query:?}");
+        }
+    }
+    assert_eq!(filter("tema: esc", &commands), vec![0]);
+    assert_eq!(filter("sem formatacao)", &commands), vec![4]);
+}
+
+/// Punctuation between the words, or stuck to them, asks for nothing; the words still have to match.
+#[test]
+fn loose_punctuation_in_the_query_is_ignored() {
+    let commands = commands();
+    for query in ["arquivo - sal", "arquivo / sal", "arquivo > sal…", ": sal", "«sal»", "sal,arq"] {
+        assert_eq!(filter(query, &commands), vec![1], "{query:?}");
+    }
+    assert!(filter("arquivo: xyz", &commands).is_empty());
+    assert!(filter("s-alvar", &commands).is_empty(), "each side of the hyphen is a word of its own");
+}
+
+/// With nothing but punctuation there is no word to look for: the whole list, in the app's order, as when empty.
+#[test]
+fn a_query_of_punctuation_alone_counts_as_empty() {
+    let mut commands = commands();
+    commands.push(Command::new("more", "… mais", "Exibir"));
+    for query in ["", "  ", ":", "…", " - / ", "()"] {
+        assert_eq!(filter(query, &commands), vec![0, 1, 2, 3, 4, 5], "{query:?}");
+    }
+}
+
+/// The label that starts as typed, punctuation included, comes before the ones that only have the words.
+#[test]
+fn a_label_that_starts_with_the_query_and_its_punctuation_comes_first() {
+    let labels = ["Escurecer: outro tema", "Temas escondidos", "Tema: Escuro", "Reabrir (abrir)", "(Re)abrir"];
+    let commands: Vec<Command> = labels.iter().map(|label| Command::new(*label, *label, "Exibir")).collect();
+    assert_eq!(filter("tema: esc", &commands), vec![2, 1, 0]);
+    assert_eq!(filter("(re)ab", &commands), vec![4, 3]);
+}
+
+/// A query without punctuation is ranked by its first word alone, then by the app's order.
+#[test]
+fn the_order_without_punctuation_is_by_the_first_word() {
+    let labels = ["Escurecer: outro tema", "Temas escondidos", "Tema: Escuro", "Tema escuro"];
+    let commands: Vec<Command> = labels.iter().map(|label| Command::new(*label, *label, "Exibir")).collect();
+    assert_eq!(filter("tema esc", &commands), vec![1, 2, 3, 0]);
+    assert_eq!(filter("esc tema", &commands), vec![0, 1, 2, 3]);
+    assert_eq!(filter("exibir tema", &commands), vec![0, 1, 2, 3]);
+}
+
 struct State {
     palette: Palette,
     commands: Vec<Command>,
@@ -68,6 +131,19 @@ fn typing_and_enter_run_the_first_match() {
     harness.run_steps(2);
     assert_eq!(harness.state().ran, vec!["save".to_string()]);
     assert!(!harness.state().palette.is_open());
+}
+
+/// The same through the box: the command's name as the list shows it, typed whole, runs it.
+#[test]
+fn typing_the_name_as_shown_and_enter_run_it() {
+    let mut harness = harness();
+    harness.state_mut().commands.push(Command::new("dark", "Tema: Escuro", "Exibir"));
+    harness.run_steps(2);
+    harness.get_by_role(egui::accesskit::Role::TextInput).type_text("Tema: Escuro");
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert_eq!(harness.state().ran, vec!["dark".to_string()]);
 }
 
 /// The arrows move the selection; a disabled command does not run; Escape closes without running anything.
