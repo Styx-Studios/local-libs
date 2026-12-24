@@ -208,22 +208,40 @@ fn command_row(ui: &mut egui::Ui, command: &Command, selected: bool) -> egui::Re
 }
 
 /// The commands that match `query`, best first: every word of the query must start a word of the label or the
-/// group (case and accents ignored); a label that starts with the query comes first, then the app's own order.
+/// group (case, accents and punctuation ignored, so a label typed as it is shown finds its command). A label that
+/// starts with the query's first word comes first, then the app's own order; when the query has punctuation, a label
+/// that starts exactly as typed comes before both. A query with no word in it lists every command.
 pub fn filter(query: &str, commands: &[Command]) -> Vec<usize> {
-    let words: Vec<String> = fold(query).split_whitespace().map(str::to_string).collect();
+    let typed = fold(query.trim());
+    let wanted: Vec<&str> = words(&typed).collect();
+    let Some(first) = wanted.first() else { return (0..commands.len()).collect() };
+    let punctuated = typed.contains(|c: char| !c.is_alphanumeric() && !c.is_whitespace());
     let mut found: Vec<(u8, usize)> = commands
         .iter()
         .enumerate()
         .filter_map(|(index, command)| {
             let label = fold(&command.label);
-            let haystack = format!("{label} {}", fold(&command.group));
-            let targets: Vec<&str> = haystack.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-            let all = words.iter().all(|word| targets.iter().any(|target| target.starts_with(word.as_str())));
-            all.then(|| (u8::from(!label.starts_with(words.first().map_or("", String::as_str))), index))
+            let group = fold(&command.group);
+            let targets: Vec<&str> = words(&label).chain(words(&group)).collect();
+            let all = wanted.iter().all(|word| targets.iter().any(|target| target.starts_with(word)));
+            let rank = if punctuated && label.starts_with(&typed) {
+                0
+            } else if label.starts_with(first) {
+                1
+            } else {
+                2
+            };
+            all.then_some((rank, index))
         })
         .collect();
     found.sort_by_key(|&(rank, index)| (rank, index));
     found.into_iter().map(|(_, index)| index).collect()
+}
+
+/// The words of a text, split the same way in the query and in what it is matched against: at everything that is not
+/// a letter or a digit.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty())
 }
 
 /// Lower case, Latin accents removed (so "configuracoes" finds "Configurações").
