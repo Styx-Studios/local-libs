@@ -15,8 +15,8 @@ pub enum StartupPromptResponse {
     UpdateAndRestart,
     /// User chose to download manually via browser.
     Download,
-    /// User dismissed the dialog for now (LATER, the X or Esc). While an update installs it
-    /// cancels that update (CANCEL, the X or Esc).
+    /// User dismissed the dialog for now (LATER, the X or Esc), or is closing the app's window.
+    /// While an update installs it cancels that update (CANCEL, the X, or Esc while CANCEL has the focus).
     Later,
 }
 
@@ -61,7 +61,10 @@ impl StartupPrompt {
         }
     }
 
-    /// Renders the modal window on the given egui context.
+    /// Renders the card on the given egui context. The offer is a modal, and steps aside
+    /// ([`StartupPromptResponse::Later`]) when the user closes the app's window: what the app asks
+    /// then must not be born under it. While an update installs nothing is asked, so the card is
+    /// not modal and the app stays usable.
     pub fn show(&mut self, ctx: &egui::Context) -> StartupPromptResponse {
         if !self.open {
             return StartupPromptResponse::Later;
@@ -75,17 +78,17 @@ impl StartupPrompt {
             return response;
         }
 
-        let mut response = StartupPromptResponse::Pending;
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            response = StartupPromptResponse::Later;
+        if !self.is_installing && window_closing(ctx) {
+            self.open = false;
+            return StartupPromptResponse::Later;
         }
+
+        let mut response = StartupPromptResponse::Pending;
 
         let pal = Palette::new(ctx, self.app);
         let Palette { is_dark, border_color, text_primary, text_muted, fill, on_fill, .. } = pal;
 
-        // A click outside the card is no answer: the backdrop's response is left alone.
-        modal_card(egui::Id::unique("craft_update.startup_prompt"), &pal).show(ctx, |ui| {
+        let content = |ui: &mut egui::Ui| {
             ui.set_width(card_width(ctx));
             style_card(ui, &pal);
             let version_line = format!("v{} to {}", self.running_version, self.release.version_label());
@@ -155,7 +158,8 @@ impl StartupPrompt {
                         let cancel_btn = egui::Button::new(RichText::new("CANCEL").size(10.5).monospace().color(text_muted))
                             .corner_radius(egui::CornerRadius::ZERO)
                             .min_size(Vec2::new(72.0, 26.0));
-                        if ui.add(cancel_btn).clicked() {
+                        let cancel = ui.add(cancel_btn);
+                        if cancel.clicked() || escape_on(&cancel) {
                             response = StartupPromptResponse::Later;
                         }
                     } else {
@@ -197,7 +201,21 @@ impl StartupPrompt {
                     }
                 });
             });
-        });
+        };
+
+        let id = egui::Id::unique("craft_update.startup_prompt");
+        if self.is_installing {
+            // In the layer of the app's own windows, where one opened later goes above the card.
+            egui::Area::new(id).anchor(Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Middle).show(ctx, |ui| {
+                card_frame(&pal).show(ui, content);
+            });
+        } else {
+            // A click outside the card is no answer: the backdrop's response is left alone.
+            let card = modal_card(id, &pal).show(ctx, content);
+            if card.is_top_modal && take_escape(ctx) {
+                response = StartupPromptResponse::Later;
+            }
+        }
 
         if response == StartupPromptResponse::Later {
             self.open = false;
@@ -240,8 +258,7 @@ impl StartupPrompt {
                                 let call_off = ui.add(call_off);
                                 // Esc calls it off only from the strip's own button: otherwise it
                                 // belongs to the app (its close dialog's Cancel, above all).
-                                let escape = call_off.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                                if call_off.clicked() || escape {
+                                if call_off.clicked() || escape_on(&call_off) {
                                     response = StartupPromptResponse::Later;
                                 }
                                 let (rect, close) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
@@ -306,13 +323,33 @@ impl Palette {
 /// The dimmed window and the card on it. A modal: pointer, keyboard focus and screen readers' focus
 /// stay out of the app behind.
 fn modal_card(id: egui::Id, pal: &Palette) -> egui::Modal {
-    egui::Modal::new(id).backdrop_color(Color32::from_black_alpha(150)).frame(
-        egui::Frame::new()
-            .fill(pal.card_bg)
-            .stroke(egui::Stroke::new(1.0, pal.border_color))
-            .corner_radius(egui::CornerRadius::ZERO)
-            .inner_margin(egui::Margin::symmetric(20, 18)),
-    )
+    egui::Modal::new(id).backdrop_color(Color32::from_black_alpha(150)).frame(card_frame(pal))
+}
+
+fn card_frame(pal: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(pal.card_bg)
+        .stroke(egui::Stroke::new(1.0, pal.border_color))
+        .corner_radius(egui::CornerRadius::ZERO)
+        .inner_margin(egui::Margin::symmetric(20, 18))
+}
+
+/// Whether the user asked to close the app's window in this frame. It holds for the whole frame,
+/// so it doesn't matter whether the app handles the close before or after it draws the card.
+fn window_closing(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().close_requested())
+}
+
+/// Takes an Esc pressed in this frame.
+fn take_escape(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// Takes an Esc pressed while `button` had the focus. egui drops the focus on Esc before anything
+/// is drawn, so the focus of the frame before counts.
+fn escape_on(button: &egui::Response) -> bool {
+    let focused = button.has_focus() || button.ctx.memory(|m| m.had_focus_last_frame(button.id));
+    focused && take_escape(&button.ctx)
 }
 
 /// The card's content width: 400, but never wider than the window minus the card's own margins and stroke
@@ -430,10 +467,10 @@ impl CheckResultDialog {
         if matches!(status, Status::Idle) {
             return CheckResultResponse::None;
         }
-        let mut response = CheckResultResponse::None;
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            response = CheckResultResponse::Close;
+        if window_closing(ctx) {
+            return CheckResultResponse::Close;
         }
+        let mut response = CheckResultResponse::None;
 
         let pal = Palette::new(ctx, self.app);
         let Palette { border_color, text_primary, text_muted, fill, on_fill, .. } = pal;
@@ -496,7 +533,7 @@ impl CheckResultDialog {
                 });
             }
         });
-        if card.backdrop_response.clicked() {
+        if card.backdrop_response.clicked() || (card.is_top_modal && take_escape(ctx)) {
             response = CheckResultResponse::Close;
         }
         response
@@ -1254,11 +1291,7 @@ mod tests {
     /// Tab stays in the card: the app's widgets behind it get neither the focus nor what is typed.
     #[test]
     fn the_app_behind_a_card_gets_no_keyboard() {
-        for (what, change) in [
-            ("an offer", (|_| {}) as fn(&mut StartupPrompt)),
-            ("a download only offer", |p| p.download_only = true),
-            ("an update installing", |p| p.is_installing = true),
-        ] {
+        for (what, change) in [("an offer", (|_| {}) as fn(&mut StartupPrompt)), ("a download only offer", |p| p.download_only = true)] {
             let mut prompt = prompt_for(true);
             change(&mut prompt);
             let (reached, in_card, text) = behind(&mut |ctx| {
@@ -1278,26 +1311,178 @@ mod tests {
         }
     }
 
+    /// While an update installs there is nothing to answer: the app behind the card keeps its focus,
+    /// its keyboard and its clicks, and the card is still within Tab's reach.
+    #[test]
+    fn the_app_stays_usable_while_an_update_installs() {
+        let mut prompt = prompt_for(true);
+        prompt.is_installing = true;
+        let (reached, in_card, text) = behind(&mut |ctx| {
+            prompt.show(ctx);
+        });
+        assert_eq!(text, "ab", "the app's field lost the typing");
+        assert!(reached, "Tab no longer reaches the app");
+        assert!(in_card, "Tab reaches nothing in the card");
+        assert_eq!(click_outside(&mut |ctx| prompt.show(ctx) != StartupPromptResponse::Pending), (false, true));
+        assert!(prompt.open);
+        let ctx = dark_context();
+        frame(&ctx, &mut prompt, Vec::new());
+        let (_, output) = frame(&ctx, &mut prompt, Vec::new());
+        assert!(!rect_fills(&output).iter().any(|(r, _)| r.size() == screen().size()), "a backdrop over a usable app");
+    }
+
+    /// A window of the app's own, in the middle of the screen like the card.
+    fn unsaved_window(ctx: &Context) -> (bool, egui::Pos2) {
+        let shown = egui::Window::new("Unsaved Changes")
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| ui.button("Save"));
+        shown.and_then(|w| w.inner).map_or((false, egui::Pos2::ZERO), |save| (save.clicked(), save.rect.center()))
+    }
+
+    /// Whether the app's own window, opened once `card` is up, takes a click on its Save. In the
+    /// frame that opens it the user asks to close the app when `closing`. The app draws its window
+    /// before the card or after it.
+    fn save_is_clickable(closing: bool, window_first: bool, card: &mut dyn FnMut(&Context)) -> bool {
+        let ctx = dark_context();
+        let mut run = |events: Vec<Event>, window: bool, closing: bool| {
+            let mut save = (false, egui::Pos2::ZERO);
+            let mut input = RawInput { screen_rect: Some(screen()), events, ..RawInput::default() };
+            if closing {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                if window && window_first {
+                    save = unsaved_window(ui.ctx());
+                }
+                card(ui.ctx());
+                if window && !window_first {
+                    save = unsaved_window(ui.ctx());
+                }
+            });
+            output.textures_delta.clear();
+            save
+        };
+        run(Vec::new(), false, false);
+        run(Vec::new(), false, false);
+        run(Vec::new(), true, closing);
+        run(Vec::new(), true, false);
+        let (_, at) = run(Vec::new(), true, false);
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]].into_iter().any(|events| run(events, true, false).0)
+    }
+
+    /// The app asks "save?" in a window of its own while an update installs: it opens above the card.
+    #[test]
+    fn a_window_the_app_opens_while_an_update_installs_takes_the_click() {
+        for window_first in [true, false] {
+            let mut prompt = prompt_for(true);
+            prompt.is_installing = true;
+            let mut answers = Vec::new();
+            assert!(save_is_clickable(false, window_first, &mut |ctx| answers.push(prompt.show(ctx))), "window drawn first: {window_first}");
+            assert!(answers.iter().all(|a| *a == StartupPromptResponse::Pending), "{answers:?}");
+        }
+    }
+
+    /// Closing the app's window sends both modal cards away, so "save?" is asked on a clear screen,
+    /// whether the app handles the close before it draws the card or after.
+    #[test]
+    fn a_modal_card_steps_aside_when_the_user_closes_the_window() {
+        for window_first in [true, false] {
+            let mut prompt = prompt_for(true);
+            let mut answer = StartupPromptResponse::Pending;
+            let clicked = save_is_clickable(true, window_first, &mut |ctx| {
+                if prompt.open {
+                    answer = prompt.show(ctx);
+                }
+            });
+            assert!(clicked, "the offer covers the app's window (drawn first: {window_first})");
+            assert_eq!(answer, StartupPromptResponse::Later);
+
+            let dialog = CheckResultDialog::new(&PHOTOCRAFT, "0.1.0");
+            let mut open = true;
+            let clicked = save_is_clickable(true, window_first, &mut |ctx| {
+                if open {
+                    open = dialog.show(ctx, &Status::UpToDate) != CheckResultResponse::Close;
+                }
+            });
+            assert!(clicked && !open, "the result covers the app's window (drawn first: {window_first})");
+        }
+    }
+
+    /// Esc answers a card only while it is the topmost modal: with a modal of the app's own above
+    /// it, the key is the app's.
+    #[test]
+    fn esc_belongs_to_the_topmost_modal() {
+        let escape = || Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        // How often the card answered, and whether the app's modal closed on the Esc.
+        let press = |app_modal: bool, card: &mut dyn FnMut(&Context) -> bool| {
+            let ctx = dark_context();
+            let (mut answered, mut app_closed) = (0, false);
+            for (events, modal) in [(vec![], false), (vec![], false), (vec![], app_modal), (vec![], app_modal), (vec![escape()], app_modal)] {
+                let input = RawInput { screen_rect: Some(screen()), events, ..RawInput::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    answered += usize::from(card(ui.ctx()));
+                    if modal {
+                        let shown = egui::Modal::new(egui::Id::unique("the app's")).show(ui.ctx(), |ui| ui.button("Save"));
+                        app_closed |= shown.should_close();
+                    }
+                });
+                output.textures_delta.clear();
+            }
+            (answered, app_closed)
+        };
+        let dialog = CheckResultDialog::new(&PHOTOCRAFT, "0.1.0");
+        for (app_modal, expected) in [(true, (0, true)), (false, (1, false))] {
+            let mut prompt = prompt_for(true);
+            assert_eq!(press(app_modal, &mut |ctx| prompt.show(ctx) == StartupPromptResponse::Later), expected, "offer, app's modal: {app_modal}");
+            let result = press(app_modal, &mut |ctx| dialog.show(ctx, &Status::UpToDate) == CheckResultResponse::Close);
+            assert_eq!(result, expected, "result, app's modal: {app_modal}");
+        }
+        let mut prompt = prompt_for(true);
+        prompt.is_installing = true;
+        assert_eq!(press(true, &mut |ctx| prompt.show(ctx) == StartupPromptResponse::Later), (0, true), "installing");
+    }
+
+    /// The strip's CALL OFF, reached with Tab, takes Esc.
+    #[test]
+    fn esc_on_call_off_calls_the_update_off() {
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let ctx = dark_context();
+        let mut prompt = waiting_prompt();
+        frame(&ctx, &mut prompt, Vec::new());
+        frame(&ctx, &mut prompt, Vec::new());
+        let (response, _) = frame(&ctx, &mut prompt, vec![key(Key::Escape)]);
+        assert_eq!(response, StartupPromptResponse::Pending, "without the focus Esc is the app's");
+        frame(&ctx, &mut prompt, vec![key(Key::Tab)]);
+        let (response, _) = frame(&ctx, &mut prompt, vec![key(Key::Escape)]);
+        assert_eq!(response, StartupPromptResponse::Later);
+    }
+
+    /// Clicks the app's button at the corner of the window, outside the card `show` draws: whether
+    /// the card answered, and whether the app got the click.
+    fn click_outside(show: &mut dyn FnMut(&Context) -> bool) -> (bool, bool) {
+        let ctx = dark_context();
+        let at = egui::pos2(20.0, 12.0);
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let (mut answered, mut behind) = (false, false);
+        for events in [vec![], vec![], vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
+                let app = ui.button("Behind");
+                assert!(app.rect.contains(at), "{:?}", app.rect);
+                behind |= app.clicked();
+                answered |= show(ui.ctx());
+            });
+            output.textures_delta.clear();
+        }
+        (answered, behind)
+    }
+
     /// A click outside: no answer to an offer, the end of a check's result; and never a click on
     /// the app behind.
     #[test]
     fn a_click_outside_a_card() {
-        fn click_outside(show: &mut dyn FnMut(&Context) -> bool) -> (bool, bool) {
-            let ctx = dark_context();
-            let at = egui::pos2(20.0, 12.0);
-            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            let (mut answered, mut behind) = (false, false);
-            for events in [vec![], vec![], vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
-                let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), events, ..RawInput::default() }, |ui| {
-                    let app = ui.button("Behind");
-                    assert!(app.rect.contains(at), "{:?}", app.rect);
-                    behind |= app.clicked();
-                    answered |= show(ui.ctx());
-                });
-                output.textures_delta.clear();
-            }
-            (answered, behind)
-        }
         let mut prompt = prompt_for(true);
         assert_eq!(click_outside(&mut |ctx| prompt.show(ctx) != StartupPromptResponse::Pending), (false, false));
         assert!(prompt.open);

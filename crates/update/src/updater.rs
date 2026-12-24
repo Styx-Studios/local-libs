@@ -226,6 +226,18 @@ impl Updater {
         self.status = Status::Idle;
     }
 
+    /// Dismisses an update that is offered, as its LATER does: nothing is recorded, and the next
+    /// check offers it again. For an app about to open an [`egui::Window`] of its own, which the
+    /// offer would cover (a quit command that asks to save first). False when none is offered; an
+    /// update that installs or waits for the app to close is left alone.
+    pub fn dismiss_offer(&mut self) -> bool {
+        let offered = self.install.is_none() && self.prompt.as_ref().is_some_and(|prompt| !prompt.waiting);
+        if offered {
+            self.prompt = None;
+        }
+        offered
+    }
+
     /// Whether the startup prompt is showing.
     pub fn prompt_open(&self) -> bool {
         self.prompt.is_some()
@@ -370,10 +382,10 @@ impl Updater {
     /// Draws the startup prompt and starts what it asks for. For an app that never holds unsaved
     /// work; any other calls [`Self::show_if`].
     ///
-    /// The card is an [`egui::Modal`] and the app behind it gets no input: an [`egui::Window`] the
-    /// app opens meanwhile (the user closed the window with work unsaved) stays under it until the
-    /// card is answered, while a modal of the app's own goes on top. The strip of an update that
-    /// waits for the app to close is not modal.
+    /// The offer is an [`egui::Modal`]: an [`egui::Window`] the app opens while it is up stays under
+    /// it, so the app calls [`Self::dismiss_offer`] first. Not when the user closes the app's window:
+    /// the offer steps aside by itself. The card of an update that installs and the strip of one that
+    /// waits for the app to close are not modal.
     pub fn show(&mut self, ctx: &egui::Context) -> Action {
         self.show_if(ctx, true)
     }
@@ -1094,12 +1106,97 @@ mod tests {
         assert_eq!(frame(&mut u, &ctx, true), Action::None);
     }
 
-    /// A frame in which the user presses Esc, which closes the card like its X and CANCEL.
-    fn frame_with_escape(u: &mut Updater, ctx: &egui::Context) -> Action {
-        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        let input = egui::RawInput { events: vec![escape], ..Default::default() };
+    /// A frame in which the user presses `key`.
+    fn frame_with_key(u: &mut Updater, ctx: &egui::Context, key: egui::Key) -> Action {
+        let key = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let input = egui::RawInput { events: vec![key], ..Default::default() };
         let mut action = Action::None;
         ctx.run_ui(input, |ui| action = u.show_if(ui.ctx(), true)).textures_delta.clear();
+        action
+    }
+
+    /// Cancels a running update from the keyboard: Tab to CANCEL, whose place in the order isn't
+    /// this test's to know, then Esc.
+    fn cancel_by_keyboard(u: &mut Updater, ctx: &egui::Context) {
+        frame(u, ctx, true);
+        for tabs in 1..=4 {
+            for _ in 0..tabs {
+                frame_with_key(u, ctx, egui::Key::Tab);
+            }
+            frame_with_key(u, ctx, egui::Key::Escape);
+            if !u.prompt_open() {
+                return;
+            }
+        }
+        panic!("Esc cancelled nothing from any control of the card");
+    }
+
+    /// The user closes the app's window over an offer: it goes as with LATER, wherever in the frame
+    /// the app draws it, leaves nothing on disk and comes back with the next check or start.
+    #[test]
+    fn closing_the_window_dismisses_the_offer_for_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        frame(&mut u, &ctx, false);
+        assert!(u.prompt_open());
+        let before = crate::test_mode::tests::files(dir.path());
+        assert_eq!(frame_closing(&mut u, &ctx), Action::None);
+        assert!(!u.prompt_open(), "the offer stayed over what the app asks on close");
+        assert_eq!(crate::test_mode::tests::files(dir.path()), before, "dismissing it wrote something");
+        u.check_now(&ctx);
+        settle(&mut u, &ctx);
+        assert!(u.prompt_open(), "a requested check no longer offers it");
+        drop(u);
+        let mut next = updater(Ok(Some(newer()))).with_paths(paths);
+        next.check_at_start(&ctx);
+        settle(&mut next, &ctx);
+        assert!(next.prompt_open(), "the next start no longer offers it");
+    }
+
+    /// A close leaves an update alone once it runs: neither its card nor the strip is a question.
+    #[test]
+    fn closing_the_window_leaves_a_running_or_waiting_update_alone() {
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None));
+        let tx = installing(&mut u);
+        frame(&mut u, &ctx, true);
+        frame_closing(&mut u, &ctx);
+        assert!(u.prompt_open());
+        assert_eq!(u.stop.check(), Ok(()), "the close cancelled the update");
+        assert!(!u.dismiss_offer(), "a running update isn't an offer");
+        assert!(tx.send(Ok(())).is_ok());
+        u.tick(&ctx);
+        assert_eq!(frame(&mut u, &ctx, true), Action::Close);
+        // The close the updater itself asked for.
+        frame_closing(&mut u, &ctx);
+        assert!(u.prompt.as_ref().is_some_and(|p| p.waiting), "the close called the waiting update off");
+        assert!(!u.dismiss_offer(), "a waiting update isn't an offer");
+        assert!(u.installed);
+    }
+
+    #[test]
+    fn an_app_can_dismiss_the_offer() {
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer())));
+        assert!(!u.dismiss_offer(), "nothing is offered yet");
+        u.offer(newer());
+        assert!(u.dismiss_offer());
+        assert!(!u.prompt_open());
+        u.check_now(&ctx);
+        settle(&mut u, &ctx);
+        assert!(u.prompt_open(), "a requested check no longer offers it");
+    }
+
+    /// A frame in which the user asks to close the app's window.
+    fn frame_closing(u: &mut Updater, ctx: &egui::Context) -> Action {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let mut action = Action::None;
+        ctx.run_ui(input, |ui| action = u.show_if(ui.ctx(), false)).textures_delta.clear();
         action
     }
 
@@ -1119,8 +1216,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut u = updater(Ok(None));
         let tx = installing(&mut u);
-        assert_eq!(frame_with_escape(&mut u, &ctx), Action::None);
-        assert!(!u.prompt_open());
+        frame(&mut u, &ctx, true);
+        frame_with_key(&mut u, &ctx, egui::Key::Escape);
+        assert!(u.prompt_open(), "an Esc meant for the app cancelled the update");
+        cancel_by_keyboard(&mut u, &ctx);
         assert_eq!(u.stop.check(), Err(CANCELLED.to_string()), "closing the card must stop the update, not only hide it");
         // The worker reaches the point where it would schedule the restart, and stops there.
         assert!(tx.send(cancel_unless_scheduled(&u.stop)).is_ok());
@@ -1136,7 +1235,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut u = updater(Ok(None));
         u.offer(newer());
-        assert_eq!(frame_with_escape(&mut u, &ctx), Action::None);
+        frame(&mut u, &ctx, true);
+        assert_eq!(frame_with_key(&mut u, &ctx, egui::Key::Escape), Action::None);
+        assert!(!u.prompt_open());
         assert_eq!(u.stop.check(), Ok(()));
     }
 
@@ -1145,7 +1246,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut u = updater(Ok(None));
         let tx = installing(&mut u);
-        frame_with_escape(&mut u, &ctx);
+        cancel_by_keyboard(&mut u, &ctx);
         assert!(tx.send(Err(CANCELLED.into())).is_ok());
         u.tick(&ctx);
         u.offer(newer());
