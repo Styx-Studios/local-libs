@@ -78,7 +78,10 @@ process: `App::save` and `App::on_exit` did not run. Now, for each phase of wini
    (`WindowSettings::from_window`): Windows moves it to (-32000, -32000) with no size, and that was
    what the file got. A hidden window (tray) that is not minimized keeps its real geometry.
 3. It waits for the write. `FileStorage::flush` writes on a thread, which would die with the process
-   and leave a truncated `app.ron`; the new `Storage::finish_flush` (default: nothing) joins it.
+   and leave a truncated `app.ron`; the new `Storage::finish_flush` (default: nothing) joins it. The
+   join has no time limit, but Windows kills the process after about 5 s, so `FileStorage` writes a
+   temporary file (`app.ron.<pid>.tmp`) and renames it over `app.ron`: at worst the previous state
+   stays. A temporary file left by a killed process goes at a later start, once it is an hour old.
 
 `App::on_exit` is not called: the session may still go on. Nothing is repainted. Every window gets the
 messages, hidden ones too (an app in the tray), and `SessionEndPhases` lets each phase through once.
@@ -108,7 +111,7 @@ taken before anything else sees it), `winit_integration.rs`, `glow_integration.r
 
 **On a rebase.** A new renderer needs `WinitApp::session_ending` (it has no default, so it does not
 compile without). A window created without egui-winit's attributes does not report the end of the
-session. The tests are the `session_end` ones of `cargo test -p eframe --lib` with `persistence`
+session. The tests are in `cargo test -p eframe --lib`, with `persistence`
 (`cargo xtask libs` of local-app-template runs them, on Windows). This workspace's `[patch]` names a winit
 without W45: to build here, give cargo the vendored one
 (`--config "patch.crates-io.winit.path='<path to libs/winit>'"`).

@@ -119,6 +119,7 @@ impl FileStorage {
         profiling::function_scope!();
         let ron_filepath: PathBuf = ron_filepath.into();
         log::debug!("Loading app state from {}…", ron_filepath.display());
+        remove_stale_temp_files(&ron_filepath);
         Self {
             kv: read_ron(&ron_filepath).unwrap_or_default(),
             ron_filepath,
@@ -213,26 +214,86 @@ fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) {
         log::warn!("Failed to create directory {}: {err}", parent_dir.display());
     }
 
-    match std::fs::File::create(file_path) {
-        Ok(file) => {
-            let mut writer = std::io::BufWriter::new(file);
-            let config = Default::default();
+    let config = Default::default();
+    let result = replace_file(file_path, |writer| {
+        profiling::scope!("ron::serialize");
+        ron::Options::default().to_io_writer_pretty(writer, &kv, config)
+    });
+    match result {
+        Ok(()) => log::trace!("Persisted to {}", file_path.display()),
+        Err(err) => log::warn!("Failed to save app state to {}: {err}", file_path.display()),
+    }
+}
 
-            profiling::scope!("ron::serialize");
-            if let Err(err) = ron::Options::default()
-                .to_io_writer_pretty(&mut writer, &kv, config)
-                .and_then(|()| writer.flush().map_err(|err| err.into()))
-            {
-                log::warn!("Failed to serialize app state: {err}");
-            } else {
-                log::trace!("Persisted to {}", file_path.display());
-            }
-        }
-        Err(err) => {
-            log::warn!("Failed to create file {}: {err}", file_path.display());
+/// Craft suite patch (S2): replaces `path` with what `write` writes, or leaves it as it was.
+///
+/// The content goes to a temporary file next to it, moved over `path` once it is complete: neither
+/// an error nor the end of the process halfway can cost the previous state.
+fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> ron::Result<()>,
+) -> ron::Result<()> {
+    // Of this process alone: at the end of the session all the instances of an app save at once.
+    let mut temp_path = path.as_os_str().to_owned();
+    temp_path.push(format!(".{}{TEMP_SUFFIX}", std::process::id()));
+    let temp_path = PathBuf::from(temp_path);
+
+    let result = std::fs::File::create(&temp_path)
+        .map_err(ron::Error::from)
+        .and_then(|file| {
+            let mut writer = std::io::BufWriter::new(file);
+            write(&mut writer)?;
+            writer.flush()?;
+            // On disk before it takes the place of the old one: the machine may be shutting down.
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })
+        // The file is closed by now. `rename` replaces the destination, on Windows too.
+        .and_then(|()| Ok(std::fs::rename(&temp_path, path)?));
+
+    if result.is_err()
+        && let Err(err) = std::fs::remove_file(&temp_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("Failed to remove {}: {err}", temp_path.display());
+    }
+    result
+}
+
+/// Ends the name of the temporary files of [`replace_file`].
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// Removes what [`replace_file`] left in processes that were killed halfway.
+fn remove_stale_temp_files(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return; // Nothing was ever saved here.
+    };
+    for entry in entries.flatten() {
+        let is_ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|entry| entry.strip_prefix(name)?.strip_prefix('.'))
+            .and_then(|entry| entry.strip_suffix(TEMP_SUFFIX))
+            .is_some_and(|pid| pid.parse::<u32>().is_ok());
+        // Another instance may be writing a recent one right now.
+        let is_old = || {
+            let age = entry.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+            Some(age > STALE_AFTER)
+        };
+        if is_ours
+            && is_old() == Some(true)
+            && let Err(err) = std::fs::remove_file(entry.path())
+        {
+            log::warn!("Failed to remove {}: {err}", entry.path().display());
         }
     }
 }
+
+/// No write takes this long.
+const STALE_AFTER: core::time::Duration = core::time::Duration::from_secs(60 * 60);
 
 // ----------------------------------------------------------------------------
 
@@ -262,6 +323,86 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder of the test's own, removed on every way out.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("eframe-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file_names(&self) -> Vec<String> {
+            let entries = std::fs::read_dir(&self.0).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_halfway_leaves_the_previous_file_and_nothing_else() {
+        let dir = TempDir::new("failed-write");
+        let path = dir.0.join("app.ron");
+        let state = |value: &str| HashMap::from([("key".to_owned(), value.to_owned())]);
+        save_to_disk(&path, &state("previous"));
+
+        replace_file(&path, |writer| {
+            writer.write_all(b"{ \"key\": \"trunc")?;
+            writer.flush()?;
+            Err(std::io::Error::other("disk full").into())
+        })
+        .unwrap_err();
+
+        assert_eq!(read_ron(&path), Some(state("previous")));
+        assert_eq!(dir.file_names(), ["app.ron"]);
+
+        // The next one replaces it.
+        save_to_disk(&path, &state("next"));
+        assert_eq!(read_ron(&path), Some(state("next")));
+        assert_eq!(dir.file_names(), ["app.ron"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_replaced_leaves_no_temporary_file() {
+        let dir = TempDir::new("failed-replace");
+        let path = dir.0.join("app.ron");
+        std::fs::create_dir_all(path.join("in the way")).unwrap();
+        replace_file(&path, |writer| Ok(writer.write_all(b"{}")?)).unwrap_err();
+        assert_eq!(dir.file_names(), ["app.ron"]);
+    }
+
+    #[test]
+    fn loading_removes_only_the_old_temporary_files_of_this_storage() {
+        let dir = TempDir::new("stale-temp");
+        let old = std::time::SystemTime::now() - 2 * STALE_AFTER;
+        for (name, modified) in [
+            ("app.ron.1.tmp", Some(old)),
+            ("app.ron.2.tmp", None),
+            ("app.ron.bak.tmp", Some(old)),
+            ("other.ron.1.tmp", Some(old)),
+        ] {
+            let file = std::fs::File::create(dir.0.join(name)).unwrap();
+            if let Some(modified) = modified {
+                file.set_modified(modified).unwrap();
+            }
+        }
+        FileStorage::from_ron_filepath(dir.0.join("app.ron"));
+        assert_eq!(
+            dir.file_names(),
+            ["app.ron.2.tmp", "app.ron.bak.tmp", "other.ron.1.tmp"]
+        );
+    }
 
     fn directories_storage_dir(app_id: &str) -> Option<PathBuf> {
         directories::ProjectDirs::from("", "", app_id)

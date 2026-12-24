@@ -239,7 +239,8 @@ pub trait App {
     /// After `Query` and `Ending`, `eframe` calls [`Self::save`] and writes the storage to disk
     /// (with the "persistence" feature), also when you don't implement this.
     ///
-    /// The system waits for about 5 seconds, for everything together. In here:
+    /// The system waits for about 5 seconds, for everything together, and then kills the process.
+    /// If that cuts the storage's write short, the file keeps its previous state. In here:
     /// * Write what must not be lost, synchronously and quickly, on this thread. Write it at `Query`
     ///   and again at `Ending` if it changed: `Ending` may come without a `Query`.
     /// * Don't treat it as closing: the session can still go on, so don't discard a recovery copy,
@@ -1212,6 +1213,8 @@ pub trait Storage {
     /// Wait until everything given to [`Self::flush`] is written.
     ///
     /// For a storage that writes in the background: called when the process may be killed next.
+    /// There is no time limit here, but Windows kills the process after about 5 seconds: a write
+    /// that is cut short must leave the previous state in place.
     fn finish_flush(&mut self) {}
 }
 
