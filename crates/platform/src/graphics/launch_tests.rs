@@ -2,7 +2,7 @@
 //! here: no window opens.
 
 use super::{
-    launch::{Attempt, Configured, Failure, Launch, Second, configured, exit_code, second_start, start},
+    launch::{Attempt, Build, Configured, Failure, Launch, Second, configured, exit_code, second_start, start},
     order_tests::info,
     record::Record,
     *,
@@ -23,7 +23,7 @@ fn no_record() -> Rc<Record> {
     Rc::new(Record::start(None, "Test App"))
 }
 
-struct Blank;
+pub(super) struct Blank;
 
 impl eframe::App for Blank {
     fn ui(&mut self, _: &mut egui::Ui, _: &mut Frame) {}
@@ -44,18 +44,23 @@ enum Step {
     Refused,
 }
 
-fn graphics_error(text: &str) -> Error {
+pub(super) fn graphics_error(text: &str) -> Error {
     Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError(text.into()))
 }
 
-const GPU: Dx12Adapter = Dx12Adapter { device_type: DeviceType::IntegratedGpu, meets_limits: true };
-const WARP: Dx12Adapter = Dx12Adapter { device_type: DeviceType::Cpu, meets_limits: true };
-const WINDOWS: Platform = Platform::Windows { dx12_graphics: true };
+pub(super) const GPU: Dx12Adapter = Dx12Adapter { device_type: DeviceType::IntegratedGpu, meets_limits: true };
+pub(super) const WARP: Dx12Adapter = Dx12Adapter { device_type: DeviceType::Cpu, meets_limits: true };
+pub(super) const WINDOWS: Platform = Platform::Windows { dx12_graphics: true };
 /// The backends wgpu has in a build for each system: these tests are about all of them, wherever
 /// they run.
 pub(super) const WINDOWS_BUILD: Backends = Backends::DX12.union(Backends::VULKAN).union(Backends::GL);
 pub(super) const LINUX_BUILD: Backends = Backends::VULKAN.union(Backends::GL);
 pub(super) const MAC_BUILD: Backends = Backends::METAL;
+
+/// An app that gave no OpenGL probe, in a build that has `enabled`.
+pub(super) fn build(enabled: Backends) -> Build {
+    Build { enabled, try_opengl: None }
+}
 
 struct Run {
     result: eframe::Result,
@@ -66,7 +71,7 @@ struct Run {
     created: usize,
 }
 
-fn backends_of(options: &NativeOptions) -> Backends {
+pub(super) fn backends_of(options: &NativeOptions) -> Backends {
     match &options.wgpu_options.wgpu_setup {
         WgpuSetup::CreateNew(create) => create.instance_descriptor.backends,
         WgpuSetup::Existing(_) => Backends::empty(),
@@ -97,7 +102,7 @@ fn launch_build(platform: Platform, enabled: Backends, asked: Option<Backends>, 
         "Test App",
         options,
         creator,
-        enabled,
+        build(enabled),
         |options| configured(options, platform, enabled, asked, None, |_| found.to_vec()),
         |name, options, creator| {
             assert_eq!(name, "Test App");
@@ -208,12 +213,13 @@ fn the_second_start_has_what_the_first_left_to_try() {
 /// probe `found` that: the backends of each, and what its selector picks among the adapters of them.
 #[cfg(windows)]
 fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions)) -> Vec<(Backends, Result<DeviceType, String>)> {
-    picked_in(&no_record(), found, configure_app)
+    picked_in(&no_record(), build(WINDOWS_BUILD), found, configure_app)
 }
 
 #[cfg(windows)]
 fn picked_in(
     record: &Rc<Record>,
+    build: Build,
     found: &[Dx12Adapter],
     configure_app: impl FnOnce(&mut NativeOptions),
 ) -> Vec<(Backends, Result<DeviceType, String>)> {
@@ -227,7 +233,7 @@ fn picked_in(
         "Test App",
         options,
         Box::new(|_| Ok(Box::new(Blank))),
-        WINDOWS_BUILD,
+        build,
         |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| found.to_vec()),
         |_, options, _| {
             assert!(picks.len() < 2, "a third start");
@@ -248,7 +254,7 @@ fn picked_in(
 fn the_adapter_that_failed_is_not_picked_again() {
     let usable = probe_dx12(&NativeOptions::default());
     let folder = record_tests::Folder::new();
-    let picks = picked_in(&Rc::new(Record::start(Some(folder.file()), "Test App")), &usable, |_| {});
+    let picks = picked_in(&Rc::new(Record::start(Some(folder.file()), "Test App")), build(WINDOWS_BUILD), &usable, |_| {});
     let written = std::fs::read_to_string(folder.file()).expect("the record");
     let gpus = usable.iter().filter(|adapter| adapter.device_type != DeviceType::Cpu && adapter.meets_limits).count();
     match gpus {
@@ -263,6 +269,15 @@ fn the_adapter_that_failed_is_not_picked_again() {
         _ => assert!(picks.len() == 2 && picks[1].0 == Backends::DX12 | Backends::GL, "{picks:?}"),
     }
     assert_eq!(picked(&[WARP], |_| {}), [(Backends::DX12 | Backends::GL, Ok(DeviceType::Cpu))], "WARP failed, and is all there is");
+}
+
+/// Without OpenGL, what comes after a GPU is still the other adapters of DirectX 12, and never that GPU.
+#[cfg(windows)]
+#[test]
+fn an_opengl_that_does_not_load_leaves_warp_for_the_second_start() {
+    let dead = Build { enabled: WINDOWS_BUILD, try_opengl: Some(Box::new(|| opengl::Answer::Died(None))) };
+    let picks = picked_in(&no_record(), dead, &[GPU, WARP], |_| {});
+    assert_eq!(picks.last(), Some(&(Backends::DX12, Ok(DeviceType::Cpu))), "{picks:?}");
 }
 
 /// The way of `examples/no_graphics.rs`.
@@ -323,7 +338,7 @@ fn an_apps_own_instance_is_tried_once() {
         "Test App",
         NativeOptions::default(),
         Box::new(|_| Ok(Box::new(Blank))),
-        WINDOWS_BUILD,
+        build(WINDOWS_BUILD),
         own_instance,
         |_, _, _| {
             starts += 1;
@@ -397,7 +412,7 @@ fn the_window_hook_reaches_the_second_start_and_runs_once() {
         "Test App",
         options,
         Box::new(|_| Ok(Box::new(Blank))),
-        WINDOWS_BUILD,
+        build(WINDOWS_BUILD),
         |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, mut options, _| {
             assert!(windows.len() < 2, "a third start");
@@ -423,7 +438,7 @@ fn an_app_without_a_window_hook_gets_none() {
         "Test App",
         NativeOptions::default(),
         Box::new(|_| Ok(Box::new(Blank))),
-        WINDOWS_BUILD,
+        build(WINDOWS_BUILD),
         |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, options, _| {
             assert!(seen.len() < 2, "a third start");
@@ -443,7 +458,7 @@ fn told(launch: Launch, script: &[Step]) -> Vec<(String, String)> {
     let (result, told) = launch.run_with(
         options,
         Box::new(|_| Ok(Box::new(Blank))),
-        WINDOWS_BUILD,
+        build(WINDOWS_BUILD),
         |options, _| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU]),
         |_, _, creator| match steps.next() {
             Some(Step::NoGraphics) => Err(graphics_error("no luck")),
