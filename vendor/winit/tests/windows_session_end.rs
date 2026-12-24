@@ -123,7 +123,13 @@ mod windows {
 
         fn window_event(&mut self, _: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
             if let WindowEvent::SessionEnding(ending) = event {
-                assert_eq!(Some(window_id), self.window.as_ref().map(Window::id));
+                let window = self.window.as_ref().expect("window");
+                assert_eq!(window_id, window.id());
+                // What an app reads to save the geometry of its window. All of it takes the
+                // window's lock, which must not be held while the app handles the event.
+                assert_eq!(window.fullscreen(), None);
+                assert!(!window.is_maximized());
+                assert!(window.scale_factor() > 0.0);
                 // The app takes its time to save: an answer that did not wait would show.
                 thread::sleep(Duration::from_millis(100));
                 self.handled.lock().expect("events").push(ending);

@@ -71,6 +71,7 @@ the session (no `ShutdownBlockReasonCreate`).
 - **Why it is synchronous.** Windows may kill the process as soon as the message is answered, so an
   event left for the next turn of the loop is lost. `EventLoopRunner::send_event` already calls the
   handler on the spot when it is free; the patch relies on that and changes nothing in the runner.
+  The window's lock is released first: an app that saves reads its window's geometry, which takes it.
 - **When it is late.** While the handler is running (it opened a blocking native dialog, whose own
   message loop dispatches ours) the event goes to the runner's buffer like any other, Windows gets its
   answer at once, and a `tracing` warning says so. Calling the handler there would re-enter the app.

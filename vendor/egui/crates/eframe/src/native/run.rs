@@ -943,6 +943,11 @@ pub enum EframePumpStatus {
     Exit(i32),
 }
 
+#[cfg(all(test, target_os = "windows", feature = "persistence"))]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[path = "session_end_tests.rs"]
+mod session_end_tests;
+
 #[cfg(test)]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 mod tests {
@@ -1358,7 +1363,7 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
-    const SESSION_END_REACHED_THE_APP: &str = "the session end reached the app";
+    pub(super) const SESSION_END_REACHED_THE_APP: &str = "the session end reached the app";
 
     /// The whole way from the system's message to [`WinitApp::session_ending`], with windows made
     /// the way eframe makes them.
@@ -1368,11 +1373,21 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn a_native_session_end_message_is_answered_after_the_app_saved() {
+        passes_in_a_child_process(&[], run_session_end_child);
+    }
+
+    /// Runs the calling test again in a process of its own, where it runs `child`, which must
+    /// print [`SESSION_END_REACHED_THE_APP`]. Returns what the process printed.
+    #[cfg(target_os = "windows")]
+    pub(super) fn passes_in_a_child_process(
+        env: &[(&str, &std::ffi::OsStr)],
+        child: impl FnOnce(),
+    ) -> String {
         const CHILD: &str = "EFRAME_SESSION_END_TEST_CHILD";
 
         if std::env::var_os(CHILD).is_some() {
-            run_session_end_child();
-            return;
+            child();
+            return String::new();
         }
 
         /// Stops the child on every way out, a failed assertion included.
@@ -1391,6 +1406,7 @@ mod tests {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([name.as_deref().unwrap(), "--exact", "--nocapture"])
                 .env(CHILD, "1")
+                .envs(env.iter().copied())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
@@ -1412,6 +1428,7 @@ mod tests {
             status.success() && output.contains(SESSION_END_REACHED_THE_APP),
             "{status}\n{output}"
         );
+        output
     }
 
     #[cfg(target_os = "windows")]
