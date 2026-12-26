@@ -155,6 +155,7 @@ impl TextEditState {
     pub fn set_undoer(&mut self, undoer: TextEditUndoer) {
         *self.undoer.lock() = undoer;
         self.undo_has_password = false;
+        self.undo_text_replaced = false;
         self.undo_set_by_app = true;
     }
 
