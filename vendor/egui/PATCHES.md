@@ -163,13 +163,14 @@ an app calls `TextEditState::record_edit` (6 below).
    end with the text before an edit of the application's own).
 6. **`TextEditState::record_edit(ctx, id, before, after)`:** the application edited the text itself (a button that
    inserts something). `before` and `after` go into the history as one undo step, so the next session finds the
-   text it expects, and any other text still drops the history. If `before` is not the text the field left, the
-   older history goes; it must be the field's own text, since undo shows it again. Ignored for a password field.
-   During a press outside of the field **every** change has to be recorded, each pass of a drag included, and each is
-   one undo step, within the limit of 100 (`max_undos`). One left out marks the session as in 2 and the history goes
-   with the focus: `record_edit` does not take the mark off, or an item switched without a record, followed by a recorded
-   edit, would leak. It locks the `Context`: never call it inside `ui.input_mut(…)` or `ctx.data_mut(…)`. `CompletionPopup` calls it for an accepted suggestion:
-   the click on it is a press outside of the field.
+   text it expects, and any other text still drops the history. `before` must be the field's own text, since undo
+   shows it again; if it is not the one the field left, the older history goes. Ignored for a password field.
+   - During a press outside of the field **every** change has to be recorded, each pass of a drag included, and
+     each is one undo step, within the limit of 100 (`max_undos`). One left out marks the session as in 2, and the
+     history goes with the focus. `record_edit` does not take the mark off: an item switched without a record,
+     followed by a recorded edit, would leak.
+   - It locks the `Context`: never call it inside `ui.input_mut(…)` or `ctx.data_mut(…)`.
+   - `CompletionPopup` calls it for an accepted suggestion: the click on it is a press outside of the field.
 
 There is no digest of the text: the undoer is fed the text at the end of every pass with the focus, so its
 latest state (`Undoer::latest_state`) is the text the field left, and the comparison is exact. It runs only in
