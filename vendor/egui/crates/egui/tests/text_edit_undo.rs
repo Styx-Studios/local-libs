@@ -440,6 +440,16 @@ fn an_edit_recorded_with_the_cursor_already_after_it_can_be_undone_past_it() {
     assert_eq!(texts.last().map(String::as_str), Some("draft"), "{texts:?}");
 }
 
+/// The field was shown but never had the focus: it has no cursor yet, and starts at the end.
+#[test]
+fn an_edit_recorded_before_the_first_focus_is_undone_at_once() {
+    let mut field = Field::new("draft");
+    field.leave();
+    field.text = "draft inserted".to_owned();
+    TextEditState::record_edit(&field.ctx, field.id, "draft", "draft inserted");
+    assert_eq!(field.undo(), "draft");
+}
+
 /// The application replaces the whole text by a shorter one and does not touch the cursor.
 #[test]
 fn a_recorded_edit_shorter_than_the_cursor_can_be_undone() {
