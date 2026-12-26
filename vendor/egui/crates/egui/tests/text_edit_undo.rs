@@ -1,9 +1,11 @@
 //! The undo history of a [`TextEdit`] belongs to the text the widget edited: when the application
 //! puts another text behind the same id, `Ctrl+Z` must not bring the old one into it.
 
+use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Context, DragValue, Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense,
-    TextEdit, Ui, ViewportBuilder, ViewportId, pos2, text_edit::TextEditState, vec2,
+    CompletionPopup, Context, DragValue, Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput,
+    Rect, Sense, Suggestion, TextEdit, Ui, ViewportBuilder, ViewportId, pos2,
+    text_edit::TextEditState, vec2,
 };
 
 /// One text field whose text, focus and presence the test controls, two seconds apart per frame
@@ -16,6 +18,8 @@ struct Field {
     password: bool,
     focus: bool,
     time: f64,
+    /// Seconds per frame.
+    step: f64,
 }
 
 impl Field {
@@ -28,12 +32,13 @@ impl Field {
             password: false,
             focus: true,
             time: 0.0,
+            step: 2.0,
         }
     }
 
     /// A frame whose content is `run_ui`, which may run more than once.
     fn run(&mut self, events: Vec<Event>, mut run_ui: impl FnMut(&mut Self, &mut Ui)) {
-        self.time += 2.0;
+        self.time += self.step;
         let ctx = self.ctx.clone();
         let input = RawInput {
             viewport_id: self.viewport,
@@ -103,6 +108,17 @@ impl Field {
         self.frame(vec![key(Key::Y, Modifiers::COMMAND)])
     }
 
+    /// The application edits the text and declares it.
+    fn insert(&mut self, after: &str) {
+        let before = core::mem::replace(&mut self.text, after.to_owned());
+        TextEditState::record_edit(&self.ctx, self.id, &before, after);
+        if let Some(mut state) = TextEditState::load(&self.ctx, self.id) {
+            let end = CCursor::new(after.chars().count());
+            state.cursor.set_char_range(Some(CCursorRange::one(end)));
+            state.store(&self.ctx, self.id);
+        }
+    }
+
     /// Is there nothing in the history, neither the first point nor a change not yet a point?
     fn history_is_empty(&self) -> bool {
         let undoer = TextEditState::load(&self.ctx, self.id)
@@ -119,6 +135,15 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
         pressed: true,
         repeat: false,
         modifiers,
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
     }
 }
 
@@ -230,18 +255,12 @@ fn a_text_switched_by_the_click_that_takes_the_focus_leaves_nothing_to_undo() {
     let mut field = Field::new("note A");
     field.type_text(" typed");
     let away = pos2(390.0, 290.0);
-    let button = |pressed| Event::PointerButton {
-        pos: away,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    };
     field.run(
-        vec![Event::PointerMoved(away), button(true)],
+        vec![Event::PointerMoved(away), button(away, true)],
         |field, ui| field.show_as_is(ui),
     );
     field.time -= 1.9; // A click is quick.
-    field.run(vec![button(false)], |field, ui| {
+    field.run(vec![button(away, false)], |field, ui| {
         assert!(ui.memory(|mem| mem.has_focus(field.id)));
         if ui.input(|i| i.pointer.any_click()) {
             field.text = "note B".to_owned();
@@ -268,6 +287,277 @@ fn a_text_switched_in_the_last_pass_with_the_focus_leaves_nothing_to_undo() {
         }
         assert_eq!(field.undo(), "note B", "{shown_without_the_focus}");
     }
+}
+
+/// When a list switches its item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pick {
+    Press,
+    DragStart,
+    Drop,
+}
+
+/// A list can switch the item before the click that takes the focus from the field, or in a drag or
+/// a long press, which take it from nobody. The field is then shown with the focus over the new text.
+#[test]
+fn a_text_switched_during_a_press_elsewhere_leaves_nothing_to_undo() {
+    for pick in [Pick::Press, Pick::DragStart, Pick::Drop] {
+        for list_first in [true, false] {
+            for held in 1..=4 {
+                for step in [0.05, 2.0] {
+                    let case = format!("{pick:?} list_first={list_first} held={held} step={step}");
+                    let mut field = Field::new("note A");
+                    field.type_text(" typed");
+                    field.step = step;
+                    let show = |field: &mut Field, ui: &mut Ui| {
+                        let list = |field: &mut Field, ui: &mut Ui| {
+                            let rect = Rect::from_min_size(pos2(200.0, 200.0), vec2(100.0, 50.0));
+                            let sense = Sense::click_and_drag();
+                            let item = ui.interact(rect, Id::unique("item"), sense);
+                            let picked = match pick {
+                                Pick::Press => {
+                                    item.hovered() && ui.input(|i| i.pointer.any_pressed())
+                                }
+                                Pick::DragStart => item.drag_started(),
+                                Pick::Drop => item.drag_stopped(),
+                            };
+                            if picked {
+                                field.text = "note B".to_owned();
+                            }
+                        };
+                        if list_first {
+                            list(field, ui);
+                        }
+                        field.show_as_is(ui);
+                        if !list_first {
+                            list(field, ui);
+                        }
+                    };
+                    let mut pos = pos2(210.0, 210.0);
+                    field.run(vec![Event::PointerMoved(pos)], show);
+                    field.run(vec![button(pos, true)], show);
+                    for _ in 0..held {
+                        if pick != Pick::Press {
+                            pos.x += 15.0;
+                        }
+                        field.run(vec![Event::PointerMoved(pos)], show);
+                    }
+                    field.run(vec![button(pos, false)], show);
+                    field.run(vec![], show);
+                    field.run(vec![], show);
+                    assert_eq!(field.text, "note B", "{case}");
+                    field.leave();
+                    assert_eq!(field.undo(), "note B", "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Selecting with the mouse is a press too, but in the field: what the application completes or
+/// formats meanwhile is the same text.
+#[test]
+fn a_change_by_the_application_during_a_press_in_the_field_keeps_the_history() {
+    for held in 1..=4 {
+        for step in [0.05, 2.0] {
+            let mut field = Field::new("");
+            field.type_text("1234");
+            field.step = step;
+            let show = |field: &mut Field, ui: &mut Ui| field.show_as_is(ui);
+            let mut pos = pos2(12.0, 14.0);
+            field.run(vec![Event::PointerMoved(pos)], show);
+            field.run(vec![button(pos, true)], show);
+            field.text = "12:34".to_owned();
+            for _ in 0..held {
+                pos.x += 10.0;
+                field.run(vec![Event::PointerMoved(pos)], show);
+            }
+            field.text = "12:34:00".to_owned();
+            field.run(vec![button(pos, false)], show);
+            field.run(vec![], show);
+            assert!(field.ctx.memory(|mem| mem.has_focus(field.id)));
+            field.step = 2.0;
+            field.leave();
+            let mut texts = vec![];
+            for _ in 0..12 {
+                texts.push(field.undo().to_owned());
+            }
+            assert!(
+                texts.contains(&"1234".to_owned()),
+                "{held} {step} {texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_edit_recorded_by_the_application_is_one_undo_step() {
+    let mut field = Field::new("=");
+    field.type_text("SUM(");
+    field.leave();
+    field.insert("=SUM(A1");
+    // Typed in the very frame the focus is back.
+    field.focus = true;
+    field.step = 0.05;
+    assert_eq!(field.frame(vec![Event::Text(":".to_owned())]), "=SUM(A1:");
+    assert_eq!(field.frame(vec![Event::Text("B".to_owned())]), "=SUM(A1:B");
+    assert_eq!(
+        field.undo(),
+        "=SUM(A1",
+        "what is typed is not a step per key"
+    );
+    assert_eq!(field.undo(), "=SUM(");
+    assert_eq!(field.undo(), "=");
+    assert_eq!(field.undo(), "=");
+    assert_eq!(field.redo(), "=SUM(");
+    assert_eq!(field.redo(), "=SUM(A1");
+
+    // A new edit drops what was undone, here and with the focus kept.
+    field.undo();
+    field.leave();
+    field.insert("=SUM(B2");
+    assert_eq!(field.redo(), "=SUM(B2");
+    field.insert("=SUM(B2:B3");
+    assert_eq!(field.undo(), "=SUM(B2");
+    assert_eq!(field.undo(), "=SUM(");
+}
+
+#[test]
+fn an_edit_recorded_with_the_cursor_already_after_it_can_be_undone_past_it() {
+    let mut field = Field::new("draft");
+    field.type_text("!");
+    field.leave();
+    let mut state = TextEditState::load(&field.ctx, field.id).expect("stored");
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(15))));
+    state.store(&field.ctx, field.id);
+    field.insert("draft! inserted");
+    let mut texts = vec![];
+    for _ in 0..4 {
+        texts.push(field.undo().to_owned());
+    }
+    assert_eq!(texts.last().map(String::as_str), Some("draft"), "{texts:?}");
+}
+
+/// The button is drawn before the field: the text changes, declared, in the pass the click takes the
+/// focus from it.
+#[test]
+fn an_edit_recorded_by_the_click_that_takes_the_focus_keeps_the_history() {
+    let mut field = Field::new("draft");
+    field.type_text("!");
+    let away = pos2(390.0, 290.0);
+    let show = |field: &mut Field, ui: &mut Ui| {
+        if ui.input(|i| i.pointer.any_click()) {
+            field.insert("draft! inserted");
+        }
+        field.show_as_is(ui);
+    };
+    field.step = 0.05;
+    field.run(vec![Event::PointerMoved(away), button(away, true)], show);
+    field.run(vec![button(away, false)], show);
+    assert!(!field.ctx.memory(|mem| mem.has_focus(field.id)));
+    assert_eq!(field.undo(), "draft!");
+    assert_eq!(field.undo(), "draft");
+}
+
+#[test]
+fn a_recorded_edit_does_not_let_another_text_in() {
+    // The item was switched before the insertion: only the insertion can be undone.
+    let mut field = Field::new("note A");
+    field.type_text(" typed");
+    field.leave();
+    field.text = "note B".to_owned();
+    field.insert("note B inserted");
+    for _ in 0..6 {
+        assert_eq!(field.undo(), "note B");
+    }
+
+    // It is switched after it, and the field was not shown in between.
+    field.leave();
+    field.insert("note B again");
+    field.text = "note C".to_owned();
+    assert_eq!(field.undo(), "note C");
+
+    // It counts once: a later change is judged as any other.
+    field.leave();
+    field.insert("note C inserted");
+    field.focus = true;
+    field.frame(vec![]);
+    field.leave();
+    field.text = "note D".to_owned();
+    assert_eq!(field.undo(), "note D");
+}
+
+#[test]
+fn a_recorded_edit_is_ignored_by_a_password_field_and_by_one_never_shown() {
+    let mut field = Field::new("");
+    field.password = true;
+    field.type_text("hunter2");
+    field.leave();
+    field.insert("generated");
+    assert!(field.history_is_empty());
+    assert_eq!(field.undo(), "generated");
+
+    let mut field = Field::new("never shown");
+    field.insert("inserted");
+    assert!(TextEditState::load(&field.ctx, field.id).is_none());
+}
+
+#[test]
+fn a_recorded_edit_goes_on_from_a_history_the_application_set() {
+    let mut field = Field::new("draft");
+    field.type_text("!");
+    field.leave();
+    field.text = "rewritten".to_owned();
+    let mut state = TextEditState::load(&field.ctx, field.id).expect("stored");
+    state.set_undoer(state.undoer());
+    state.store(&field.ctx, field.id);
+    field.insert("rewritten twice");
+    assert_eq!(field.undo(), "rewritten");
+    assert_eq!(field.undo(), "draft!");
+}
+
+/// The click on a suggestion is a press outside of the field, and the focus stays in it.
+#[test]
+fn a_suggestion_accepted_with_a_click_keeps_the_history() {
+    let mut field = Field::new("");
+    let show = |field: &mut Field, ui: &mut Ui| {
+        let id = field.id;
+        if field.focus {
+            ui.memory_mut(|mem| mem.request_focus(id));
+        } else {
+            ui.memory_mut(|mem| mem.surrender_focus(id));
+        }
+        ui.add_space(150.0);
+        CompletionPopup::new(id).show(
+            ui,
+            TextEdit::singleline(&mut field.text).cursor_at_end(true),
+            |query| match query.word {
+                "/h" => vec![Suggestion::new("/help")],
+                _ => vec![],
+            },
+        );
+    };
+    field.run(vec![], show);
+    field.run(vec![Event::Text("/h".to_owned())], show);
+    field.run(vec![], show);
+    field.run(vec![], show);
+    let popup = field.id.with("completion_popup");
+    let rect = field.ctx.memory(|mem| mem.area_rect(popup));
+    let pos = rect.expect("the popup is open").center();
+    field.step = 0.05;
+    field.run(vec![Event::PointerMoved(pos)], show);
+    field.run(vec![button(pos, true)], show);
+    field.run(vec![button(pos, false)], show);
+    assert_eq!(field.text, "/help");
+    field.step = 2.0;
+    field.run(vec![], show);
+    field.focus = false;
+    field.run(vec![], show);
+    field.focus = true;
+    field.run(vec![undo()], show);
+    assert_eq!(field.text, "/h");
 }
 
 #[test]

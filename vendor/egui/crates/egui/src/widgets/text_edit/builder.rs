@@ -68,7 +68,9 @@ type LayouterFn<'t> = &'t mut dyn FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<Galley
 /// The undo history belongs to the text, not only to the [`Id`]: a field that gets the focus, or comes
 /// back after a pass it was not shown in, with another text than the one it left starts a new history.
 /// If you put another item's text in a field that keeps the focus and is shown in every pass, call
-/// [`TextEditState::clear_undoer`]. A [`TextEdit::password`] field drops its history when it loses the focus.
+/// [`TextEditState::clear_undoer`]. If you edit the text yourself (a button that inserts something), call
+/// [`TextEditState::record_edit`] to keep the history. A [`TextEdit::password`] field drops its history when
+/// it loses the focus.
 ///
 /// ## Advanced usage
 /// See [`TextEdit::show`].
@@ -1177,7 +1179,9 @@ impl<'t> TextEdit<'t> {
         }
 
         let has_focus = ui.memory(|mem| mem.has_focus(id));
-        state.end_undo_pass(password, has_focus.then_some(undo_pass));
+        let press_elsewhere = response.interact_pointer_pos().is_none()
+            && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        state.end_undo_pass(password, has_focus.then_some(undo_pass), press_elsewhere);
 
         state.clone().store(ui.ctx(), id);
 
