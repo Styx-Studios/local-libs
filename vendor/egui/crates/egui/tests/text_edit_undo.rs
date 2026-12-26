@@ -3,7 +3,7 @@
 
 use egui::{
     Context, DragValue, Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense,
-    TextEdit, Ui, ViewportId, pos2, text_edit::TextEditState, vec2,
+    TextEdit, Ui, ViewportBuilder, ViewportId, pos2, text_edit::TextEditState, vec2,
 };
 
 /// One text field whose text, focus and presence the test controls, two seconds apart per frame
@@ -103,12 +103,12 @@ impl Field {
         self.frame(vec![key(Key::Y, Modifiers::COMMAND)])
     }
 
-    /// Is there nothing in the history, not even the first point?
+    /// Is there nothing in the history, neither the first point nor a change not yet a point?
     fn history_is_empty(&self) -> bool {
         let undoer = TextEditState::load(&self.ctx, self.id)
             .expect("the field stored its state")
             .undoer();
-        format!("{undoer:?}") == "Undoer { undo count: 0, redo count: 0 }"
+        !undoer.is_in_flux() && format!("{undoer:?}") == "Undoer { undo count: 0, redo count: 0 }"
     }
 }
 
@@ -383,6 +383,13 @@ fn a_password_field_drops_its_history_when_it_loses_the_focus() {
     });
     assert!(field.history_is_empty());
 
+    // Typed just before leaving.
+    field.focus = true;
+    field.frame(vec![]);
+    field.frame(vec![Event::Text("?".to_owned())]);
+    field.leave();
+    assert!(field.history_is_empty());
+
     // Emptied by the application, as a lock screen does.
     field.text.clear();
     assert_eq!(field.undo(), "");
@@ -411,6 +418,15 @@ fn revealing_a_password_does_not_bring_its_history_back() {
     field.run(vec![], |_, _| {});
     field.password = false;
     assert_eq!(field.undo(), "");
+
+    // The other way around: typed revealed, and back hidden.
+    field.type_text("abc");
+    field.erase();
+    field.run(vec![], |_, _| {});
+    field.password = true;
+    assert_eq!(field.undo(), "");
+    field.password = false;
+    field.leave();
 
     // Hidden and revealed again without the focus.
     field.type_text("abc");
@@ -487,26 +503,33 @@ fn a_middle_click_paste_can_be_undone_in_its_own_text() {
     assert_eq!(field.undo(), "B");
 }
 
-/// Two windows of one application showing a field under the same id share its state.
+/// Two windows of one application showing a field under the same id share its state, and each has
+/// its own focus and counts its own passes.
 #[test]
 fn the_same_id_in_another_viewport_does_not_share_the_history() {
-    let mut field = Field::new("window A");
+    let mut field = Field::new("");
+    field.ctx.set_embed_viewports(false);
     let mut texts = [String::from("window A"), String::from("window B")];
     let windows = [ViewportId::ROOT, ViewportId::from_hash_of("second window")];
     let mut frame = |window: usize, events: Vec<Event>| {
         field.viewport = windows[window];
-        core::mem::swap(&mut field.text, &mut texts[window]);
-        field.frame(events);
-        core::mem::swap(&mut field.text, &mut texts[window]);
+        field.text.clone_from(&texts[window]);
+        field.run(events, |field, ui| {
+            if window == 0 {
+                // Keeps the second window, and its focus, alive.
+                let builder = ViewportBuilder::default();
+                ui.ctx()
+                    .show_viewport_deferred(windows[1], builder, |_, _| {});
+            }
+            field.show(ui);
+        });
+        texts[window].clone_from(&field.text);
         texts[window].clone()
     };
-    for _ in 0..3 {
-        frame(1, vec![]);
-    }
     frame(0, vec![]);
+    frame(1, vec![]);
     frame(0, vec![Event::Text(" typed".to_owned())]);
-    frame(0, vec![]);
-    // Whichever pass number each window is at.
+    // Their pass numbers follow each other as those of one window would.
     for _ in 0..4 {
         assert_eq!(frame(1, vec![undo()]), "window B");
         assert_eq!(frame(0, vec![undo()]), "window A typed");
@@ -525,6 +548,16 @@ fn a_history_set_by_the_application_is_kept_for_the_text_at_hand() {
     state.set_undoer(undoer);
     state.store(&field.ctx, field.id);
     field.text = "inserted".to_owned();
+    assert_eq!(field.undo(), "draft!");
+
+    // Also when the field was completed by the application in its last pass with the focus.
+    field.frame(vec![]);
+    field.text = "completed".to_owned();
+    field.frame(vec![]);
+    let mut state = TextEditState::load(&field.ctx, field.id).expect("stored");
+    state.set_undoer(state.undoer());
+    state.store(&field.ctx, field.id);
+    field.leave();
     assert_eq!(field.undo(), "draft!");
 
     // Once: the next switch is judged as any other.
