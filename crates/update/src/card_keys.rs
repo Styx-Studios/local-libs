@@ -20,6 +20,10 @@ use egui::{Context, Event, Id, ImeEvent, Key, LayerId, Order, ViewportId};
 /// How long the keyboard and the mouse buttons rest before a card nobody asked for shows up.
 const PAUSE: Duration = Duration::from_secs(2);
 
+/// How long a mouse button counts as down with no word from the pointer. Its release can get lost (a
+/// drag that ends in another program), and then nothing else would say it is up.
+const HELD: Duration = Duration::from_secs(30);
+
 /// The id of the offer's card.
 pub(crate) fn offer_card() -> Id {
     Id::unique("craft_update.startup_prompt")
@@ -92,6 +96,13 @@ fn is_use(event: &Event) -> bool {
     is_typing(event) || matches!(event, Event::Key { .. } | Event::ModifiersChanged(_) | Event::Ime(_) | Event::PointerButton { .. })
 }
 
+/// Whether a key writes nothing by itself, so that a text right after it is another key's.
+fn writes_nothing(key: Key) -> bool {
+    use Key::{AltLeft, AltRight, ControlLeft, ControlRight, ShiftLeft, ShiftRight, SuperLeft, SuperRight};
+    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight)
+        || matches!(key, Key::Escape | Key::Enter | Key::Tab | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight)
+}
+
 /// One window (egui viewport).
 #[derive(Default)]
 struct Window {
@@ -104,8 +115,8 @@ struct Window {
     /// Keys that went down under a card and are still down: their repeats are nobody's, or holding
     /// the Esc that closes the card would also cancel what is behind it.
     spent: HashSet<Key>,
-    /// A mouse button is down.
-    pressing: bool,
+    /// A mouse button is down, and when the pointer was last heard of.
+    pressing: Option<Instant>,
     /// An input method has a composition open.
     composing: bool,
 }
@@ -135,7 +146,7 @@ impl Window {
                     false
                 }
                 Event::Key { key, repeat: true, .. } if self.spent.contains(key) => {
-                    text_of_repeat = true;
+                    text_of_repeat = !writes_nothing(*key);
                     false
                 }
                 Event::Key { key, .. } => {
@@ -174,14 +185,19 @@ impl CardKeys {
                 _ => {}
             }
         }
-        window.pressing = input.pointer.any_down();
+        let pointer = |e: &Event| matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. });
+        if !input.pointer.any_down() {
+            window.pressing = None;
+        } else if window.pressing.is_none() || input.events.iter().any(pointer) {
+            window.pressing = Some(Instant::now());
+        }
         if input.events.iter().any(is_use) {
             self.last_use = Some(Instant::now());
         }
     }
 
     fn wait(&self, now: Instant) -> Option<Duration> {
-        if self.windows.values().any(|w| w.pressing || w.composing) {
+        if self.windows.values().any(|w| w.composing || w.pressing.is_some_and(|heard| now.saturating_duration_since(heard) < HELD)) {
             return Some(PAUSE);
         }
         let rested = now.saturating_duration_since(self.last_use?);
@@ -238,6 +254,9 @@ pub(crate) fn rest(ctx: &Context, time: Duration) {
     let plugin = ctx.plugin_or_default::<CardKeys>();
     let mut plugin = plugin.lock();
     plugin.last_use = plugin.last_use.and_then(|at| at.checked_sub(time));
+    for window in plugin.windows.values_mut() {
+        window.pressing = window.pressing.and_then(|at| at.checked_sub(time));
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +546,71 @@ mod tests {
         }
     }
 
+    /// A modifier that went down under the card and is still held writes nothing: the text after its
+    /// repeat is another key's, one egui has no name for.
+    #[test]
+    fn a_held_modifier_takes_no_letter_with_it() {
+        for held in [Key::ShiftLeft, Key::AltRight, Key::Escape] {
+            let mut scene = Scene::with(Card::offer(), false);
+            scene.frame(vec![press(held)]);
+            scene.card = None;
+            scene.frame(Vec::new());
+            scene.frame(Vec::new());
+            scene.heard.clear();
+            scene.frame(vec![press(held), Event::Text("Ç".into())]);
+            assert_eq!(scene.heard, [Event::Text("Ç".into())], "{held:?}");
+        }
+    }
+
+    /// The app takes the card down by itself (`dismiss_offer`): the pass right after still belongs to
+    /// it, since that is when egui learns the modal is gone, and the next one is the app's.
+    #[test]
+    fn the_app_has_its_keyboard_back_a_pass_after_it_takes_the_card_down() {
+        for card_first in [true, false] {
+            let mut scene = Scene::with(Card::offer(), card_first);
+            scene.card = None;
+            scene.frame(vec![press(Key::A), Event::Text("a".into())]);
+            assert_eq!(scene.heard, [], "drawn first: {card_first}");
+            let typed = [event(Key::A, false), press(Key::B), Event::Text("b".into())];
+            scene.frame(typed.to_vec());
+            assert_eq!(scene.heard, typed, "drawn first: {card_first}");
+        }
+    }
+
+    /// egui runs a pass again when asked to, without the events: the card gets its key in the first, and
+    /// the app hears nothing in either.
+    #[test]
+    fn a_discarded_pass_gives_no_key_away() {
+        for card_first in [true, false] {
+            let ctx = Context::default();
+            let (mut offer, mut heard, mut answers, mut passes) = (prompt(), Vec::new(), Vec::new(), 0);
+            let mut frame = |events: Vec<Event>| {
+                let mut output = ctx.run_ui(RawInput { events, ..RawInput::default() }, |ui| {
+                    passes += 1;
+                    ui.ctx().request_discard("a test");
+                    for card in [card_first, !card_first] {
+                        if card {
+                            answers.push(offer.show(ui.ctx()));
+                        } else {
+                            heard.extend(ui.input(|i| i.events.clone()));
+                        }
+                    }
+                });
+                output.textures_delta.clear();
+            };
+            for _ in 0..3 {
+                frame(Vec::new());
+            }
+            frame(vec![press(Key::Escape), Event::Text("a".into())]);
+            assert_eq!(passes, 8, "every frame ran twice");
+            assert_eq!(heard, [], "drawn first: {card_first}");
+            // An offer that was answered says so again if it is drawn again.
+            let (before, after) = answers.split_at(6);
+            assert!(before.iter().all(|a| *a == StartupPromptResponse::Pending), "drawn first: {card_first}: {before:?}");
+            assert_eq!(after, [StartupPromptResponse::Later; 2], "drawn first: {card_first}");
+        }
+    }
+
     /// A modal of the app's own above the card has the keyboard.
     #[test]
     fn a_modal_above_the_card_has_the_keyboard() {
@@ -645,6 +729,55 @@ mod tests {
         }
     }
 
+    /// The same for a window drawn in the middle of its parent's pass, which has the card or not.
+    #[test]
+    fn a_card_holds_the_keyboard_of_its_own_immediate_window() {
+        for card_in_child in [true, false] {
+            let ctx = Context::default();
+            ctx.set_embed_viewports(false);
+            let typed = vec![press(Key::Escape), Event::Text("a".into())];
+            let for_child = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let events = std::rc::Rc::clone(&for_child);
+            Context::set_immediate_viewport_renderer(move |ctx, mut window| {
+                let viewports = [(ViewportId::ROOT, ViewportInfo::default()), (window.ids.this, ViewportInfo::default())].into_iter().collect();
+                let input = RawInput { viewport_id: window.ids.this, viewports, events: events.take(), ..RawInput::default() };
+                ctx.run_ui(input, |ui| (window.viewport_ui_cb)(ui)).textures_delta.clear();
+            });
+            let mut card = Card::offer();
+            let (mut parent, mut child) = (Vec::new(), Vec::new());
+            let mut frame = |to_parent: Vec<Event>, to_child: Vec<Event>| {
+                for_child.replace(to_child);
+                let viewports = [(ViewportId::ROOT, ViewportInfo::default()), (second_window(), ViewportInfo::default())].into_iter().collect();
+                let mut output = ctx.run_ui(RawInput { viewports, events: to_parent, ..RawInput::default() }, |ui| {
+                    ui.ctx().show_viewport_immediate(second_window(), egui::ViewportBuilder::default(), |ui, _| {
+                        child.extend(ui.input(|i| i.events.clone()));
+                        if card_in_child {
+                            card.show(ui.ctx());
+                        }
+                    });
+                    // After the child's pass: the parent's input is its own again.
+                    parent.extend(ui.input(|i| i.events.clone()));
+                    if !card_in_child {
+                        card.show(ui.ctx());
+                    }
+                });
+                output.textures_delta.clear();
+                (std::mem::take(&mut parent), std::mem::take(&mut child), card.is_closed())
+            };
+            for _ in 0..3 {
+                frame(Vec::new(), Vec::new());
+            }
+            let (to_free, to_card) = if card_in_child {
+                ((typed.clone(), Vec::new()), (Vec::new(), typed.clone()))
+            } else {
+                ((Vec::new(), typed.clone()), (typed.clone(), Vec::new()))
+            };
+            let (parent, child, closed) = frame(to_free.0.clone(), to_free.1.clone());
+            assert_eq!((parent, child, closed), (to_free.0, to_free.1, false), "the free window, card in the child: {card_in_child}");
+            assert_eq!(frame(to_card.0, to_card.1), (Vec::new(), Vec::new(), true), "the window with the card, in the child: {card_in_child}");
+        }
+    }
+
     /// What counts as being busy, in any window: and that a window that closes with a button down
     /// doesn't hold the cards back for ever.
     #[test]
@@ -675,7 +808,12 @@ mod tests {
             rest(&ctx, PAUSE);
             assert_eq!(wait_for_pause(&ctx), None, "{ends:?}");
         }
+        // A button whose release got lost holds nothing back for ever; one that drags does.
         second(vec![button(true)]);
+        rest(&ctx, HELD);
+        assert_eq!(wait_for_pause(&ctx), None, "a button nobody has heard of for {HELD:?}");
+        second(vec![Event::PointerMoved(pos2(9.0, 9.0))]);
+        assert_eq!(wait_for_pause(&ctx), Some(PAUSE), "it was a long drag");
         rest(&ctx, PAUSE);
         ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
         assert_eq!(wait_for_pause(&ctx), None, "the window that closed is still pressed");

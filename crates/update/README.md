@@ -46,7 +46,8 @@ What the crate guarantees, with nothing for the app to call:
 - A key that was already down when the card came up answers nothing on it.
 - An offer nobody asked for (the check at start, `offer()`, an update that failed) waits for 2 seconds
   without a key, text, an open composition or a mouse button, in any window. A requested check answers
-  at once, and so does `offer()` while the result dialog is up.
+  at once, and so does `offer()` while the result dialog is up. If the card of a failed update is
+  dropped before it shows, the next offer of a check says why it failed.
 
 What is still the app's:
 
@@ -58,6 +59,11 @@ What is still the app's:
   card: don't start anything on them while a card is up. An empty preedit passes too.
 - What reads keys before egui's pass begins (`raw_input_hook`, a plugin's `input_hook` or a begin-pass
   callback) comes before the crate.
+- Zoom and quit by the keyboard stop under a card too, egui's own included: they read the same input.
+- The first pass after a card is gone still delivers no keys, since egui only then learns that the modal
+  is gone. A test that closes a card and types runs one more step in between.
+- A test that clicks or types and then calls `offer()` meets the pause: it offers first, or calls
+  `offer_without_a_pause()`, which is there for apps' tests only.
 - Put the focus back when the card closes, if that matters: the crate doesn't, because the widget may be
   gone by then.
 
