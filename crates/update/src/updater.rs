@@ -233,15 +233,25 @@ impl Updater {
     /// wait for this) or when it replaces an offer that is showing. Otherwise it waits for a pause
     /// like the offer of [`Self::check_at_start`], and [`Self::prompt_open`] is false until then.
     pub fn offer(&mut self, release: Release) {
-        if self.install.is_none() && !self.installed && crate::test_mode::dir().is_none() {
-            let prompt = StartupPrompt::new(self.app, release, self.version.clone());
-            if self.prompt.is_some() || self.ctx.as_ref().is_some_and(card_keys::card_up) {
-                self.postponed = None;
-                self.prompt = Some(prompt);
-            } else {
-                self.show_in_a_pause(prompt, false);
-            }
+        if self.prompt.is_some() || self.ctx.as_ref().is_some_and(card_keys::card_up) {
+            self.offer_without_a_pause(release);
+        } else if self.can_offer() {
+            self.show_in_a_pause(StartupPrompt::new(self.app, release, self.version.clone()), false);
         }
+    }
+
+    /// [`Self::offer`] that never waits. For an app's own tests only: a test that clicked or typed a
+    /// moment ago wants the card on the screen now. An app that ships calls [`Self::offer`].
+    #[doc(hidden)]
+    pub fn offer_without_a_pause(&mut self, release: Release) {
+        if self.can_offer() {
+            self.drop_postponed();
+            self.prompt = Some(StartupPrompt::new(self.app, release, self.version.clone()));
+        }
+    }
+
+    fn can_offer(&self) -> bool {
+        self.install.is_none() && !self.installed && crate::test_mode::dir().is_none()
     }
 
     /// Called with each context the app gives: the cards' keyboard and the pauses are read from it.
@@ -252,8 +262,19 @@ impl Updater {
 
     /// Shows a card nobody asked for: now if the person is idle, otherwise once they pause.
     fn show_in_a_pause(&mut self, prompt: StartupPrompt, from_check: bool) {
+        self.drop_postponed();
         self.postponed = Some(Postponed { prompt, from_check });
         self.show_postponed();
+    }
+
+    /// Forgets the card that waits for a pause; false when there is none. Why an update failed, which
+    /// nobody has read yet, stays for the next offer.
+    fn drop_postponed(&mut self) -> bool {
+        let Some(Postponed { prompt, from_check }) = self.postponed.take() else { return false };
+        if !from_check && prompt.status_message.is_some() {
+            self.failure = prompt.status_message;
+        }
+        true
     }
 
     /// Shows the card that waits for a pause, if this is one; if not, wakes the interface for the next.
@@ -305,9 +326,10 @@ impl Updater {
     }
 
     /// Dismisses an update that is offered, as its LATER does: nothing is recorded, and the next
-    /// start or requested check offers it again. So does an offer that still waits for the person to
-    /// pause, which would otherwise come up over what the app is about to ask. An update that installs or waits for the app to
-    /// close is left alone, so it can be called at any time. An app calls it:
+    /// start or requested check offers it again. The same goes for an offer that still waits for the
+    /// person to pause, which would otherwise come up over what the app is about to ask. An update that
+    /// installs or waits for the app to close is left alone, so it can be called at any time. An app
+    /// calls it:
     ///
     /// - before it opens an [`egui::Window`] of its own, which the offer would cover (a quit or
     ///   close-document command that asks to save first);
@@ -321,7 +343,7 @@ impl Updater {
         if offered {
             self.prompt = None;
         }
-        self.postponed.take().is_some() || offered
+        self.drop_postponed() || offered
     }
 
     /// Whether the startup prompt is showing: the card or the strip. False while an offer waits for
@@ -346,7 +368,7 @@ impl Updater {
             self.requested = true;
             self.status = Status::Checking;
             // Its answer takes the place of an offer nobody has seen.
-            self.postponed = None;
+            self.drop_postponed();
         }
         if self.check.is_some() {
             return;
@@ -385,7 +407,7 @@ impl Updater {
                     prompt.restart_only = held;
                     // The strip of an update scheduled elsewhere interrupts nobody.
                     if requested || self.waiting_elsewhere() {
-                        self.postponed = None;
+                        self.drop_postponed();
                         self.open_offer(prompt);
                     } else {
                         self.show_in_a_pause(prompt, true);
@@ -481,7 +503,7 @@ impl Updater {
     pub fn show_if(&mut self, ctx: &egui::Context, can_start: bool) -> Action {
         // An offer that still waits steps aside too, or it would come up over "save before closing?".
         if window_closing(ctx) {
-            self.postponed = None;
+            self.drop_postponed();
         }
         // The close waits for the app to hold no unsaved work: the user may have edited while the
         // update installed, and a close they cancel is asked again once the work is saved.
@@ -1353,6 +1375,48 @@ mod tests {
         card_keys::rest(&ctx, PAUSE);
         app_frame(&mut u, &ctx, Vec::new());
         assert_eq!(u.prompt.as_ref().and_then(|p| p.status_message.as_deref()), Some("Disk full"));
+    }
+
+    /// Why the installation failed outlives the card that waited to tell it: the next offer says it.
+    #[test]
+    fn the_reason_of_a_failure_nobody_read_is_told_by_the_next_offer() {
+        for who in ["a requested check", "the window", "the app"] {
+            let ctx = egui::Context::default();
+            let mut u = updater(Ok(Some(newer())));
+            let tx = installing(&mut u);
+            app_frame(&mut u, &ctx, Vec::new());
+            assert!(tx.send(Err("disk full".into())).is_ok());
+            app_frame(&mut u, &ctx, typed());
+            match who {
+                "the window" => _ = frame_closing(&mut u, &ctx),
+                "the app" => assert!(u.dismiss_offer()),
+                _ => {}
+            }
+            u.check_now(&ctx);
+            settle(&mut u, &ctx);
+            let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+            assert!(message.contains("Disk full"), "dropped by {who}: {message:?}");
+            assert_eq!(u.last_failure(), None, "told once");
+        }
+    }
+
+    /// What an app's own tests call right after a click or a key.
+    #[test]
+    fn an_offer_without_a_pause_is_up_at_once() {
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None));
+        app_frame(&mut u, &ctx, typed());
+        u.offer(newer());
+        assert!(!u.prompt_open());
+        u.offer_without_a_pause(newer());
+        assert!(u.prompt_open() && u.postponed.is_none());
+        assert_eq!(u.last_failure(), None, "an offer that waited is no failure");
+        // Under the same conditions as `offer`.
+        let mut u = updater(Ok(None));
+        let _tx = installing(&mut u);
+        u.prompt = None;
+        u.offer_without_a_pause(newer());
+        assert!(!u.prompt_open(), "an update is installing");
     }
 
     /// One frame with the updater's prompt drawn.
