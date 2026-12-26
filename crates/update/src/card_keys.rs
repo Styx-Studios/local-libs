@@ -111,11 +111,11 @@ struct Window {
 }
 
 impl Window {
-    /// Takes from `events` what isn't the app's.
-    fn filter(&mut self, events: &mut Vec<Event>) {
-        let under_card = self.card.is_some();
+    /// Takes from `events` what isn't the app's. True when it took something.
+    fn filter(&mut self, events: &mut Vec<Event>) -> bool {
+        let (under_card, all) = (self.card.is_some(), events.len());
         if !under_card && self.spent.is_empty() {
-            return;
+            return false;
         }
         // The text of a repeat that was dropped comes right after it.
         let mut text_of_repeat = false;
@@ -150,6 +150,7 @@ impl Window {
                 _ => true,
             }
         });
+        events.len() != all
     }
 }
 
@@ -222,12 +223,11 @@ impl egui::Plugin for CardKeys {
             window.card = card;
             window.keys.clear();
             window.copying = false;
-            window.filter(&mut i.events);
+            if window.filter(&mut i.events) {
+                i.raw.events.clone_from(&i.events);
+            }
             // Lost with the focus of the window, not let go.
             window.spent.retain(|key| i.keys_down.contains(key));
-            if card.is_some() {
-                i.raw.events.retain(|e| !is_typing(e));
-            }
         });
     }
 }
@@ -347,6 +347,8 @@ mod tests {
                     field.request_focus();
                 }
                 ui.input_mut(|i| {
+                    let raw = i.raw.events.iter().filter(|e| is_typing(e)).count();
+                    assert_eq!(raw, i.events.iter().filter(|e| is_typing(e)).count(), "`raw.events` tells another story");
                     heard.extend(i.events.iter().filter(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. })).cloned());
                     for key in [Key::Enter, Key::Space, Key::Escape, Key::Tab] {
                         if *takes {
@@ -488,6 +490,15 @@ mod tests {
                 scene.card = Some(Card::offer());
                 scene.frame(vec![press(Key::Tab), press(key)]);
                 assert!(scene.up(), "{key:?}, drawn first: {card_first}");
+                // A card that comes back has its size already, and works from its first pass.
+                scene.frame(vec![event(Key::Tab, false), event(key, false)]);
+                scene.frame(Vec::new());
+                scene.card = None;
+                scene.frame(Vec::new());
+                scene.frame(Vec::new());
+                scene.card = Some(Card::offer());
+                scene.frame(vec![press(Key::Tab), press(key)]);
+                assert!(scene.up(), "{key:?} on a card that came back, drawn first: {card_first}");
             }
         }
     }

@@ -1247,6 +1247,15 @@ mod tests {
         settle(&mut u, &ctx);
         assert!(u.prompt_open(), "the person asked and waits");
         assert!(u.postponed.is_none());
+        // The requested answer takes the place of the offer that waited, whatever it is.
+        let (ctx, mut u) = found_while_typing(Paths::under(dir.path()));
+        u.source = Some(Arc::new(|| Err("offline".into())));
+        u.check_now(&ctx);
+        settle(&mut u, &ctx);
+        card_keys::rest(&ctx, PAUSE);
+        app_frame(&mut u, &ctx, Vec::new());
+        assert_eq!(u.status(), &Status::Failed("offline".into()));
+        assert!(!u.prompt_open(), "the old offer came up over the answer");
         // Asked for while the check at start runs, too.
         let mut u = updater(Ok(Some(newer()))).with_paths(Paths::under(dir.path()));
         u.check_at_start(&ctx);
