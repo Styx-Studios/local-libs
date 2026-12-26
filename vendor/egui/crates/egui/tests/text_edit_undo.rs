@@ -440,6 +440,83 @@ fn an_edit_recorded_with_the_cursor_already_after_it_can_be_undone_past_it() {
     assert_eq!(texts.last().map(String::as_str), Some("draft"), "{texts:?}");
 }
 
+/// The application replaces the whole text by a shorter one and does not touch the cursor.
+#[test]
+fn a_recorded_edit_shorter_than_the_cursor_can_be_undone() {
+    // The third has more bytes, but fewer chars, than the cursor is into the old text.
+    for after in ["a", "", "áéíóúã", "日本"] {
+        for select in [false, true] {
+            for with_focus in [false, true] {
+                let mut field = Field::new("");
+                field.type_text("abcdefghijkl");
+                if select {
+                    let shift_left = key(Key::ArrowLeft, Modifiers::SHIFT);
+                    field.frame(vec![shift_left; 11]);
+                }
+                if !with_focus {
+                    field.leave();
+                }
+                field.text = after.to_owned();
+                TextEditState::record_edit(&field.ctx, field.id, "abcdefghijkl", after);
+                let case = format!("{after:?} select={select} with_focus={with_focus}");
+                assert_eq!(field.undo(), "abcdefghijkl", "{case}");
+                let mut texts = vec![];
+                for _ in 0..3 {
+                    texts.push(field.undo().to_owned());
+                }
+                assert!(texts.contains(&String::new()), "{case} {texts:?}");
+            }
+        }
+    }
+}
+
+/// A drag elsewhere that writes in the field, as pointing at cells does in a formula: every change
+/// has to be recorded, or none of them counts.
+#[test]
+fn a_drag_elsewhere_keeps_the_history_only_if_every_change_is_recorded() {
+    let changes = ["=A1", "=A1:A2", "=A1:A3"];
+    for unrecorded in [None, Some(0), Some(1), Some(2)] {
+        for change_first in [true, false] {
+            let mut field = Field::new("");
+            field.type_text("=");
+            field.step = 0.05;
+            let mut pos = pos2(210.0, 210.0);
+            let show = |field: &mut Field, ui: &mut Ui| field.show_as_is(ui);
+            field.run(vec![Event::PointerMoved(pos)], show);
+            field.run(vec![button(pos, true)], show);
+            for (i, change) in changes.into_iter().enumerate() {
+                pos.x += 15.0;
+                field.run(vec![Event::PointerMoved(pos)], |field, ui| {
+                    if !change_first {
+                        field.show_as_is(ui);
+                    }
+                    if unrecorded == Some(i) {
+                        field.text = change.to_owned();
+                    } else {
+                        field.insert(change);
+                    }
+                    if change_first {
+                        field.show_as_is(ui);
+                    }
+                });
+            }
+            field.run(vec![button(pos, false)], show);
+            field.run(vec![], show);
+            field.step = 2.0;
+            field.leave();
+
+            let case = format!("unrecorded={unrecorded:?} change_first={change_first}");
+            if unrecorded.is_none() {
+                for text in ["=A1:A2", "=A1", "=", ""] {
+                    assert_eq!(field.undo(), text, "{case}");
+                }
+            } else {
+                assert_eq!(field.undo(), "=A1:A3", "{case}");
+            }
+        }
+    }
+}
+
 /// The button is drawn before the field: the text changes, declared, in the pass the click takes the
 /// focus from it.
 #[test]

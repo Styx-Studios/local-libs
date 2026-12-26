@@ -164,7 +164,11 @@ an app calls `TextEditState::record_edit` (6 below).
 6. **`TextEditState::record_edit(ctx, id, before, after)`:** the application edited the text itself (a button that
    inserts something). `before` and `after` go into the history as one undo step, so the next session finds the
    text it expects, and any other text still drops the history. If `before` is not the text the field left, the
-   older history goes. Ignored for a password field. `CompletionPopup` calls it for an accepted suggestion:
+   older history goes; it must be the field's own text, since undo shows it again. Ignored for a password field.
+   During a press outside of the field **every** change has to be recorded, each pass of a drag included, and each is
+   one undo step, within the limit of 100 (`max_undos`). One left out marks the session as in 2 and the history goes
+   with the focus: `record_edit` does not take the mark off, or an item switched without a record, followed by a recorded
+   edit, would leak. It locks the `Context`: never call it inside `ui.input_mut(…)` or `ctx.data_mut(…)`. `CompletionPopup` calls it for an accepted suggestion:
    the click on it is a press outside of the field.
 
 There is no digest of the text: the undoer is fed the text at the end of every pass with the focus, so its
@@ -181,6 +185,8 @@ Known limits:
   everything deleted in A, then the same field, empty, in B. On purpose: dropping the history of an empty text would
   take the undo from whoever deleted everything by mistake, left and came back.
 - The same id shown in two windows with different texts: each window drops the other's history (before, they mixed).
+- A field that follows a value dragged in another control (a slider beside it) while it has the focus loses its history
+  when the focus leaves, unless the application records every change. Accepted.
 - A password field that disappears with the focus in it leaves its history in memory until the id is shown again. It
   cannot be reached from the interface: the next session drops it first.
 
