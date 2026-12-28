@@ -62,7 +62,7 @@ fn run_configured(enabled: Backends, answer: Option<Answer>, configure: impl FnO
         "Test App",
         NativeOptions::default(),
         Box::new(|_| Ok(Box::new(Blank))),
-        Build { enabled, try_opengl },
+        Build { enabled, try_opengl, last: None },
         configure,
         |_, options, _| {
             starts.push(backends_of(&options));
@@ -135,7 +135,7 @@ fn a_window_that_opens_on_a_gpu_of_directx_12_never_tries_the_driver() {
         "Test App",
         NativeOptions::default(),
         Box::new(|_| Ok(Box::new(Blank))),
-        Build { enabled: WINDOWS_BUILD, try_opengl },
+        Build { enabled: WINDOWS_BUILD, try_opengl, last: None },
         |options| configured(options, WINDOWS, WINDOWS_BUILD, None, None, |_| vec![GPU, WARP]),
         |_, _, _| Ok(()),
         &Rc::new(Record::start(None, "Test App")),

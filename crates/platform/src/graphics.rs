@@ -66,6 +66,10 @@
 //! shown everything there is but the adapter that failed, which includes what it may never have seen in
 //! this app: OpenGL's adapters and WARP. One that refuses WARP has only the others.
 //!
+//! An app with another way to draw (eframe's other renderer, a copy of itself that draws on the processor)
+//! gives it to [`Launch::last_start`]: it is tried after these starts, before the person is told, and the
+//! message has it too when it fails. Not when `WGPU_BACKEND` chose.
+//!
 //! # The OpenGL driver, tried in a copy of the app
 //!
 //! On Windows, an app whose `main` begins with [`answer_opengl_probe`] and gives what it returns to
@@ -101,6 +105,9 @@
 //! ([`Choice`]), and [`fallback_backends`] with [`set_backends`] for a second start.
 
 mod env;
+mod last_start;
+#[cfg(test)]
+mod last_start_tests;
 mod launch;
 #[cfg(test)]
 mod launch_tests;
@@ -133,6 +140,7 @@ use eframe::{
     egui_wgpu::WgpuSetup,
     wgpu::{Backends, DeviceType, Dx12Compiler, Instance},
 };
+pub use last_start::{LastStart, LaunchWithLastStart};
 pub use launch::Launch;
 pub use main_source::main_answers_first;
 pub use notice::FailureText;

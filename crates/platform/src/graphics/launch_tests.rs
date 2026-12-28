@@ -58,8 +58,8 @@ pub(super) const LINUX_BUILD: Backends = Backends::VULKAN.union(Backends::GL);
 pub(super) const MAC_BUILD: Backends = Backends::METAL;
 
 /// An app that gave no OpenGL probe, in a build that has `enabled`.
-pub(super) fn build(enabled: Backends) -> Build {
-    Build { enabled, try_opengl: None }
+pub(super) fn build<'app>(enabled: Backends) -> Build<'app> {
+    Build { enabled, try_opengl: None, last: None }
 }
 
 struct Run {
@@ -157,7 +157,7 @@ fn two_failures_say_what_each_start_tried() {
         Attempt { backends: Backends::DX12, error: "Adapter selection failed: no luck 1".into() },
         Attempt { backends: Backends::GL, error: "Adapter selection failed: no luck 2".into() },
     ];
-    assert_eq!(run.failure, Some(Failure { attempts, chosen_by_user: false }));
+    assert_eq!(run.failure, Some(Failure { attempts, chosen_by_user: false, last: None }));
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn picked(found: &[Dx12Adapter], configure_app: impl FnOnce(&mut NativeOptions))
 #[cfg(windows)]
 fn picked_in(
     record: &Rc<Record>,
-    build: Build,
+    build: Build<'static>,
     found: &[Dx12Adapter],
     configure_app: impl FnOnce(&mut NativeOptions),
 ) -> Vec<(Backends, Result<DeviceType, String>)> {
@@ -271,7 +271,7 @@ fn the_adapter_that_failed_is_not_picked_again() {
 #[cfg(windows)]
 #[test]
 fn an_opengl_that_does_not_load_leaves_warp_for_the_second_start() {
-    let dead = Build { enabled: WINDOWS_BUILD, try_opengl: Some(Box::new(|| opengl::Answer::Ended(None))) };
+    let dead = Build { enabled: WINDOWS_BUILD, try_opengl: Some(Box::new(|| opengl::Answer::Ended(None))), last: None };
     let picks = picked_in(&no_record(), dead, &[GPU, WARP], |_| {});
     assert_eq!(picks.last(), Some(&(Backends::DX12, Ok(DeviceType::Cpu))), "{picks:?}");
 }
@@ -377,7 +377,7 @@ fn an_apps_own_instance_is_tried_once() {
     );
     assert!(result.is_err());
     let attempts = vec![Attempt { backends: Backends::empty(), error: "Adapter selection failed: no luck".into() }];
-    assert_eq!(failure, Some(Failure { attempts, chosen_by_user: false }));
+    assert_eq!(failure, Some(Failure { attempts, chosen_by_user: false, last: None }));
 }
 
 #[test]
