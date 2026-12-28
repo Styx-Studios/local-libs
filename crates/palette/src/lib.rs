@@ -86,13 +86,18 @@ impl Palette {
         if self.open { self.close() } else { self.open() }
     }
 
-    /// Ctrl+K (Cmd+K on macOS) was pressed this frame; the key is consumed. Only for apps where Ctrl+K is free.
+    /// Ctrl+K (Cmd+K on macOS) was pressed this frame. The key is consumed, and so are the repeats of a held one, which
+    /// answer `false`: the palette does not open and close while the key is down. Only for apps where Ctrl+K is free.
     pub fn shortcut_pressed(ctx: &egui::Context) -> bool {
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        ctx.input_mut(|i| consume_press(i, egui::Modifiers::COMMAND, egui::Key::K))
     }
 
     /// Draws the palette (when open) and returns the id of the command the user ran, if any. The palette closes after
     /// a run, on Escape and on a click outside it.
+    ///
+    /// Enter runs a command when it goes down, never by repeating: the one that opened the palette, or that ran the last
+    /// command, chooses nothing here however long it is held. The repeats are consumed while the palette is open; after it
+    /// closes they are the app's, which must not let them confirm what the command opened.
     pub fn show(&mut self, ctx: &egui::Context, labels: &Labels<'_>, commands: &[Command]) -> Option<String> {
         if !self.open {
             return None;
@@ -104,7 +109,7 @@ impl Palette {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                consume_press(i, egui::Modifiers::NONE, egui::Key::Enter),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
             )
         });
@@ -178,6 +183,22 @@ impl Palette {
         }
         ran
     }
+}
+
+/// Takes every press of `key` out of this frame's input, repeats included, and tells whether one of them was the key
+/// going down (egui marks as a repeat any press of a key that is already down).
+fn consume_press(input: &mut egui::InputState, modifiers: egui::Modifiers, key: egui::Key) -> bool {
+    let mut went_down = false;
+    input.events.retain(|event| match event {
+        egui::Event::Key { key: pressed_key, pressed: true, repeat, modifiers: held, .. }
+            if *pressed_key == key && held.matches_logically(modifiers) =>
+        {
+            went_down |= !repeat;
+            false
+        }
+        _ => true,
+    });
+    went_down
 }
 
 /// One row: the label, its group, and the shortcut at the right; the selected row is highlighted.
