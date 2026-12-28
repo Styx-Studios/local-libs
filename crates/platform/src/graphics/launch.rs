@@ -28,7 +28,9 @@ use std::{cell::RefCell, io::Write, path::PathBuf, process::ExitCode, rc::Rc, sy
 ///
 /// A start that fails with a graphics error before the app exists is tried once more, on what is left:
 /// after DirectX 12 on a GPU, another GPU of DirectX 12, OpenGL's or else WARP; after OpenGL, DirectX 12;
-/// after both, WARP.
+/// after both, WARP. An app's own adapter selector picks in both starts, and in the second it is not
+/// shown the adapter that failed.
+///
 /// When that fails too, the person is told: on stderr, or in a message box on Windows when stderr goes
 /// nowhere, as for an app opened from the desktop. The error is returned in every case, for the exit
 /// code; any other error comes back as `run_native` returns it, unsaid.
@@ -281,7 +283,6 @@ pub(super) fn start<'app>(
     mut open: impl FnMut(&str, NativeOptions, AppCreator<'app>) -> eframe::Result,
     record: &Rc<Record>,
 ) -> (eframe::Result, Option<Failure>) {
-    let app_selects = matches!(&options.wgpu_options.wgpu_setup, WgpuSetup::CreateNew(create) if create.native_adapter_selector.is_some());
     let configured = configure(&mut options);
     let shader_compiler = match &options.wgpu_options.wgpu_setup {
         WgpuSetup::CreateNew(create) if configured.choice.is_some() => {
@@ -357,7 +358,7 @@ pub(super) fn start<'app>(
         record.line(&format!("Start {number} failed: {error}"));
         log::error!("graphics: the window did not open with {backends:?}: {error}");
         attempts.push(Attempt { backends, error });
-        let second = choice.as_ref().and_then(|choice| second_start(choice, app_selects, picked.get()));
+        let second = choice.as_ref().and_then(|choice| second_start(choice, picked.get()));
         let second = second.and_then(|second| {
             let backends = opengl.checked(second.backends, &mut attempts, record);
             (!backends.is_empty()).then_some(Second { backends, ..second })
@@ -398,19 +399,19 @@ pub(super) struct Second {
 ///
 /// - After DirectX 12 alone, OpenGL, with whatever DirectX 12 has besides `picked`: another GPU, WARP.
 ///   When nothing was picked, no adapter of DirectX 12 draws on the window, and when WARP was, no other
-///   one does: only OpenGL is left. An app with an adapter
-///   selector of its own (`app_selects`) could pick the same one again, so there it is OpenGL alone.
+///   one does: only OpenGL is left. An app's own adapter selector is not shown `picked`
+///   ([`order::leave_out`]), so it can't pick the same one again.
 /// - After OpenGL alone, DirectX 12.
 /// - After both, DirectX 12 alone: OpenGL's GPU went before WARP, and an adapter that is listed can
 ///   still fail to draw. Nothing when WARP is what failed.
-pub(super) fn second_start(choice: &Choice, app_selects: bool, picked: Option<&AdapterInfo>) -> Option<Second> {
+pub(super) fn second_start(choice: &Choice, picked: Option<&AdapterInfo>) -> Option<Second> {
     let Basis::Probed(found) = &choice.basis else {
         return None;
     };
     let gl_alone = Some(Second { backends: Backends::GL, without: None });
     match (choice.backends, picked) {
         (Backends::DX12, None) => gl_alone,
-        (Backends::DX12, Some(picked)) if app_selects || order::is_warp(picked) => gl_alone,
+        (Backends::DX12, Some(picked)) if order::is_warp(picked) => gl_alone,
         (Backends::DX12, Some(picked)) => {
             let draws = found.iter().filter(|adapter| adapter.meets_limits || adapter.device_type == DeviceType::Cpu);
             if draws.count() > 1 { Some(Second { backends: Backends::DX12 | Backends::GL, without: Some(picked.clone()) }) } else { gl_alone }
