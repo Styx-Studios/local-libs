@@ -174,6 +174,17 @@ the struct may gain lines, so it can't be written out whole.
 An app that brings a wgpu instance of its own (`WgpuSetup::Existing`) gets the message and the record,
 with no choice of backends, no second start and no word about `WGPU_BACKEND`.
 
+An app that keeps a start of its own (it chooses the backends by a preference of the person, or goes on in
+another process after a failure) has these pieces, and tells the person in its own words:
+
+- `answer_opengl_probe()`, still the first line of `main`, and `refusal()` on what it returns, asked right before
+  the first instance with OpenGL or eframe's glow renderer: why OpenGL has to stay out, or `None`. It may start a
+  copy of the app (Windows only), which runs once however many times it is asked, by a `Launch` given the same
+  value too.
+- `Record`: `start(path, "Local App 1.2.3")`, `line(..)` before each step, `path()` for the message, and
+  `resume(..)` in the process that goes on after a failed one.
+- `stderr_is_lost()`: whether what the app writes to stderr is read by nobody, so that a person needs a box.
+
 The requirement, for the README of each app: "Windows 10 version 1709 or later, 64-bit; without DirectX
 12 and without OpenGL 3.3, the window is drawn by the CPU."
 

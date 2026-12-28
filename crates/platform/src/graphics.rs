@@ -102,7 +102,10 @@
 //!
 //! An app that has to call eframe itself uses the pieces: [`configure`] on the
 //! `eframe::NativeOptions`, once, before `eframe::run_native`, which returns what it chose
-//! ([`Choice`]), and [`fallback_backends`] with [`set_backends`] for a second start.
+//! ([`Choice`]), and [`fallback_backends`] with [`set_backends`] for a second start. One that chooses the
+//! backends by itself, or goes on in another process after a failure, asks [`OpenGlProbe::refusal`] before
+//! it uses OpenGL, keeps its [`Record`], and learns from [`stderr_is_lost`] whether a message has to go in a
+//! box. The message is its own: it knows what it tried and what there is to offer.
 
 mod env;
 mod last_start;
@@ -146,6 +149,8 @@ pub use main_source::main_answers_first;
 pub use notice::FailureText;
 pub use opengl::{OpenGlProbe, answer_opengl_probe};
 pub use probe::probe_dx12;
+pub use record::Record;
+pub use stderr::is_lost as stderr_is_lost;
 
 /// What the probe learned about one DirectX 12 adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

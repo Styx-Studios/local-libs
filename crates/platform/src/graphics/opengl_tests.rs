@@ -5,7 +5,7 @@
 use super::{
     launch::{Build, Failure, configured, start},
     launch_tests::{Blank, GPU, LINUX_BUILD, WARP, WINDOWS, WINDOWS_BUILD, backends_of, graphics_error},
-    opengl::{ADAPTER, Answer, FLAG, NO_ADAPTER, is_request, read_answer, say},
+    opengl::{ADAPTER, Answer, FLAG, NO_ADAPTER, OpenGlProbe, is_request, read_answer, say},
     record::Record,
     record_tests::Folder,
     *,
@@ -15,6 +15,7 @@ use std::{
     ffi::OsString,
     io::{self, Read, Write},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -189,6 +190,38 @@ fn the_message_says_what_became_of_opengl() {
     }
 }
 
+/// A probe nobody asked yet, in an app that is no copy.
+fn probe() -> OpenGlProbe {
+    OpenGlProbe { inside: false, answer: Arc::default() }
+}
+
+#[test]
+fn an_app_with_a_start_of_its_own_learns_why_opengl_has_to_stay_out() {
+    let ended = "the process that tried the OpenGL driver ended before answering (exit code 0xc0000005)";
+    for (answer, refusal) in [
+        (LOADS, None),
+        (Answer::Loads { adapter: false }, None),
+        (unasked(), None),
+        (ENDED, Some(ended)),
+        (STUCK, Some("the process that tried the OpenGL driver did not answer in 10s")),
+    ] {
+        assert_eq!(probe().refusal_on(true, || answer.clone()).as_deref(), refusal, "{answer:?}");
+    }
+    // The argument means nothing there: the copy would be a second window.
+    assert_eq!(probe().refusal_on(false, || panic!("a copy was started")), None, "off Windows");
+}
+
+/// The driver that hangs costs its 10 seconds once, whoever asks: the app for OpenGL and then for glow, or a `Launch`.
+#[test]
+fn the_copy_runs_once_for_all_who_ask() {
+    let probe = probe();
+    let again = probe.clone();
+    assert!(probe.refusal_on(true, || STUCK).is_some());
+    assert!(probe.refusal_on(true, || panic!("a second copy")).is_some());
+    assert!(again.refusal_on(true, || panic!("a second copy")).is_some());
+    assert_eq!(again.ask(), STUCK);
+}
+
 #[test]
 fn only_the_argument_alone_is_a_request() {
     let asks = |args: &[&str]| is_request(args.iter().map(OsString::from));
@@ -266,7 +299,7 @@ mod copies {
     use super::*;
     use crate::graphics::{
         answer_opengl_probe,
-        opengl::{GUARD, OpenGlProbe, answer, ask, opengl_has_an_adapter},
+        opengl::{GUARD, answer, ask, opengl_has_an_adapter},
     };
     use std::{
         fs::File,
@@ -462,7 +495,7 @@ mod copies {
     #[test]
     fn whatever_opens_in_the_place_of_the_copy_starts_no_other() {
         assert_eq!(ask(&mut copy("is the app"), PLENTY), Answer::Ended(Some(40)));
-        assert!(matches!(OpenGlProbe { inside: true }.ask(), Answer::Unasked(_)));
+        assert!(matches!(OpenGlProbe { inside: true, answer: Arc::default() }.ask(), Answer::Unasked(_)));
         assert!(std::env::var_os(GUARD).is_none() && !answer_opengl_probe().inside, "this process is no copy");
     }
 }
