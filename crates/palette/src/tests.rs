@@ -306,3 +306,87 @@ fn the_palette_fits_a_narrow_window() {
     let input = harness.get_by_role(egui::accesskit::Role::TextInput).rect();
     assert!(input.left() >= 0.0 && input.right() <= 340.0, "the box stays inside a 340 pt window: {input:?}");
 }
+
+/// `key` going down again without coming up: what a held key sends. egui marks every one after the first as a repeat.
+fn hold(harness: &mut Harness<'static, State>, key: egui::Key, frames: usize) {
+    for _ in 0..frames {
+        harness.key_down(key);
+        harness.run_steps(1);
+    }
+}
+
+/// An app that opens the palette by Ctrl+K, and counts the Ctrl+K that is left for it.
+fn shortcut_harness() -> Harness<'static, (Palette, usize)> {
+    Harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+        |ui, (palette, left): &mut (Palette, usize)| {
+            let ctx = ui.ctx().clone();
+            if Palette::shortcut_pressed(&ctx) {
+                palette.toggle();
+            }
+            let _ = palette.show(&ctx, &Labels { placeholder: "", empty: "" }, &commands());
+            *left += usize::from(ctx.input(|i| i.key_pressed(egui::Key::K)));
+        },
+        (Palette::default(), 0),
+    )
+}
+
+/// Ctrl+K kept down opens the palette once, and its repeats reach nothing in the app.
+#[test]
+fn a_held_shortcut_toggles_the_palette_once() {
+    let mut harness = shortcut_harness();
+    harness.run_steps(1);
+    let mut open = Vec::new();
+    for _ in 0..5 {
+        harness.key_down_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        harness.run_steps(1);
+        open.push(harness.state().0.is_open());
+    }
+    assert_eq!(open, vec![true; 5], "the repeats of the key opened and closed it");
+    assert_eq!(harness.state().1, 0, "a repeat went on to the app");
+    // Let go and pressed again, it closes.
+    harness.key_up_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    harness.key_down_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    harness.run_steps(1);
+    assert!(!harness.state().0.is_open());
+}
+
+/// The Enter that opened the palette (on the magnifier's button) is still down: it runs nothing, and does not reach
+/// the app either. Let go and pressed again, it runs.
+#[test]
+fn an_enter_already_down_when_the_palette_opens_runs_nothing() {
+    let mut harness = harness();
+    harness.state_mut().palette.close();
+    hold(&mut harness, egui::Key::Enter, 1);
+    harness.state_mut().palette.open();
+    hold(&mut harness, egui::Key::Enter, 5);
+    assert_eq!(harness.state().ran, Vec::<String>::new());
+    assert!(harness.state().palette.is_open());
+    assert!(!harness.ctx.input(|i| i.key_pressed(egui::Key::Enter)), "the repeat went on to the app");
+    harness.key_up(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert_eq!(harness.state().ran, vec!["open".to_string()]);
+}
+
+/// The command that Enter ran opens the palette again (a second list to choose from): the same press does not choose there.
+#[test]
+fn a_held_enter_runs_one_command_only() {
+    let mut harness = harness();
+    harness.run_steps(2);
+    hold(&mut harness, egui::Key::Enter, 1);
+    assert_eq!(harness.state().ran, vec!["open".to_string()]);
+    harness.state_mut().palette.open();
+    hold(&mut harness, egui::Key::Enter, 5);
+    assert_eq!(harness.state().ran, vec!["open".to_string()]);
+}
+
+/// The arrows go on repeating: held, they walk the list.
+#[test]
+fn a_held_arrow_walks_the_list() {
+    let mut harness = harness();
+    harness.run_steps(2);
+    hold(&mut harness, egui::Key::ArrowDown, 4);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert_eq!(harness.state().ran, vec!["zoom-in".to_string()]);
+}
