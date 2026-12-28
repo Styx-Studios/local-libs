@@ -60,7 +60,11 @@
 //! | what `WGPU_BACKEND` chose   | nothing                                                         |
 //!
 //! The first row is `GL` alone when DirectX 12 has no other adapter, or none that draws on the window
-//! (WARP was already what failed, or nothing was), and in an app with an adapter selector of its own.
+//! (WARP was already what failed, or nothing was).
+//!
+//! An app with an adapter selector of its own picks by it in both starts. In the second one the selector is
+//! shown everything there is but the adapter that failed, which includes what it may never have seen in
+//! this app: OpenGL's adapters and WARP. One that refuses WARP has only the others.
 //!
 //! # The OpenGL driver, tried in a copy of the app
 //!

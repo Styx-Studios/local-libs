@@ -101,8 +101,8 @@ make `main` return `ExitCode` (its early `Ok(())` become `ExitCode::SUCCESS`), d
   second start. A value that names no backend counts as unset; a list keeps the names it got right.
 - **Second start.** When the first start fails with a graphics error before the app is created, what is
   left is tried once: after DirectX 12 on a GPU, the computer's other GPU on DirectX 12, OpenGL on a GPU
-  or else WARP; after OpenGL, DirectX 12; after both, WARP, unless it is what just failed. An app with an adapter selector of its own keeps it,
-  and gets OpenGL alone after DirectX 12. The app's creator runs at most once, and a
+  or else WARP; after OpenGL, DirectX 12; after both, WARP, unless it is what just failed. An app with an adapter selector of its own keeps it:
+  in the second start it is asked again, and is shown all of these but the adapter that failed. The app's creator runs at most once, and a
   `window_builder` hook is kept (`NativeOptions::clone` drops it). Leave `run_and_return` on.
 - **The OpenGL driver, tried in a copy of the app** (Windows, with `probe_opengl`). wgpu loads the
   driver while it creates the instance, and one that faults there (a Radeon older than GCN, a
