@@ -541,3 +541,40 @@ fn the_enter_that_opens_the_palette_in_its_own_frame_runs_nothing() {
     assert!(harness.state().0.is_open());
     assert_eq!(harness.state().1, Vec::<String>::new());
 }
+
+/// How tall the whole palette is, box and list.
+fn height(harness: &Harness<'static, State>) -> f32 {
+    harness.ctx.memory(|m| m.area_rect(egui::Id::unique("craft-palette"))).map_or(0.0, |rect| rect.height())
+}
+
+/// The list takes its 320 pt (or what the window has below the box) whenever it has the commands for it: on the first
+/// opening, after a filter that found little, and on opening again after closing on such a filter.
+#[test]
+fn a_long_list_has_its_whole_height_every_time() {
+    for (window, least) in [(800.0, 340.0), (300.0, 200.0)] {
+        let commands = (0..30).map(|i| Command::new(format!("c{i}"), format!("Command {i:02}"), "Group")).collect();
+        let state = State { palette: Palette::default(), commands, ran: Vec::new(), left: Vec::new() };
+        let mut harness = harness_in(egui::vec2(800.0, window), state);
+        harness.run_steps(2);
+        harness.state_mut().palette.open();
+        harness.run_steps(3);
+        let first = height(&harness);
+        frame(&mut harness, vec![text("07")]);
+        harness.run_steps(3);
+        let little = height(&harness);
+        frame(&mut harness, vec![key(egui::Key::Backspace), key(egui::Key::Backspace)]);
+        harness.run_steps(3);
+        let again = height(&harness);
+        frame(&mut harness, vec![text("07")]);
+        harness.run_steps(3);
+        harness.state_mut().palette.close();
+        harness.run_steps(3);
+        harness.state_mut().palette.open();
+        harness.run_steps(3);
+        let reopened = height(&harness);
+        assert!(first > least && first <= window - 72.0, "first opening, window of {window}: {first}");
+        assert!(little < 100.0, "one match: {little}");
+        assert!((again - first).abs() < 1.0, "many matches again, window of {window}: {again}, not {first}");
+        assert!((reopened - first).abs() < 1.0, "opened again, window of {window}: {reopened}, not {first}");
+    }
+}
