@@ -325,31 +325,89 @@ fn a_number_out_of_a_range_that_does_not_clamp_it_is_kept() {
     assert_eq!(form.value, 1.0);
 }
 
-/// The number beside a `Slider` is a `DragValue`.
+/// The number beside a `Slider` is a `DragValue`: `Tab` goes into it and out again.
 #[test]
 fn the_number_of_a_slider_is_kept() {
-    for clamping in [
-        SliderClamping::Always,
-        SliderClamping::Edits,
-        SliderClamping::Never,
-    ] {
-        let ctx = Context::default();
-        let (mut value, mut changes, mut stops) = (EXACT, 0, 0);
-        for _ in 0..6 {
-            let input = RawInput {
-                events: vec![key_event(Key::Tab, true), key_event(Key::Tab, false)],
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                let slider = Slider::new(&mut value, 0.0..=100.0).clamping(clamping);
-                let response = ui.add(slider);
-                changes += usize::from(response.changed());
-                stops += usize::from(ui.memory(|mem| mem.focused().is_some()));
-            });
-            output.textures_delta.clear();
+    use SliderClamping::{Always, Edits, Never};
+    type Configure = for<'a> fn(Slider<'a>) -> Slider<'a>;
+    let plain: Configure = |slider| slider;
+    let stepped: Configure = |slider| slider.step_by(0.125);
+    let logarithmic: Configure = |slider| slider.logarithmic(true);
+    let cases = [
+        (plain, EXACT, [Always, Edits, Never].as_slice()),
+        (logarithmic, EXACT, &[Always, Edits, Never]),
+        // On a step, but with more decimals than are shown.
+        (stepped, 2.625, &[Always, Edits, Never]),
+        // Between two steps, where a `Slider` that always clamps would not leave it.
+        (stepped, EXACT, &[Edits, Never]),
+    ];
+    for (case, (configure, exact, clampings)) in cases.into_iter().enumerate() {
+        for &clamping in clampings {
+            let ctx = Context::default();
+            let (mut value, mut changes) = (exact, 0);
+            let mut in_the_number = Vec::new();
+            for _ in 0..8 {
+                let input = RawInput {
+                    events: vec![key_event(Key::Tab, true), key_event(Key::Tab, false)],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let slider = configure(Slider::new(&mut value, 0.0..=100.0));
+                    changes += usize::from(ui.add(slider.clamping(clamping)).changed());
+                    let _ = ui.add(Button::new("After"));
+                });
+                output.textures_delta.clear();
+                // The number is the only text field here.
+                in_the_number.push(ctx.text_edit_focused());
+            }
+            let left = in_the_number.windows(2).any(|pass| pass == [true, false]);
+            assert!(left, "Tab went in and out of the number: {in_the_number:?}");
+            assert_eq!((value, changes), (exact, 0), "case {case}, {clamping:?}");
         }
-        assert!(stops >= 2, "Tab went through the rail and the number");
-        assert_eq!((value, changes), (EXACT, 0), "{clamping:?}");
+    }
+}
+
+/// The app's own integer, with no closure in between.
+#[test]
+fn an_integer_is_kept_and_typed() {
+    for update in [true, false] {
+        for (typed, wanted, wanted_changes) in [
+            ("", 1234, 0),
+            ("1234", 1234, 0),
+            ("57", 57, 1),
+            ("7.9", 7, 1),
+        ] {
+            let ctx = Context::default();
+            let (mut value, mut changes, mut was_focused) = (1234_i32, 0, false);
+            let tab = || vec![key_event(Key::Tab, true), key_event(Key::Tab, false)];
+            let text = (!typed.is_empty()).then(|| Event::Paste(typed.to_owned()));
+            for events in [
+                tab(),
+                vec![],
+                text.into_iter().collect(),
+                tab(),
+                vec![],
+                vec![],
+            ] {
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let drag_value = DragValue::new(&mut value).update_while_editing(update);
+                    changes += usize::from(ui.add(drag_value).changed());
+                    let _ = ui.add(Button::new("After"));
+                });
+                output.textures_delta.clear();
+                was_focused |= ctx.text_edit_focused();
+            }
+            assert!(was_focused && !ctx.text_edit_focused());
+            assert_eq!(
+                (value, changes),
+                (wanted, wanted_changes),
+                "{typed:?}, {update}"
+            );
+        }
     }
 }
 
