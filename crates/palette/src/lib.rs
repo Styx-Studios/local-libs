@@ -120,6 +120,8 @@ impl Palette {
         let area = egui::Area::new(egui::Id::unique("craft-palette"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+            // Otherwise the list only gets the height the palette had last, and never grows back after a filter that found little.
+            .max_height_from_constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(width);
