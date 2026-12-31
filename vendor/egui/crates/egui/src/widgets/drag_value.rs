@@ -578,7 +578,9 @@ impl Widget for DragValue<'_> {
 
         let text_style = ui.style().drag_value_text_style.clone();
 
-        if !is_kb_editing {
+        // Not `is_kb_editing`: a field disabled during the edit still has the focus in that pass, and
+        // its text is stored in the next one.
+        if !ui.memory(|mem| mem.has_focus(id)) {
             // The edit is over, or the widget was away since the last one: either way the text goes,
             // so that it is not taken for the text of a later edit, nor stored after an Escape
             // (`lost_focus` is true for two passes, and the key is only pressed in the first).
