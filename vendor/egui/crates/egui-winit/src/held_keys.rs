@@ -584,7 +584,8 @@ mod tests {
         let mut state = state_with_clipboard(None, Some(picture()));
         let image = || vec![Event::PasteImage(std::sync::Arc::new(picture()))];
         assert_eq!(v_key(&mut state, true, false), image());
-        assert_eq!(v_key(&mut state, true, true), vec![], "no second image, no key");
+        // Held: no second image, no key.
+        assert_eq!(v_key(&mut state, true, true), vec![]);
         assert_eq!(v_key(&mut state, true, true), vec![]);
         assert_eq!(v_key(&mut state, false, false), vec![]);
         let reads = |state: &State| state.clipboard.fake.as_ref().map(|c| c.image_reads);
