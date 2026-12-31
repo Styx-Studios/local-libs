@@ -214,7 +214,8 @@ first field.
    was, nothing is written and `changed()` is false; typed back after something else was stored on the way
    (`update_while_editing(true)`), the exact value returns. Any other text is parsed and clamped as before. So a value
    outside of a range with `clamp_existing_to_range(false)` is not clamped by being looked at either, and a text the
-   parser does not read back is fine as long as it is the first one.
+   parser does not read back is fine as long as it is the first one. The parser is still called with the first text:
+   the one of craft-ui's `LocalizedDragValue` marks what it cannot read, and takes the mark off then.
 3. **The text goes away as soon as the field is shown without the focus.** It used to stay after an `Escape`, and
    the next pass, where `lost_focus` is still true, stored it (`update_while_editing(false)`); and after a field
    vanished with the focus, to come back in a later edit focused through `Response::request_focus`.
