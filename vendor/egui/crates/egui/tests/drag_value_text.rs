@@ -33,6 +33,8 @@ struct Form {
     integer: bool,
     /// A dialog that closes takes the field away.
     shown: bool,
+    /// The app disables the whole form (it is saving, or a question is up).
+    enabled: bool,
     /// Ask for the focus after the field is drawn, as `response.request_focus()` does.
     ask_focus: bool,
     id: Id,
@@ -52,6 +54,7 @@ impl Form {
             update_while_editing,
             integer: false,
             shown: true,
+            enabled: true,
             ask_focus: false,
             id: Id::NULL,
             rect: Rect::NOTHING,
@@ -82,6 +85,9 @@ impl Form {
     }
 
     fn show(&mut self, ui: &mut Ui) {
+        if !self.enabled {
+            ui.disable();
+        }
         let _ = ui.add(Button::new("Before"));
         if self.shown {
             let (value, writes, integer) = (&mut self.value, &mut self.writes, self.integer);
@@ -362,6 +368,25 @@ fn a_typed_number_is_stored() {
             assert_eq!(form.value, 3.5);
             // "3", "3." and "3.5", or the end of the edit.
             assert_eq!(form.changes, if update { 2 } else { 1 });
+        }
+    }
+}
+
+/// Disabling the field takes the focus from it, and that ends the edit as any other way out.
+#[test]
+fn a_field_disabled_during_the_edit_stores_what_was_typed() {
+    for update in [true, false] {
+        for (typed, wanted) in [("9", 9.0), ("", EXACT)] {
+            let mut form = Form::new(EXACT, update);
+            form.focus();
+            form.type_text(typed);
+            form.enabled = false;
+            form.frames(3);
+            assert!(!form.focused);
+            assert_eq!(form.value, wanted, "update_while_editing({update})");
+            form.enabled = true;
+            form.frames(3);
+            assert_eq!(form.value, wanted, "update_while_editing({update})");
         }
     }
 }
