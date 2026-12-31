@@ -95,41 +95,25 @@ impl Palette {
     /// Draws the palette (when open) and returns the id of the command the user ran, if any. The palette closes after
     /// a run, on Escape and on a click outside it.
     ///
-    /// Enter runs a command when it goes down, never by repeating: the one that opened the palette, or that ran the last
-    /// command, chooses nothing here however long it is held. The repeats are consumed while the palette is open; after it
-    /// closes they are the app's, which must not let them confirm what the command opened.
+    /// Enter runs a command when it goes down, never by repeating: the one that opened the palette (in this same frame
+    /// too), or that ran the last command, chooses nothing here however long it is held. The repeats are consumed while the
+    /// palette is open; after it closes they are the app's, which must not let them confirm what the command opened.
+    ///
+    /// Text, arrows and Enter that arrive in one frame count in the order they were pressed: Enter runs what the text up to
+    /// it finds, new text selects the first match, and an arrow moves from there. The box takes nothing typed after an
+    /// Enter in its frame, not even when that Enter had nothing to run.
     pub fn show(&mut self, ctx: &egui::Context, labels: &Labels<'_>, commands: &[Command]) -> Option<String> {
         if !self.open {
             return None;
         }
-        let found = filter(&self.query, commands);
-        self.selected = self.selected.min(found.len().saturating_sub(1));
-
-        let (up, down, enter, escape) = ctx.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                consume_press(i, egui::Modifiers::NONE, egui::Key::Enter),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
-        });
+        let (escape, keys) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Escape), ListKeys::take(i)));
         if escape {
+            ctx.input_mut(|i| i.events.extend(keys.after_enter));
             self.close();
             return None;
         }
-        if down && !found.is_empty() {
-            self.selected = (self.selected + 1) % found.len();
-        }
-        if up && !found.is_empty() {
-            self.selected = self.selected.checked_sub(1).unwrap_or(found.len() - 1);
-        }
+        let opening = std::mem::take(&mut self.focus);
         let mut ran = None;
-        if enter
-            && let Some(command) = found.get(self.selected).and_then(|&index| commands.get(index))
-            && command.enabled
-        {
-            ran = Some(command.id.clone());
-        }
 
         // One measure in every app, but never wider than the window (a narrow window keeps a 16 pt gutter each side).
         let width = Self::WIDTH.min(ctx.content_rect().width() - 32.0).max(160.0);
@@ -140,12 +124,25 @@ impl Palette {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(width);
                     let edit = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(labels.placeholder).desired_width(f32::INFINITY));
-                    if std::mem::take(&mut self.focus) {
+                    ui.input_mut(|i| i.events.extend(keys.after_enter));
+                    if opening {
                         edit.request_focus();
                     }
+                    // Only now, with this frame's text in: what is listed, moved in and run is what the text finds.
+                    let found = filter(&self.query, commands);
+                    let mut steps = keys.steps;
                     if edit.changed() {
                         self.selected = 0;
                         self.to_top = true;
+                        steps = keys.steps_after_text;
+                    }
+                    self.selected = step(self.selected, steps, found.len());
+                    if keys.enter
+                        && !opening
+                        && let Some(command) = found.get(self.selected).and_then(|&index| commands.get(index))
+                        && command.enabled
+                    {
+                        ran = Some(command.id.clone());
                     }
                     ui.add_space(4.0);
                     if found.is_empty() {
@@ -162,7 +159,7 @@ impl Palette {
                             let Some(command) = commands.get(index) else { continue };
                             let selected = row == self.selected;
                             let response = command_row(ui, command, selected);
-                            if selected && (up || down) {
+                            if selected && steps != 0 {
                                 response.scroll_to_me(None);
                             }
                             if response.clicked() && command.enabled {
@@ -183,6 +180,57 @@ impl Palette {
         }
         ran
     }
+}
+
+/// The keys of one frame that act on the list, taken out of the input, in the order they were pressed.
+#[derive(Default)]
+struct ListKeys {
+    /// Rows the arrows move the selection by, down being positive.
+    steps: isize,
+    /// The part of `steps` after the last thing that can change the text.
+    steps_after_text: isize,
+    /// Enter went down (a repeat does not count). Nothing after it is in the two above.
+    enter: bool,
+    /// The rest of the frame after that Enter, kept away from the search box: put it back in the input after the box.
+    after_enter: Vec<egui::Event>,
+}
+
+impl ListKeys {
+    fn take(input: &mut egui::InputState) -> Self {
+        use egui::{Event, Key};
+        let mut keys = Self::default();
+        for event in std::mem::take(&mut input.events) {
+            match &event {
+                Event::Key { key: key @ (Key::Enter | Key::ArrowUp | Key::ArrowDown), pressed: true, repeat, modifiers, .. }
+                    if modifiers.matches_logically(egui::Modifiers::NONE) =>
+                {
+                    match key {
+                        Key::Enter => keys.enter |= !repeat,
+                        _ if keys.enter => {}
+                        _ => {
+                            let step = if *key == Key::ArrowDown { 1 } else { -1 };
+                            keys.steps += step;
+                            keys.steps_after_text += step;
+                        }
+                    }
+                }
+                _ if keys.enter => keys.after_enter.push(event),
+                _ => {
+                    if matches!(event, Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) | Event::Key { pressed: true, .. }) {
+                        keys.steps_after_text = 0;
+                    }
+                    input.events.push(event);
+                }
+            }
+        }
+        keys
+    }
+}
+
+/// The row `steps` away from `selected` in a list of `len`, going round at its ends.
+fn step(selected: usize, steps: isize, len: usize) -> usize {
+    let (Some(last), Ok(rows)) = (len.checked_sub(1), isize::try_from(len)) else { return 0 };
+    (selected.min(last) + steps.rem_euclid(rows).unsigned_abs()) % len
 }
 
 /// Takes every press of `key` out of this frame's input, repeats included, and tells whether one of them was the key

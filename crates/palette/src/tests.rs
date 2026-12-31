@@ -1,7 +1,7 @@
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
-use super::{Command, Labels, Palette, filter};
+use super::{Command, Labels, Palette, filter, step};
 
 fn commands() -> Vec<Command> {
     vec![
@@ -132,19 +132,26 @@ struct State {
     palette: Palette,
     commands: Vec<Command>,
     ran: Vec<String>,
+    /// The events still in the input after the palette, for the app. (After a frame it is too late to ask the context:
+    /// a palette that changed size draws the frame twice, and the second pass has no events.)
+    left: Vec<egui::Event>,
 }
 
 fn harness() -> Harness<'static, State> {
     let mut palette = Palette::default();
     palette.open();
-    let state = State { palette, commands: commands(), ran: Vec::new() };
-    Harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+    harness_in(egui::vec2(800.0, 600.0), State { palette, commands: commands(), ran: Vec::new(), left: Vec::new() })
+}
+
+fn harness_in(window: egui::Vec2, state: State) -> Harness<'static, State> {
+    Harness::builder().with_size(window).build_ui_state(
         |ui, state: &mut State| {
             let labels = Labels { placeholder: "Buscar comandos", empty: "Nada encontrado" };
             let ctx = ui.ctx().clone();
             if let Some(id) = state.palette.show(&ctx, &labels, &state.commands) {
                 state.ran.push(id);
             }
+            state.left.extend(ctx.input(|i| i.events.clone()));
         },
         state,
     )
@@ -225,7 +232,7 @@ fn the_box_has_focus_and_a_long_list_scrolls_to_the_selection() {
     let mut palette = Palette::default();
     palette.open();
     let commands: Vec<Command> = (0..60).map(|i| Command::new(format!("c{i}"), format!("Command {i:02}"), "Group")).collect();
-    let state = State { palette, commands, ran: Vec::new() };
+    let state = State { palette, commands, ran: Vec::new(), left: Vec::new() };
     let mut harness = Harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
         |ui, state: &mut State| {
             let labels = Labels { placeholder: "Buscar comandos", empty: "Nada encontrado" };
@@ -261,7 +268,7 @@ fn the_palette_reopens_at_the_top_of_its_list() {
     let mut palette = Palette::default();
     palette.open();
     let commands: Vec<Command> = (0..60).map(|i| Command::new(format!("c{i}"), format!("Command {i:02}"), "Group")).collect();
-    let state = State { palette, commands, ran: Vec::new() };
+    let state = State { palette, commands, ran: Vec::new(), left: Vec::new() };
     let mut harness = Harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
         |ui, state: &mut State| {
             let labels = Labels { placeholder: "Buscar comandos", empty: "Nada encontrado" };
@@ -293,7 +300,7 @@ fn the_palette_reopens_at_the_top_of_its_list() {
 fn the_palette_fits_a_narrow_window() {
     let mut palette = Palette::default();
     palette.open();
-    let state = State { palette, commands: commands(), ran: Vec::new() };
+    let state = State { palette, commands: commands(), ran: Vec::new(), left: Vec::new() };
     let mut harness = Harness::builder().with_size(egui::vec2(340.0, 500.0)).build_ui_state(
         |ui, state: &mut State| {
             let labels = Labels { placeholder: "Buscar comandos", empty: "Nada encontrado" };
@@ -389,4 +396,148 @@ fn a_held_arrow_walks_the_list() {
     harness.key_press(egui::Key::Enter);
     harness.run_steps(2);
     assert_eq!(harness.state().ran, vec!["zoom-in".to_string()]);
+}
+
+/// Everything in one frame, in this order: what a slow frame gathers.
+fn frame(harness: &mut Harness<'static, State>, events: Vec<egui::Event>) {
+    harness.input_mut().events.extend(events);
+    harness.run_steps(1);
+}
+
+fn text(text: &str) -> egui::Event {
+    egui::Event::Text(text.to_string())
+}
+
+fn key(key: egui::Key) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// The last letter and the Enter in one frame: Enter runs the first match of the text with that letter, not what the
+/// list showed before it.
+#[test]
+fn text_and_enter_in_one_frame_run_what_the_new_text_finds() {
+    let mut harness = harness();
+    harness.run_steps(2);
+    frame(&mut harness, vec![text("a")]);
+    frame(&mut harness, vec![text("u"), key(egui::Key::Enter)]);
+    assert_eq!(harness.state().ran, vec!["zoom-in".to_string()]);
+    assert!(!harness.state().palette.is_open());
+
+    // The selection starts again at the first match, wherever the arrows had left it.
+    harness.state_mut().palette.open();
+    harness.key_up(egui::Key::Enter);
+    harness.run_steps(2);
+    frame(&mut harness, vec![key(egui::Key::ArrowDown), key(egui::Key::ArrowDown)]);
+    frame(&mut harness, vec![text("arquivo"), key(egui::Key::Enter)]);
+    assert_eq!(harness.state().ran[1..], ["open".to_string()]);
+}
+
+/// Enter acts on the text as it was when it was pressed: what comes after it in the same frame is not part of it.
+#[test]
+fn text_after_the_enter_does_not_change_what_it_runs() {
+    let mut harness = harness();
+    harness.run_steps(2);
+    frame(&mut harness, vec![text("salv"), key(egui::Key::Enter), text("x")]);
+    assert_eq!(harness.state().ran, vec!["save".to_string()]);
+    assert!(harness.state().left.contains(&text("x")), "what is not for the palette goes on to the app");
+
+    // Escape in the same frame gives the whole thing up.
+    harness.key_up(egui::Key::Enter);
+    harness.state_mut().palette.open();
+    harness.run_steps(2);
+    harness.state_mut().left.clear();
+    frame(&mut harness, vec![text("abrir"), key(egui::Key::Enter), key(egui::Key::Escape), text("x")]);
+    assert_eq!(harness.state().ran, vec!["save".to_string()]);
+    assert!(!harness.state().palette.is_open() && harness.state().left.contains(&text("x")));
+}
+
+#[test]
+fn a_step_goes_round_the_list_and_stays_in_it() {
+    assert_eq!((step(0, 1, 3), step(2, 1, 3), step(0, -1, 3), step(1, -5, 3), step(1, 0, 3)), (1, 0, 2, 2, 1));
+    // The app may list fewer commands than in the last frame.
+    assert_eq!((step(7, 0, 3), step(7, 1, 3), step(7, 1, 0)), (2, 0, 0));
+}
+
+/// With nothing to run (no match, or a disabled command) the palette stays, and so does the keyboard in its box.
+#[test]
+fn text_and_enter_that_run_nothing_leave_the_box_with_the_keyboard() {
+    for nothing in ["xyz", "desfazer"] {
+        let mut harness = harness();
+        harness.run_steps(2);
+        frame(&mut harness, vec![text(nothing), key(egui::Key::Enter)]);
+        assert!(harness.state().ran.is_empty() && harness.state().palette.is_open(), "{nothing}");
+        harness.key_up(egui::Key::Enter);
+        harness.run_steps(1);
+        assert!(harness.get_by_role(egui::accesskit::Role::TextInput).is_focused(), "{nothing}");
+        frame(&mut harness, vec![key(egui::Key::Backspace); nothing.len()]);
+        frame(&mut harness, vec![text("salv"), key(egui::Key::Enter)]);
+        assert_eq!(harness.state().ran, vec!["save".to_string()], "{nothing}");
+    }
+}
+
+/// The repeats of a held Enter still choose nothing, with text beside them or not, and Enter never goes on to the app.
+#[test]
+fn a_repeated_enter_beside_text_runs_nothing() {
+    let enter_left = |harness: &Harness<'static, State>| {
+        harness.state().left.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }))
+    };
+    let mut harness = harness();
+    harness.state_mut().palette.close();
+    hold(&mut harness, egui::Key::Enter, 1);
+    assert!(enter_left(&harness), "closed, the palette takes nothing");
+    harness.state_mut().left.clear();
+    harness.state_mut().palette.open();
+    harness.run_steps(2);
+    frame(&mut harness, vec![text("salv"), key(egui::Key::Enter)]);
+    assert!(harness.state().ran.is_empty() && harness.state().palette.is_open());
+    assert!(!enter_left(&harness), "the repeat went on to the app");
+    harness.key_up(egui::Key::Enter);
+    harness.run_steps(1);
+    frame(&mut harness, vec![key(egui::Key::Enter), key(egui::Key::Enter)]);
+    assert_eq!(harness.state().ran, vec!["save".to_string()]);
+    assert!(!enter_left(&harness), "Enter went on to the app");
+}
+
+/// Arrows, text and Enter of one frame count in the order they were pressed: an arrow after the text moves in what the
+/// text found, one before it is undone by it (new text starts at the first match), one after the Enter is too late.
+#[test]
+fn arrows_text_and_enter_in_one_frame_count_in_order() {
+    use egui::Key::{ArrowDown, ArrowUp, Enter};
+    // "a" finds "Abrir…", "Aumentar zoom" and "Salvar" (of "Arquivo"), in this order.
+    let cases: [(Vec<egui::Event>, &str); 7] = [
+        (vec![text("a"), key(ArrowDown), key(Enter)], "zoom-in"),
+        (vec![key(ArrowDown), text("a"), key(Enter)], "open"),
+        (vec![key(ArrowDown), text("a"), key(ArrowDown), key(ArrowDown), key(Enter)], "save"),
+        (vec![text("a"), key(ArrowUp), key(Enter)], "save"),
+        (vec![key(ArrowDown), key(ArrowDown), key(Enter)], "settings"),
+        (vec![key(ArrowDown), key(Enter), key(ArrowDown)], "save"),
+        (vec![key(ArrowDown), key(ArrowUp), key(ArrowUp), key(Enter)], "zoom-in"),
+    ];
+    for (events, wanted) in cases {
+        let mut harness = harness();
+        harness.run_steps(2);
+        let shown = format!("{events:?}");
+        frame(&mut harness, events);
+        assert_eq!(harness.state().ran, vec![wanted.to_string()], "{shown}");
+    }
+}
+
+/// The Enter on the button that opens the palette, in an app that draws it in that same frame, chooses nothing in it.
+#[test]
+fn the_enter_that_opens_the_palette_in_its_own_frame_runs_nothing() {
+    let mut harness = Harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+        |ui, (palette, ran): &mut (Palette, Vec<String>)| {
+            let ctx = ui.ctx().clone();
+            if !palette.is_open() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                palette.open();
+            }
+            ran.extend(palette.show(&ctx, &Labels { placeholder: "", empty: "" }, &commands()));
+        },
+        (Palette::default(), Vec::new()),
+    );
+    harness.run_steps(1);
+    harness.key_down(egui::Key::Enter);
+    harness.run_steps(3);
+    assert!(harness.state().0.is_open());
+    assert_eq!(harness.state().1, Vec::<String>::new());
 }
