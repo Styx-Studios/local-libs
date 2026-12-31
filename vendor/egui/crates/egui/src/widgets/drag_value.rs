@@ -70,11 +70,14 @@ impl EditState {
         custom_parser: Option<&NumParser<'_>>,
         range: &RangeInclusive<f64>,
     ) {
+        // Asked for the first text too: a parser of the application may mark a text it cannot read,
+        // and has to hear that the text is a good one again.
+        let parsed_value = parse(custom_parser, &self.text);
         if self.text == self.initial_text {
             if get(get_set_value) != self.initial_value {
                 set(get_set_value, self.initial_value);
             }
-        } else if let Some(parsed_value) = parse(custom_parser, &self.text) {
+        } else if let Some(parsed_value) = parsed_value {
             // User edits always clamps:
             set(
                 get_set_value,

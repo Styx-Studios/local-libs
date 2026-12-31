@@ -408,6 +408,28 @@ fn typing_back_to_the_first_text_brings_the_exact_number_back() {
     assert_eq!(form.value, 2.65, "\"2.65\" is not the text of this edit");
 }
 
+/// A parser of the app that marks a text it cannot read hears of the first text as of any other.
+#[test]
+fn the_parser_hears_of_the_first_text_too() {
+    fn configure(drag_value: DragValue<'_>) -> DragValue<'_> {
+        drag_value.max_decimals(2).custom_parser(|text| {
+            HEARD.with_borrow_mut(|heard| heard.push(text.to_owned()));
+            text.parse().ok()
+        })
+    }
+    thread_local! {
+        static HEARD: core::cell::RefCell<Vec<String>> = const { core::cell::RefCell::new(Vec::new()) };
+    }
+    let mut form = Form::with(EXACT, true, configure);
+    form.focus();
+    form.type_text("?");
+    form.select_all();
+    form.frame(vec![Event::Paste("2.65".to_owned())]);
+    assert_eq!(HEARD.take(), ["?", "2.65"]);
+    form.press(Key::Tab);
+    form.assert_untouched(EXACT);
+}
+
 #[test]
 fn escape_gives_up_the_text() {
     for typed in ["", "9"] {
