@@ -1,6 +1,8 @@
 //! A [`DragValue`] shows its number rounded. Passing through its text field must not store the
 //! rounded number: only a text the person changed is read back.
 
+#![expect(clippy::float_cmp_const)] // Not one bit of the number may change.
+
 use core::ops::RangeInclusive;
 
 use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
